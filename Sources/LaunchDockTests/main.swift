@@ -1,0 +1,1808 @@
+import Foundation
+import SQLite3
+import LaunchDockCore
+
+struct TestFailure: Error, CustomStringConvertible {
+    let description: String
+}
+
+func check(_ condition: @autoclosure () -> Bool, _ message: String, line: UInt = #line) throws {
+    if !condition() {
+        throw TestFailure(description: "\(message) [line \(line)]")
+    }
+}
+
+func equal<T: Equatable>(_ actual: T, _ expected: T, _ message: String = "", line: UInt = #line) throws {
+    if actual != expected {
+        throw TestFailure(description: "\(message.isEmpty ? "value" : message): expected \(expected), got \(actual) [line \(line)]")
+    }
+}
+
+func tempDirectory(_ label: String) -> URL {
+    let url = URL(fileURLWithPath: NSTemporaryDirectory())
+        .appendingPathComponent("launchdock-tests-\(label)-\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
+
+func makeAppBundle(in root: URL, vendor: String? = nil, name: String, bundleID: String, background: Bool = false) {
+    var parent = root
+    if let vendor {
+        parent = root.appendingPathComponent(vendor, isDirectory: true)
+    }
+    let appURL = parent.appendingPathComponent("\(name).app", isDirectory: true)
+    let contents = appURL.appendingPathComponent("Contents", isDirectory: true)
+    try? FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+    let backgroundEntry = background ? "<key>LSUIElement</key><true/>" : ""
+    let plist = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+      <key>CFBundleIdentifier</key><string>\(bundleID)</string>
+      <key>CFBundleName</key><string>\(name)</string>
+      <key>CFBundlePackageType</key><string>APPL</string>
+      <key>CFBundleShortVersionString</key><string>1.0</string>
+      \(backgroundEntry)
+    </dict>
+    </plist>
+    """
+    try? plist.write(to: contents.appendingPathComponent("Info.plist"), atomically: true, encoding: .utf8)
+}
+
+func makeSQLite(at url: URL, sql: String) throws {
+    var db: OpaquePointer?
+    guard sqlite3_open(url.path, &db) == SQLITE_OK else {
+        throw TestFailure(description: "failed to create sqlite fixture")
+    }
+    defer { sqlite3_close(db) }
+    if sqlite3_exec(db, sql, nil, nil, nil) != SQLITE_OK {
+        let message = db.map { String(cString: sqlite3_errmsg($0)) } ?? "unknown"
+        throw TestFailure(description: "sqlite fixture error: \(message)")
+    }
+}
+
+func makeApp(_ id: String, name: String? = nil, isMissing: Bool = false) -> AppItem {
+    AppItem(bundleID: id, name: name ?? id, path: "/Applications/\(id).app", isSystem: false, isMissing: isMissing)
+}
+
+/// Simulated `com.apple.dock` domain, backup file and helper commands.
+final class FakeDeepDockBackend {
+    enum BackupFile {
+        case missing
+        case data(Data)
+        case unreadable
+    }
+
+    var domain: [String: Any] = [:]
+    var backupFile: BackupFile = .missing
+    var failWriteBackup = false
+    var failRemoveBackup = false
+    var failingCommands: [String: (status: Int32, output: String)] = [:]
+    var failOnOccurrence: [String: Set<Int>] = [:]
+    private(set) var commands: [[String]] = []
+    private(set) var commandCounts: [String: Int] = [:]
+
+    func makeDependencies() -> DeepDockHiderEngine.Dependencies {
+        DeepDockHiderEngine.Dependencies(
+            readDomain: { self.domain },
+            readBackupData: {
+                switch self.backupFile {
+                case .missing:
+                    return nil
+                case .data(let data):
+                    return data
+                case .unreadable:
+                    throw NSError(domain: "fake", code: 5, userInfo: [NSLocalizedDescriptionKey: "read denied"])
+                }
+            },
+            writeBackupData: { data in
+                if self.failWriteBackup {
+                    throw NSError(domain: "fake", code: 6, userInfo: [NSLocalizedDescriptionKey: "disk full"])
+                }
+                self.backupFile = .data(data)
+            },
+            removeBackupData: {
+                if self.failRemoveBackup {
+                    throw NSError(domain: "fake", code: 7, userInfo: [NSLocalizedDescriptionKey: "remove denied"])
+                }
+                self.backupFile = .missing
+            },
+            runCommand: { path, arguments in
+                self.commands.append([path] + arguments)
+                let key: String
+                if path == "/usr/bin/killall" {
+                    key = "killall"
+                } else {
+                    key = "\(arguments.first ?? ""):\(arguments.count > 2 ? arguments[2] : "")"
+                }
+                let count = (self.commandCounts[key] ?? 0) + 1
+                self.commandCounts[key] = count
+                if let failure = self.failingCommands[key],
+                   self.failOnOccurrence[key]?.contains(count) ?? true {
+                    return failure
+                }
+                if arguments.first == "write", arguments.count >= 5 {
+                    let name = arguments[2]
+                    let flag = arguments[3]
+                    let raw = arguments[4]
+                    if flag == "-bool" {
+                        self.domain[name] = (raw == "true")
+                    } else if flag == "-float" {
+                        self.domain[name] = Double(raw)
+                    }
+                    return (0, "")
+                }
+                if arguments.first == "delete", arguments.count >= 3 {
+                    let name = arguments[2]
+                    if self.domain[name] != nil {
+                        self.domain.removeValue(forKey: name)
+                        return (0, "")
+                    }
+                    return (1, "Error: Could not find key '\(name)' in domain '\(arguments[1])'.\nDefaults have not been changed.\n")
+                }
+                return (0, "")
+            }
+        )
+    }
+}
+
+let tests: [(String, () throws -> Void)] = [
+
+    // MARK: ConfigStore
+
+    ("config.defaultLoadIsEmptyDocument", {
+        let dir = tempDirectory("config-default")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = ConfigStore(directory: dir)
+        let doc = store.load()
+        try equal(doc.schemaVersion, ConfigDocument.currentSchemaVersion)
+        try check(doc.library.pages == [[]], "default library has one empty page")
+        try equal(store.lastLoadIssue, .none)
+        try check(!FileManager.default.fileExists(atPath: store.configURL.path), "load does not create a file")
+    }),
+
+    ("config.saveLoadRoundTripAndBackups", {
+        let dir = tempDirectory("config-roundtrip")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = ConfigStore(directory: dir, backupsToKeep: 3)
+        var doc = ConfigDocument()
+        doc.settings.fullscreenMode = .edgeOnly
+        doc.library.apps["com.example.a"] = makeApp("com.example.a", name: "A")
+        doc.library.pages = [[.app("com.example.a")]]
+        let dock = DockConfig(edge: .left, pinned: [.launcher, .app("com.example.a")], appearance: DockAppearance(iconSize: 56, edgeMargin: 12))
+        doc.displays["display-1"] = DisplayProfile(displayUUID: "display-1", displayName: "Main", docks: [dock])
+        try store.save(doc, now: Date(timeIntervalSince1970: 1_800_000_000))
+        try check(FileManager.default.fileExists(atPath: store.configURL.path), "config.json written")
+        let loaded = store.load()
+        try equal(loaded.settings.fullscreenMode, .edgeOnly)
+        try equal(loaded.displays["display-1"]?.docks.first?.appearance.edgeMargin, 12)
+        try equal(loaded.library.pages, [[.app("com.example.a")]])
+
+        for index in 1...6 {
+            try store.save(doc, now: Date(timeIntervalSince1970: 1_800_000_000 + Double(index) * 2))
+        }
+        try equal(store.backupURLs().count, 3, "backup rotation keeps only backupsToKeep")
+        let raw = try String(contentsOf: store.configURL, encoding: .utf8)
+        try check(raw.contains("\"schemaVersion\""), "saved JSON has schemaVersion")
+        try check(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("config.json.tmp").path), "no temp file left behind")
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.contains(".tmp-") }
+        try check(leftovers.isEmpty, "no temporary config files left behind")
+    }),
+
+    ("config.corruptFileQuarantinedAndDefaultsReturned", {
+        let dir = tempDirectory("config-corrupt")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let store = ConfigStore(directory: dir)
+        try "{ this is not json".write(to: store.configURL, atomically: true, encoding: .utf8)
+        let doc = store.load(now: Date(timeIntervalSince1970: 1_800_000_100))
+        try equal(doc.schemaVersion, ConfigDocument.currentSchemaVersion)
+        guard case .corrupt(let quarantined) = store.lastLoadIssue else {
+            throw TestFailure(description: "expected corrupt issue, got \(store.lastLoadIssue)")
+        }
+        try check(FileManager.default.fileExists(atPath: quarantined.path), "corrupt file preserved")
+        try check(!FileManager.default.fileExists(atPath: store.configURL.path), "corrupt original moved away")
+        try check(quarantined.lastPathComponent.hasPrefix("config.corrupt-"), "corrupt file has expected prefix")
+    }),
+
+    ("config.migrationFromSchemaZeroAndUnknownKeys", {
+        let dir = tempDirectory("config-migrate")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let store = ConfigStore(directory: dir)
+        let json = """
+        {
+          "schemaVersion": 0,
+          "unknownFutureKey": {"hello": "world"},
+          "settings": {"fullscreenMode": "alwaysPinned", "unknownSetting": 7},
+          "library": {"apps": {}, "folders": {}, "pages": [[]]}
+        }
+        """
+        try json.write(to: store.configURL, atomically: true, encoding: .utf8)
+        let doc = store.load()
+        try equal(doc.schemaVersion, ConfigDocument.currentSchemaVersion)
+        try equal(doc.settings.fullscreenMode, .alwaysPinned)
+        try equal(doc.settings.hotkey.keyCode, 49, "missing hotkey falls back to default")
+        try equal(doc.settings.experimentalBadgesEnabled, false, "missing badge flag defaults off")
+    }),
+
+    ("config.validationDeduplicatesEdgesAndDropsDanglingPins", {
+        let dir = tempDirectory("config-validate")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let store = ConfigStore(directory: dir)
+        var doc = ConfigDocument()
+        doc.library.apps["a"] = makeApp("a")
+        doc.library.pages = [[.app("a")]]
+        let orphan = UUID()
+        doc.displays["d1"] = DisplayProfile(displayUUID: "wrong-key", docks: [
+            DockConfig(edge: .left, pinned: [.app("missing"), .launcher, .folder(orphan), .launcher, .app("a")]),
+            DockConfig(edge: .left, pinned: [.launcher]),
+            DockConfig(edge: .right, pinned: [.launcher, .app("a"), .separator, .separator])
+        ])
+        try store.save(doc)
+        let loaded = store.load()
+        let profile = loaded.displays["d1"]
+        try equal(profile?.displayUUID, "d1", "profile key normalized to displayUUID")
+        try equal(profile?.docks.count, 2, "duplicate edge removed")
+        try equal(profile?.docks.map(\.edge), [.left, .right], "docks sorted by edge order")
+        try equal(profile?.docks.first?.pinned, [.launcher, .app("a")], "dangling pins and duplicate launcher removed")
+        try equal(profile?.docks.last?.pinned, [.launcher, .app("a"), .separator, .separator], "multiple spacers are preserved in one dock")
+    }),
+
+    ("config.newerSchemaIsPreservedNotOverwrittenOnLoad", {
+        let dir = tempDirectory("config-future")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let store = ConfigStore(directory: dir)
+        let original = "{\"schemaVersion\": 99, \"future\": true}"
+        try original.write(to: store.configURL, atomically: true, encoding: .utf8)
+        let doc = store.load()
+        try equal(doc.schemaVersion, ConfigDocument.currentSchemaVersion)
+        guard case .newerSchema(let version, let preserved) = store.lastLoadIssue else {
+            throw TestFailure(description: "expected newerSchema issue, got \(store.lastLoadIssue)")
+        }
+        try equal(version, 99)
+        try check(FileManager.default.fileExists(atPath: preserved.path), "newer config preserved copy exists")
+        try equal(try String(contentsOf: preserved, encoding: .utf8), original)
+        try check(FileManager.default.fileExists(atPath: store.configURL.path), "original future config left untouched")
+    }),
+
+    // MARK: LibraryOps
+
+    ("library.mergeAddsPagesMarksMissingAndRecovers", {
+        var library = AppLibrary.empty
+        let capacity = AppLibrary.pageCapacity
+        let total = capacity + 2
+        let scanned = (0..<total).map { ScannedApp(bundleID: "app.\($0)", name: "App \($0)", path: "/Applications/App\($0).app", isSystem: false) }
+        let first = LibraryOps.merge(scanned: scanned, into: &library)
+        try equal(first.added.count, total)
+        try equal(first.newlyMissing.count, 0)
+        try equal(library.pages.count, 2, "capacity+2 apps overflow pageCapacity into 2 pages")
+        try equal(library.pages[0].count, capacity)
+        try equal(library.pages[1].count, 2)
+
+        let kept = Array(scanned.prefix(capacity))
+        let second = LibraryOps.merge(
+            scanned: kept + [ScannedApp(bundleID: "app.extra", name: "App Extra", path: "/Applications/AppExtra.app", isSystem: false)],
+            into: &library
+        )
+        try equal(second.added, ["app.extra"])
+        try equal(Set(second.newlyMissing), Set([capacity, capacity + 1].map { "app.\($0)" }))
+        try check(library.apps["app.\(capacity)"]?.isMissing == true, "removed app marked missing")
+        try equal(library.pages[1].count, 3, "new app appended to last page (2 missing + 1 new)")
+
+        let third = LibraryOps.merge(scanned: scanned, into: &library)
+        try equal(third.newlyMissing, ["app.extra"], "app missing from the new scan is marked missing")
+        try check(library.apps["app.\(capacity)"]?.isMissing == false, "reinstalled app no longer missing")
+        try check(library.pages.flatMap { $0 }.contains(.app("app.\(capacity)")), "missing app keeps its page reference")
+        try check(library.pages.flatMap { $0 }.contains(.app("app.extra")), "newly missing app keeps its page reference")
+    }),
+
+    ("library.reflowPagesPacksSparsePagesAndSplitsOversized", {
+        var library = AppLibrary.empty
+        for i in 0..<70 { library.apps["a\(i)"] = makeApp("a\(i)") }
+        library.pages = [
+            Array(0..<24).map { .app("a\($0)") },
+            Array(24..<48).map { .app("a\($0)") },
+            Array(48..<70).map { .app("a\($0)") }
+        ]
+        try equal(LibraryOps.reflowPages(&library, capacity: 45), true, "underfilled pages merged")
+        try equal(library.pages.map(\.count), [45, 25], "sparse pages merged to fill capacity; overflow split")
+        try equal(library.pages.flatMap { $0 }, (0..<70).map { .app("a\($0)") }, "order preserved")
+        try equal(LaunchpadGridMetrics.footerHeight, 70, "footer = page dots + gap + dock shelf")
+        try equal(LibraryOps.reflowPages(&library, capacity: 45), false, "idempotent when already packed")
+        try equal(LibraryOps.reflowPages(&library, capacity: 30), true, "smaller capacity splits pages")
+        try equal(library.pages.map(\.count), [30, 30, 10])
+        var empty = AppLibrary.empty
+        empty.pages = []
+        try equal(LibraryOps.reflowPages(&empty, capacity: 10), true, "empty library normalizes to one page")
+        try equal(empty.pages, [[]])
+        try equal(LibraryOps.reflowPages(&empty, capacity: 0), false, "capacity clamped to 1 and already packed")
+    }),
+
+    ("launchpad.gridMetricsFitPanelSizeAndReflowCapacity", {
+        let side = LaunchpadGridMetrics.metrics(for: CGSize(width: 580, height: 1062))
+        try equal(side.columns, 5)
+        try equal(side.rows, 9)
+        try equal(side.capacity, 45, "default left drawer fills 5 × 9 tiles")
+        try equal(side.capacity, AppLibrary.pageCapacity, "default page capacity matches the drawer grid")
+        let bottom = LaunchpadGridMetrics.metrics(for: CGSize(width: 1800, height: 440))
+        try equal(bottom.columns, 16)
+        try equal(bottom.rows, 2)
+        try equal(bottom.capacity, 32)
+        let tiny = LaunchpadGridMetrics.metrics(for: CGSize(width: 120, height: 120))
+        try equal(tiny.columns, 1, "never collapses to zero columns")
+        try equal(tiny.rows, 1, "never collapses to zero rows")
+        try check(tiny.capacity >= 1, "tiny grid still has one slot")
+        try check(side.gridHeight > 0, "grid has positive height")
+        try check(LaunchpadGridMetrics.metrics(for: .zero).capacity >= 1, "zero size stays safe")
+    }),
+
+    ("library.combineCreatesFolderAndDropsIntoExistingFolder", {
+        var library = AppLibrary.empty
+        for id in ["a", "b", "c", "d"] { library.apps[id] = makeApp(id) }
+        library.pages = [[.app("a"), .app("b"), .app("c"), .app("d")]]
+
+        let folderID = try LibraryOps.combineApp(appID: "c", with: "b", in: &library)
+        try check(folderID != nil, "folder created")
+        try equal(library.pages, [[.app("a"), .folder(folderID!), .app("d")]])
+        try equal(library.folders[folderID!]?.appIDs, ["b", "c"])
+
+        let sameFolder = try LibraryOps.combineApp(appID: "d", with: "c", in: &library)
+        try equal(sameFolder, folderID, "dropping onto an app inside a folder adds to that folder")
+        try equal(library.folders[folderID!]?.appIDs, ["b", "c", "d"])
+        try equal(library.pages, [[.app("a"), .folder(folderID!)]])
+
+        try check(LibraryOps.combineApp(appID: "a", with: "a", in: &library) == nil, "combining with itself is rejected")
+        try check(LibraryOps.combineApp(appID: "missing", with: "a", in: &library) == nil, "unknown app rejected")
+    }),
+
+    ("library.removeFromFolderAndDissolveFolder", {
+        var library = AppLibrary.empty
+        for id in ["a", "b", "c"] { library.apps[id] = makeApp(id) }
+        let folderID = UUID()
+        library.folders[folderID] = AppFolder(id: folderID, name: "工具", appIDs: ["b", "c"])
+        library.pages = [[.app("a"), .folder(folderID)]]
+
+        try check(LibraryOps.removeAppFromFolder(appID: "b", folderID: folderID, in: &library), "remove b")
+        try equal(library.folders[folderID]?.appIDs, ["c"])
+        try equal(library.pages, [[.app("a"), .folder(folderID), .app("b")]], "app placed back on folder's page")
+
+        try check(LibraryOps.removeAppFromFolder(appID: "c", folderID: folderID, in: &library), "remove last app")
+        try check(library.folders[folderID] == nil, "empty folder removed")
+        try equal(library.pages, [[.app("a"), .app("b"), .app("c")]], "empty folder node removed, app appended")
+
+        // Dissolve a folder with two apps: node replaced in place by apps.
+        let folder2 = UUID()
+        library.folders[folder2] = AppFolder(id: folder2, name: "设计", appIDs: ["a", "b"])
+        library.pages = [[.folder(folder2), .app("c")]]
+        try check(LibraryOps.dissolveFolder(folder2, in: &library), "dissolve")
+        try equal(library.pages, [[.app("a"), .app("b"), .app("c")]])
+        try check(library.folders[folder2] == nil, "folder deleted after dissolve")
+    }),
+
+    ("library.reorderAndMoveAcrossPages", {
+        var library = AppLibrary.empty
+        for id in ["a", "b", "c", "d"] { library.apps[id] = makeApp(id) }
+        library.pages = [[.app("a"), .app("b")], [.app("c"), .app("d")]]
+
+        try check(LibraryOps.moveTopLevelNode(.app("a"), beforeOrAfter: .app("b"), after: true, in: &library), "move within page")
+        try equal(library.pages[0], [.app("b"), .app("a")])
+
+        try check(LibraryOps.moveTopLevelNode(.app("a"), beforeOrAfter: .app("d"), after: false, in: &library), "move across pages")
+        try equal(library.pages[0], [.app("b")])
+        try equal(library.pages[1], [.app("c"), .app("a"), .app("d")])
+
+        try check(LibraryOps.moveApp("b", toPage: 1, index: 0, in: &library), "move app by page/index")
+        try equal(library.pages, [[.app("b"), .app("c"), .app("a"), .app("d")]], "emptied source page collapses after moving b to the front of the target page")
+        try check(LibraryOps.moveApp("d", toPage: 0, index: 1, in: &library), "move back to an explicit page/index")
+        try equal(library.pages, [[.app("b"), .app("d"), .app("c"), .app("a")]])
+
+        try check(!LibraryOps.moveTopLevelNode(.app("a"), beforeOrAfter: .app("a"), after: true, in: &library), "self move rejected")
+    }),
+
+    ("library.normalizeDropsDuplicatesEmptyFoldersAndAppendsOrphans", {
+        var library = AppLibrary.empty
+        for id in ["a", "b", "c", "orphan", "hidden"] { library.apps[id] = makeApp(id) }
+        library.hidden = ["hidden"]
+        let emptyFolder = UUID()
+        library.folders[emptyFolder] = AppFolder(id: emptyFolder, name: "空", appIDs: [])
+        let validFolder = UUID()
+        library.folders[validFolder] = AppFolder(id: validFolder, name: "组", appIDs: ["b", "b", "ghost"])
+        library.pages = [[.app("a"), .app("a"), .folder(emptyFolder), .folder(validFolder), .folder(UUID())], []]
+        LibraryOps.normalize(&library)
+        try equal(library.pages.count, 1)
+        try equal(library.folders.count, 1)
+        try equal(library.folders[validFolder]?.appIDs, ["b"], "duplicate/unknown folder members removed")
+        // a, folder, hidden excluded, c and orphan appended in sorted order
+        try check(library.pages[0].contains(.app("a")), "a kept")
+        try check(library.pages[0].contains(.folder(validFolder)), "valid folder kept")
+        try check(!library.pages[0].contains(.app("hidden")), "hidden app excluded from pages")
+        try check(library.pages[0].contains(.app("c")) && library.pages[0].contains(.app("orphan")), "orphan apps appended")
+        try check(library.apps["hidden"] != nil, "hidden app still in library")
+    }),
+
+    ("library.removeFolderEverywhereCleansDockPins", {
+        var config = ConfigDocument()
+        config.library.apps["a"] = makeApp("a")
+        config.library.apps["b"] = makeApp("b")
+        let folderID = UUID()
+        config.library.folders[folderID] = AppFolder(id: folderID, name: "F", appIDs: ["a", "b"])
+        config.library.pages = [[.folder(folderID)]]
+        let dock = DockConfig(id: UUID(), edge: .left, pinned: [.launcher, .folder(folderID)])
+        config.displays["d"] = DisplayProfile(displayUUID: "d", docks: [dock])
+        LibraryOps.removeFolderEverywhere(folderID, from: &config)
+        try equal(config.displays["d"]?.docks.first?.pinned, [.launcher])
+        try check(config.library.folders[folderID] == nil, "folder deleted")
+        try equal(config.library.pages, [[.app("a"), .app("b")]], "folder apps returned to page")
+    }),
+
+    // MARK: Search
+
+    ("search.ranksPrefixAndFindsCJKAndBundleID", {
+        var library = AppLibrary.empty
+        library.apps["com.apple.Safari"] = AppItem(bundleID: "com.apple.Safari", name: "Safari", path: "/Safari.app")
+        library.apps["com.example.SafariTech"] = AppItem(bundleID: "com.example.SafariTech", name: "SafariTech", path: "/ST.app")
+        library.apps["com.apple.Notes"] = AppItem(bundleID: "com.apple.Notes", name: "备忘录", path: "/Notes.app")
+        library.apps["com.hidden"] = AppItem(bundleID: "com.hidden", name: "Safari Hidden", path: "/H.app")
+        library.hidden = ["com.hidden"]
+        let folderID = UUID()
+        library.folders[folderID] = AppFolder(id: folderID, name: "苹果", appIDs: ["com.apple.Notes"])
+        library.pages = [[.app("com.apple.Safari"), .app("com.example.SafariTech"), .folder(folderID)]]
+
+        let safari = LibrarySearch.search(library: library, query: "safari")
+        try equal(safari.map(\.appID), ["com.apple.Safari", "com.example.SafariTech"], "exact before prefix; hidden excluded")
+        let cjk = LibrarySearch.search(library: library, query: "备忘录")
+        try equal(cjk.first?.appID, "com.apple.Notes")
+        try equal(cjk.first?.folderName, "苹果", "search result carries folder info")
+        try equal(LibrarySearch.search(library: library, query: "  "), [], "blank query returns nothing")
+        let byID = LibrarySearch.search(library: library, query: "example.safaritech")
+        try equal(byID.first?.appID, "com.example.SafariTech")
+        try check(LibrarySearch.search(library: library, query: "notes").first?.appID == "com.apple.Notes", "bundle id match for Notes")
+    }),
+
+    // MARK: Geometry
+
+    ("geometry.primaryScreenInsetsAndNativeDockMeasured", {
+        let primary = ScreenGeometry(
+            uuid: "primary", name: "Built-in", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169),
+            visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062), safeAreaTop: 38,
+            isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169)
+        )
+        try equal(primary.topInset, 40, "topInset uses max(menu bar gap, safe area)")
+        let footprint = try NativeDockCalculator.footprint(for: primary, prefs: .defaults)
+        try equal(footprint?.edge, .bottom)
+        try equal(footprint?.thickness, 67)
+        try equal(footprint?.estimated, false)
+        try equal(footprint?.measuredVisible, true)
+
+        let leftPrefs = NativeDockPrefs(autohide: false, orientation: .left, tilesize: 48, magnification: false, largesize: 80)
+        let leftScreen = ScreenGeometry(
+            uuid: "x", name: "X", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169),
+            visibleFrame: CGRect(x: 84, y: 0, width: 1716, height: 1129), safeAreaTop: 0,
+            isBuiltin: false, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169)
+        )
+        let leftFootprint = try NativeDockCalculator.footprint(for: leftScreen, prefs: leftPrefs)
+        try equal(leftFootprint?.edge, .left)
+        try equal(leftFootprint?.thickness, 84)
+    }),
+
+    ("geometry.autohideReservesEstimateOnPrimaryOnly", {
+        let prefs = NativeDockPrefs(autohide: true, orientation: .bottom, tilesize: 47, magnification: false, largesize: 80)
+        let primary = ScreenGeometry(uuid: "p", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 0, width: 1800, height: 1129), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        let fp = try NativeDockCalculator.footprint(for: primary, prefs: prefs)
+        try equal(fp?.thickness, 67, "47 + 20 estimate")
+        try equal(fp?.estimated, true)
+        try equal(fp?.measuredVisible, false)
+        let magPrefs = NativeDockPrefs(autohide: true, orientation: .bottom, tilesize: 47, magnification: true, largesize: 87)
+        let magFP = try NativeDockCalculator.footprint(for: primary, prefs: magPrefs)
+        try equal(magFP?.thickness, 87, "magnification adds half of (largesize - tilesize)")
+
+        let external = ScreenGeometry(uuid: "e", name: "E", frame: CGRect(x: -437, y: 1169, width: 2560, height: 1440), visibleFrame: CGRect(x: -437, y: 1169, width: 2560, height: 1440), safeAreaTop: 0, isBuiltin: false, isPrimary: false, cgFrame: CGRect(x: -437, y: -1440, width: 2560, height: 1440))
+        try check(NativeDockCalculator.footprint(for: external, prefs: prefs) == nil, "non-primary screen reserves nothing for auto-hidden Dock")
+        try check(NativeDockCalculator.normalizedOrientation("bogus") == .bottom, "unknown orientation falls back to bottom")
+    }),
+
+    ("geometry.layoutLeftEdgeAndNativeDockOffset", {
+        let primary = ScreenGeometry(uuid: "p", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        let layout = DockLayoutCalculator.layout(screen: primary, edge: .left, iconSize: 48, edgeMargin: 0, nativeFootprint: nil)
+        try equal(layout.triggerFrame, CGRect(x: 0, y: 0, width: 4, height: 1129))
+        try equal(layout.stripThickness, 76)
+        try equal(layout.workFrame, CGRect(x: 0, y: 67, width: 1800, height: 1062), "work area is the screen minus menu bar and Dock band")
+        try equal(layout.stripFrame, CGRect(x: 0, y: 562, width: 76, height: 72), "left strip hugs its one launcher item and centers inside the work area")
+        try equal(layout.panelFrame, CGRect(x: 0, y: 67, width: 580, height: 1062), "left panel stops above the bottom Dock band")
+        try equal(layout.edgeOffset, 0)
+
+        let bottomNative = NativeDockFootprint(edge: .bottom, thickness: 67, estimated: false, measuredVisible: true)
+        let leftWithBottomNative = DockLayoutCalculator.layout(screen: primary, edge: .left, iconSize: 48, edgeMargin: 10, nativeFootprint: bottomNative)
+        try equal(leftWithBottomNative.edgeOffset, 10, "bottom Dock does not offset a left Dock; margin applies")
+        try equal(leftWithBottomNative.stripFrame, CGRect(x: 10, y: 562, width: 76, height: 72))
+        try equal(leftWithBottomNative.panelFrame, CGRect(x: 10, y: 67, width: 580, height: 1062), "cross-edge panel never enters the bottom Dock band")
+        try equal(leftWithBottomNative.workFrame, CGRect(x: 0, y: 67, width: 1800, height: 1062))
+
+        let bottomLayout = DockLayoutCalculator.layout(screen: primary, edge: .bottom, iconSize: 48, edgeMargin: 12, nativeFootprint: bottomNative)
+        try equal(bottomLayout.edgeOffset, 87, "67 + 8 + 12")
+        try equal(bottomLayout.reservedNativeThickness, 67)
+        try equal(bottomLayout.stripFrame, CGRect(x: 864, y: 87, width: 72, height: 76))
+        try equal(bottomLayout.panelFrame, CGRect(x: 0, y: 87, width: 1800, height: 440))
+        try equal(bottomLayout.triggerFrame, CGRect(x: 0, y: 0, width: 1800, height: 4))
+    }),
+
+    ("geometry.layoutRightTopAndExternalEdges", {
+        let primary = ScreenGeometry(uuid: "p", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        let right = DockLayoutCalculator.layout(screen: primary, edge: .right, iconSize: 48, edgeMargin: 0, nativeFootprint: nil)
+        try equal(right.triggerFrame, CGRect(x: 1796, y: 0, width: 4, height: 1129))
+        try equal(right.stripFrame, CGRect(x: 1724, y: 562, width: 76, height: 72))
+        try equal(right.panelFrame, CGRect(x: 1220, y: 67, width: 580, height: 1062))
+
+        let leftNative = NativeDockFootprint(edge: .left, thickness: 80, estimated: false, measuredVisible: true)
+        let rightWithLeftNative = DockLayoutCalculator.layout(screen: primary, edge: .right, iconSize: 56, edgeMargin: 0, nativeFootprint: leftNative)
+        try equal(rightWithLeftNative.edgeOffset, 0, "left native Dock does not offset right LaunchDock")
+        try equal(rightWithLeftNative.workFrame, CGRect(x: 80, y: 67, width: 1720, height: 1062), "work area excludes the left native Dock band too")
+        try equal(rightWithLeftNative.panelFrame.maxX, 1800, "right panel still ends at the right edge")
+
+        let leftWithLeftNative = DockLayoutCalculator.layout(screen: primary, edge: .left, iconSize: 56, edgeMargin: 5, nativeFootprint: leftNative)
+        try equal(leftWithLeftNative.edgeOffset, 93)
+        try equal(leftWithLeftNative.stripThickness, 84)
+        try equal(leftWithLeftNative.stripFrame.origin.x, 93)
+        try equal(leftWithLeftNative.panelFrame.origin.x, 93)
+        try equal(leftWithLeftNative.panelFrame.minY, 67)
+
+        let top = DockLayoutCalculator.layout(screen: primary, edge: .top, iconSize: 48, edgeMargin: 0, nativeFootprint: nil)
+        try equal(top.triggerFrame, CGRect(x: 0, y: 1165, width: 1800, height: 4))
+        try equal(top.stripFrame, CGRect(x: 864, y: 1053, width: 72, height: 76), "top dock sits below menu bar")
+        try equal(top.panelFrame, CGRect(x: 0, y: 689, width: 1800, height: 440))
+
+        let external = ScreenGeometry(uuid: "e", name: "E", frame: CGRect(x: -437, y: 1169, width: 2560, height: 1440), visibleFrame: CGRect(x: -437, y: 1169, width: 2560, height: 1440), safeAreaTop: 0, isBuiltin: false, isPrimary: false, cgFrame: CGRect(x: -437, y: -1440, width: 2560, height: 1440))
+        let extLeft = DockLayoutCalculator.layout(screen: external, edge: .left, iconSize: 48, edgeMargin: 0, nativeFootprint: nil)
+        try equal(extLeft.triggerFrame, CGRect(x: -437, y: 1169, width: 4, height: 1440), "external topInset 0 means full height")
+        try equal(extLeft.stripFrame, CGRect(x: -437, y: 1853, width: 76, height: 72))
+        try equal(extLeft.panelFrame, CGRect(x: -437, y: 1169, width: 580, height: 1440))
+    }),
+
+    ("geometry.fullscreenSpaceIgnoresHiddenNativeDockBand", {
+        let primary = ScreenGeometry(uuid: "p", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        let bottomNative = NativeDockFootprint(edge: .bottom, thickness: 67, estimated: false, measuredVisible: true)
+
+        // Fullscreen Space: Dock hidden -> left panel uses the full height below the menu-bar inset.
+        let left = DockLayoutCalculator.layout(screen: primary, edge: .left, iconSize: 48, edgeMargin: 0, nativeFootprint: bottomNative, nativeDockHidden: true)
+        try equal(left.workFrame, CGRect(x: 0, y: 0, width: 1800, height: 1129), "fullscreen work area expands to the bottom edge")
+        try equal(left.stripFrame, CGRect(x: 0, y: 528.5, width: 76, height: 72))
+        try equal(left.panelFrame, CGRect(x: 0, y: 0, width: 580, height: 1129))
+        try equal(left.edgeOffset, 0)
+        try equal(left.reservedNativeThickness, 0)
+
+        // Same-edge bottom LaunchDock in fullscreen: no Dock + gap offset; only the user's margin remains.
+        let bottom = DockLayoutCalculator.layout(screen: primary, edge: .bottom, iconSize: 48, edgeMargin: 12, nativeFootprint: bottomNative, nativeDockHidden: true)
+        try equal(bottom.edgeOffset, 12, "fullscreen ignores native Dock offset")
+        try equal(bottom.reservedNativeThickness, 0)
+        try equal(bottom.stripFrame, CGRect(x: 864, y: 12, width: 72, height: 76))
+        try equal(bottom.panelFrame, CGRect(x: 0, y: 12, width: 1800, height: 440))
+    }),
+
+    ("geometry.crossEdgeLaunchDockAvoidsNativeDockBandOnThatEdge", {
+        // Native Dock on the left (visibleFrame already reserves 80pt), LaunchDock on bottom/right.
+        let leftDockScreen = ScreenGeometry(uuid: "p", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 80, y: 0, width: 1720, height: 1129), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        let leftNative = NativeDockFootprint(edge: .left, thickness: 80, estimated: false, measuredVisible: true)
+        let bottom = DockLayoutCalculator.layout(screen: leftDockScreen, edge: .bottom, iconSize: 48, edgeMargin: 0, nativeFootprint: leftNative)
+        try equal(bottom.workFrame, CGRect(x: 80, y: 0, width: 1720, height: 1129))
+        try equal(bottom.stripFrame, CGRect(x: 904, y: 0, width: 72, height: 76), "bottom strip centered in the area right of the native Dock")
+        try equal(bottom.panelFrame, CGRect(x: 80, y: 0, width: 1720, height: 440), "bottom panel never enters the left Dock band")
+        try equal(bottom.edgeOffset, 0)
+
+        let right = DockLayoutCalculator.layout(screen: leftDockScreen, edge: .right, iconSize: 48, edgeMargin: 0, nativeFootprint: leftNative)
+        try equal(right.stripFrame, CGRect(x: 1724, y: 528.5, width: 76, height: 72))
+        try equal(right.panelFrame, CGRect(x: 1220, y: 0, width: 580, height: 1129))
+        try equal(right.workFrame, CGRect(x: 80, y: 0, width: 1720, height: 1129))
+
+        // Top LaunchDock with a bottom native Dock: panel stays below the menu bar and has room above the Dock.
+        let primary = ScreenGeometry(uuid: "p", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        let bottomNative = NativeDockFootprint(edge: .bottom, thickness: 67, estimated: false, measuredVisible: true)
+        let top = DockLayoutCalculator.layout(screen: primary, edge: .top, iconSize: 48, edgeMargin: 0, nativeFootprint: bottomNative)
+        try equal(top.stripFrame, CGRect(x: 864, y: 1053, width: 72, height: 76))
+        try equal(top.panelFrame, CGRect(x: 0, y: 689, width: 1800, height: 440))
+        try check(top.panelFrame.minY >= 67, "top panel above bottom native Dock")
+    }),
+
+    ("geometry.nativeDockGrowthMovesLaunchDockAway", {
+        // Simulates dragging the native Dock separator: the Dock band grows from 67pt to 100pt.
+        let screen67 = ScreenGeometry(uuid: "p", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        let screen100 = ScreenGeometry(uuid: "p", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 100, width: 1800, height: 1029), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        let fp67 = NativeDockFootprint(edge: .bottom, thickness: 67, estimated: false, measuredVisible: true)
+        let fp100 = NativeDockFootprint(edge: .bottom, thickness: 100, estimated: false, measuredVisible: true)
+
+        // Same-edge bottom LaunchDock: strip and panel move up by the exact delta (33pt).
+        let bottomBefore = DockLayoutCalculator.layout(screen: screen67, edge: .bottom, iconSize: 48, edgeMargin: 0, nativeFootprint: fp67)
+        let bottomAfter = DockLayoutCalculator.layout(screen: screen100, edge: .bottom, iconSize: 48, edgeMargin: 0, nativeFootprint: fp100)
+        try equal(bottomBefore.stripFrame.minY, 75)
+        try equal(bottomAfter.stripFrame.minY, 108)
+        try equal(bottomAfter.stripFrame.minY - bottomBefore.stripFrame.minY, 33, "bottom strip moves away as the native Dock grows")
+        try equal(bottomAfter.panelFrame.minY - bottomBefore.panelFrame.minY, 33, "bottom panel moves away by the same delta")
+        try equal(bottomAfter.edgeOffset - bottomBefore.edgeOffset, 33)
+
+        // Cross-edge left LaunchDock: panel bottom follows the Dock band exactly; strip re-centers.
+        let leftBefore = DockLayoutCalculator.layout(screen: screen67, edge: .left, iconSize: 48, edgeMargin: 0, nativeFootprint: fp67)
+        let leftAfter = DockLayoutCalculator.layout(screen: screen100, edge: .left, iconSize: 48, edgeMargin: 0, nativeFootprint: fp100)
+        try equal(leftBefore.panelFrame.minY, 67)
+        try equal(leftAfter.panelFrame.minY, 100)
+        try equal(leftAfter.panelFrame.maxY, leftBefore.panelFrame.maxY, "top edge stays below the menu bar")
+        try equal(leftAfter.panelFrame.height, leftBefore.panelFrame.height - 33)
+        try equal(leftAfter.stripFrame.midY - leftBefore.stripFrame.midY, 16.5, "centered strip shifts by half the work-area delta")
+    }),
+
+    ("geometry.autohideFootprintReservesNativeDockBandAcrossEdges", {
+        // Native Dock auto-hidden: visibleFrame has no Dock inset, so the estimated footprint must carve it out.
+        let screen = ScreenGeometry(uuid: "p", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 0, width: 1800, height: 1129), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        let estimated67 = NativeDockFootprint(edge: .bottom, thickness: 67, estimated: true, measuredVisible: false)
+        let estimated87 = NativeDockFootprint(edge: .bottom, thickness: 87, estimated: true, measuredVisible: false)
+
+        let left = DockLayoutCalculator.layout(screen: screen, edge: .left, iconSize: 48, edgeMargin: 0, nativeFootprint: estimated67)
+        try equal(left.workFrame, CGRect(x: 0, y: 67, width: 1800, height: 1062), "estimated Dock band excluded even when visibleFrame doesn't include it")
+        try equal(left.panelFrame, CGRect(x: 0, y: 67, width: 580, height: 1062), "cross-edge panel reserves the estimated Dock band")
+        try equal(left.stripFrame, CGRect(x: 0, y: 562, width: 76, height: 72))
+        try equal(left.edgeOffset, 0)
+
+        let bottom = DockLayoutCalculator.layout(screen: screen, edge: .bottom, iconSize: 48, edgeMargin: 0, nativeFootprint: estimated67)
+        try equal(bottom.stripFrame.minY, 75, "67 estimated + 8 gap")
+        try equal(bottom.panelFrame.minY, 75)
+        try equal(bottom.edgeOffset, 75)
+        try equal(bottom.reservedNativeThickness, 67)
+
+        let magnified = DockLayoutCalculator.layout(screen: screen, edge: .bottom, iconSize: 48, edgeMargin: 0, nativeFootprint: estimated87)
+        try equal(magnified.stripFrame.minY, 95, "larger magnification estimate moves the strip further away")
+        try equal(magnified.stripFrame.minY - bottom.stripFrame.minY, 20)
+
+        let huge = NativeDockFootprint(edge: .bottom, thickness: 5000, estimated: true, measuredVisible: false)
+        let fallback = DockLayoutCalculator.layout(screen: screen, edge: .left, iconSize: 48, edgeMargin: 0, nativeFootprint: huge)
+        try equal(fallback.workFrame, screen.visibleFrame, "degenerate footprint falls back to visibleFrame instead of collapsing")
+    }),
+
+    ("geometry.stripLengthTracksPinnedContent", {
+        let primary = ScreenGeometry(uuid: "p", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        let folderID = UUID()
+
+        // One launcher: short pill that hugs its icon instead of a fixed 460pt track.
+        let one = DockLayoutCalculator.layout(screen: primary, edge: .left, iconSize: 48, edgeMargin: 0, nativeFootprint: nil)
+        try equal(one.stripFrame, CGRect(x: 0, y: 562, width: 76, height: 72), "single item hugs its icon")
+
+        // Nine items reproduce the reported overflow: 9*48 + 8*10 + 24 = 536pt.
+        let ninePins: [PinnedItem] = [.launcher] + (0..<8).map { .app("app.\($0)") }
+        let nine = DockLayoutCalculator.layout(screen: primary, edge: .left, iconSize: 48, edgeMargin: 0, nativeFootprint: nil, pinned: ninePins)
+        try equal(nine.stripFrame, CGRect(x: 0, y: 330, width: 76, height: 536), "nine items grow the strip to 536pt and stay centered")
+        try equal(DockStripCalculator.metrics(edge: .left, iconSize: 48, spacing: 10, showLabels: false, pinned: ninePins).length, 536)
+        try check(nine.stripFrame.minY >= nine.workFrame.minY && nine.stripFrame.maxY <= nine.workFrame.maxY, "grown strip stays inside the work area")
+
+        // Separator and folder contribute their real along-axis sizes: 48 + 5 + 48 + 48 + 3*10 + 24 = 203pt.
+        let mixed: [PinnedItem] = [.launcher, .separator, .folder(folderID), .app("app.0")]
+        let mixedLayout = DockLayoutCalculator.layout(screen: primary, edge: .left, iconSize: 48, edgeMargin: 0, nativeFootprint: nil, pinned: mixed)
+        try equal(mixedLayout.stripFrame.height, 203, "separator (5pt) and folder participate in strip length")
+
+        // Spacing changes the length between items: 4 icons, spacing 0 -> 216pt; spacing 20 -> 276pt.
+        let fourPins: [PinnedItem] = (0..<4).map { .app("app.\($0)") }
+        let tight = DockLayoutCalculator.layout(screen: primary, edge: .left, iconSize: 48, edgeMargin: 0, nativeFootprint: nil, pinned: fourPins, spacing: 0)
+        let loose = DockLayoutCalculator.layout(screen: primary, edge: .left, iconSize: 48, edgeMargin: 0, nativeFootprint: nil, pinned: fourPins, spacing: 20)
+        try equal(tight.stripFrame.height, 216)
+        try equal(loose.stripFrame.height, 276)
+
+        // Horizontal dock grows along width: 5 apps -> 5*48 + 4*10 + 24 = 304pt, centered at x=748.
+        let fivePins: [PinnedItem] = (0..<5).map { .app("app.\($0)") }
+        let bottom = DockLayoutCalculator.layout(screen: primary, edge: .bottom, iconSize: 48, edgeMargin: 0, nativeFootprint: nil, pinned: fivePins)
+        try equal(bottom.stripFrame, CGRect(x: 748, y: 67, width: 304, height: 76), "bottom strip width follows pin count")
+    }),
+
+    ("geometry.stripLengthClampsToWorkAreaAndOverflowsSafely", {
+        let primary = ScreenGeometry(uuid: "p", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        let thirty: [PinnedItem] = (0..<30).map { .app("app.\($0)") }
+        try equal(DockStripCalculator.metrics(edge: .left, iconSize: 48, spacing: 10, showLabels: false, pinned: thirty).length, 1754, "30 items naturally need 1754pt")
+
+        let left = DockLayoutCalculator.layout(screen: primary, edge: .left, iconSize: 48, edgeMargin: 0, nativeFootprint: nil, pinned: thirty)
+        try equal(left.stripFrame.height, 982, "clamped to work height minus 40pt margin at each end")
+        try equal(left.stripFrame.minY, 107)
+        try equal(left.stripFrame.maxY, 1089)
+        try equal(left.stripFrame.minY - left.workFrame.minY, 40, "lower end keeps breathing room")
+        try equal(left.workFrame.maxY - left.stripFrame.maxY, 40, "upper end keeps breathing room")
+
+        // Same clamp on a horizontal dock: 60 apps -> capped at 1800 - 80 = 1720pt, centered at x=40.
+        let sixty: [PinnedItem] = (0..<60).map { .app("app.\($0)") }
+        let bottom = DockLayoutCalculator.layout(screen: primary, edge: .bottom, iconSize: 48, edgeMargin: 0, nativeFootprint: nil, pinned: sixty)
+        try equal(bottom.stripFrame.minX, 40)
+        try equal(bottom.stripFrame.width, 1720)
+        try equal(bottom.workFrame.maxX - bottom.stripFrame.maxX, 40)
+
+        // Fullscreen work area expands; the cap follows the live work area.
+        let full = DockLayoutCalculator.layout(screen: primary, edge: .left, iconSize: 48, edgeMargin: 0, nativeFootprint: nil, nativeDockHidden: true, pinned: thirty)
+        try equal(full.workFrame.height, 1129)
+        try equal(full.stripFrame.height, 1049, "fullscreen allows 80pt more before clamping")
+        try equal(full.stripFrame.minY, 40)
+
+        // Twenty items (1174pt natural) already exceed the old fixed 460pt cap but fit comfortably here.
+        let twenty: [PinnedItem] = (0..<20).map { .app("app.\($0)") }
+        try equal(DockStripCalculator.metrics(edge: .left, iconSize: 48, spacing: 10, showLabels: false, pinned: twenty).length, 1174)
+        let grown = DockLayoutCalculator.layout(screen: primary, edge: .left, iconSize: 48, edgeMargin: 0, nativeFootprint: nil, pinned: twenty)
+        try equal(grown.stripFrame.height, 982, "clamped only once content exceeds available work area")
+    }),
+
+    ("geometry.stripMetricsAccountForLabelsAndFolders", {
+        let primary = ScreenGeometry(uuid: "p", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        let folderID = UUID()
+
+        // Vertical labels: app tile is 48 + 6 gap + 15 text = 69pt tall; widest label is 88pt -> 88 + 24 + 4 = 116pt thick.
+        let appMetrics = DockStripCalculator.metrics(edge: .left, iconSize: 48, spacing: 10, showLabels: true, pinned: [.app("a")])
+        try equal(appMetrics.length, 93, "48 + 6 + 15 + 24")
+        try equal(appMetrics.thickness, 116, "88pt label + 24 padding + 4 breathing")
+        let appLayout = DockLayoutCalculator.layout(screen: primary, edge: .left, iconSize: 48, edgeMargin: 0, nativeFootprint: nil, pinned: [.app("a")], showLabels: true)
+        try equal(appLayout.stripFrame, CGRect(x: 0, y: 551.5, width: 116, height: 93))
+
+        // Folder label is 10pt text (13pt line) with a 4pt gap: 48 + 4 + 13 + 24 = 89pt; width 48+18+24+4 = 94.
+        let folderMetrics = DockStripCalculator.metrics(edge: .left, iconSize: 48, spacing: 10, showLabels: true, pinned: [.folder(folderID)])
+        try equal(folderMetrics.length, 89)
+        try equal(folderMetrics.thickness, 94)
+
+        // Horizontal labels sit under icons: app tile is 88pt wide, 48 + 6 + 15 + 28 = 97pt tall; length adds 24.
+        let bottomMetrics = DockStripCalculator.metrics(edge: .bottom, iconSize: 48, spacing: 10, showLabels: true, pinned: [.app("a")])
+        try equal(bottomMetrics.length, 112, "88pt wide tile + 24 padding")
+        try equal(bottomMetrics.thickness, 97, "48 + 6 + 15 + 24 padding + 4 breathing")
+        let bottomLayout = DockLayoutCalculator.layout(screen: primary, edge: .bottom, iconSize: 48, edgeMargin: 0, nativeFootprint: nil, pinned: [.app("a")], showLabels: true)
+        try equal(bottomLayout.stripFrame, CGRect(x: 844, y: 67, width: 112, height: 97))
+
+        // A lone separator at the smallest icon size still keeps the 64pt floor without collapsing.
+        let sepMetrics = DockStripCalculator.metrics(edge: .left, iconSize: 28, spacing: 10, showLabels: false, pinned: [.separator])
+        try equal(sepMetrics.thickness, 64, "separator cross length 32 + 28 padding/breathing stays within 64pt floor")
+        try equal(sepMetrics.length, 64, "empty/small dock never collapses below 64pt")
+    }),
+
+    ("geometry.dockConfigOverloadMatchesPinnedContent", {
+        let primary = ScreenGeometry(uuid: "p", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        let pins: [PinnedItem] = [.launcher] + (0..<8).map { .app("app.\($0)") }
+        let dock = DockConfig(edge: .left, pinned: pins, appearance: DockAppearance(iconSize: 48, spacing: 10, showLabels: false, edgeMargin: 0))
+        let layout = DockLayoutCalculator.layout(screen: primary, dock: dock, nativeFootprint: nil)
+        try equal(layout.stripFrame, CGRect(x: 0, y: 330, width: 76, height: 536), "DockConfig path (used by DockCoordinator) carries pinned items into geometry")
+        try equal(DockStripCalculator.metrics(for: dock).length, 536)
+    }),
+
+    // MARK: State machine
+
+    ("stateMachine.desktopPinnedHotkeyAndDismiss", {
+        var machine = DockStateMachine(startsFullscreen: false)
+        try equal(machine.phase, .desktopPinned)
+        try equal(machine.handle(.edgeEntered), [], "edge hover ignored while pinned")
+        try equal(machine.handle(.fullscreenChanged(false)), [], "redundant desktop notification ignored")
+        let open = machine.handle(.hotkeyPressed)
+        try equal(machine.phase, .expanded)
+        try equal(open, [.hideStrip, .showPanel(focusSearch: true)])
+        let close = machine.handle(.dismiss)
+        try equal(machine.phase, .desktopPinned)
+        try equal(close, [.cancelReveal, .cancelHide, .hidePanel, .showStrip])
+        try equal(machine.handle(.dismiss), [], "dismiss while pinned is a no-op")
+    }),
+
+    ("stateMachine.fullscreenRevealHideAndPointerRecheck", {
+        var machine = DockStateMachine(startsFullscreen: true)
+        try equal(machine.phase, .fullscreenHidden)
+        try equal(machine.handle(.edgeEntered), [.scheduleReveal(0.08)])
+        try equal(machine.handle(.edgeExited), [.cancelReveal])
+        try equal(machine.handle(.revealTimeout), [], "reveal timeout ignored after cancel")
+        try equal(machine.phase, .fullscreenHidden)
+        try equal(machine.handle(.edgeEntered), [.scheduleReveal(0.08)])
+        try equal(machine.handle(.revealTimeout), [.cancelReveal, .showStrip])
+        try equal(machine.phase, .revealed)
+        try equal(machine.handle(.stripEntered), [.cancelHide])
+        try equal(machine.handle(.stripExited), [.scheduleHide(0.45)])
+        try equal(machine.handle(.hideTimeout(pointerInside: true)), [.cancelHide])
+        try equal(machine.phase, .revealed, "pointer recheck keeps strip visible")
+        try equal(machine.handle(.edgeExited), [.scheduleHide(0.45)])
+        try equal(machine.handle(.hideTimeout(pointerInside: false)), [.cancelHide, .hideStrip])
+        try equal(machine.phase, .fullscreenHidden)
+    }),
+
+    ("stateMachine.fullscreenClickAndOtherDockTakeover", {
+        var machine = DockStateMachine(startsFullscreen: true)
+        _ = machine.handle(.edgeEntered)
+        _ = machine.handle(.revealTimeout)
+        let click = machine.handle(.stripClicked)
+        try equal(machine.phase, .expanded)
+        try equal(click, [.cancelHide, .hideStrip, .showPanel(focusSearch: true)])
+        let other = machine.handle(.otherDockExpanded)
+        try equal(machine.phase, .fullscreenHidden)
+        try equal(other, [.cancelReveal, .cancelHide, .hidePanel, .hideStrip, .showTrigger])
+        try equal(machine.handle(.otherDockExpanded), [], "no-op when already hidden")
+
+        // Desktop dock: another dock opening only affects an expanded desktop dock.
+        var desktop = DockStateMachine(startsFullscreen: false)
+        _ = desktop.handle(.hotkeyPressed)
+        let desktopTaken = desktop.handle(.otherDockExpanded)
+        try equal(desktop.phase, .desktopPinned)
+        try equal(desktopTaken, [.cancelReveal, .cancelHide, .hidePanel, .showStrip])
+    }),
+
+    ("stateMachine.fullscreenTransitionsBothWaysAndRevealedDismissal", {
+        var machine = DockStateMachine(startsFullscreen: false)
+        let enter = machine.handle(.fullscreenChanged(true))
+        try equal(machine.phase, .fullscreenHidden)
+        try equal(enter, [.cancelReveal, .cancelHide, .hidePanel, .hideStrip, .showTrigger])
+        try equal(machine.handle(.hotkeyPressed), [.cancelReveal, .showPanel(focusSearch: true)])
+        try equal(machine.phase, .expanded)
+        let exit = machine.handle(.fullscreenChanged(false))
+        try equal(machine.phase, .desktopPinned)
+        try equal(exit, [.cancelReveal, .cancelHide, .hideTrigger, .hideStrip, .hidePanel, .showStrip])
+
+        var revealed = DockStateMachine(startsFullscreen: true)
+        _ = revealed.handle(.edgeEntered)
+        _ = revealed.handle(.revealTimeout)
+        try equal(revealed.phase, .revealed)
+        let exitRevealed = revealed.handle(.fullscreenChanged(false))
+        try equal(revealed.phase, .desktopPinned)
+        try equal(exitRevealed, [.cancelReveal, .cancelHide, .hideTrigger, .hideStrip, .showStrip])
+
+        var expanded = DockStateMachine(startsFullscreen: true)
+        _ = expanded.handle(.hotkeyPressed)
+        try equal(expanded.phase, .expanded)
+        let close = expanded.handle(.dismiss)
+        try equal(expanded.phase, .fullscreenHidden)
+        try equal(close, [.cancelReveal, .cancelHide, .hidePanel, .hideStrip, .showTrigger])
+        try equal(expanded.handle(.hotkeyPressed), [.cancelReveal, .showPanel(focusSearch: true)], "hotkey reopens from fullscreen hidden")
+        try equal(expanded.handle(.hotkeyPressed), [.cancelReveal, .cancelHide, .hidePanel, .hideStrip, .showTrigger], "hotkey toggles expanded closed")
+    }),
+
+    // MARK: Fullscreen heuristic
+
+    ("fullscreenHeuristic.matchesBuiltInFullscreenAndRejectsMaximized", {
+        let primary = ScreenGeometry(uuid: "primary", name: "Built-in", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        let helperFullscreen = WindowSnapshot(ownerPID: 900, ownerName: "FullscreenTest", layer: 0, bounds: CGRect(x: 0, y: 39, width: 1800, height: 1130), isOnscreen: true)
+        let result = FullscreenHeuristic.fullscreenDisplayUUIDs(windows: [helperFullscreen], displays: [primary], ownPID: 100)
+        try equal(result, ["primary"], "39pt safe-area gap still counts as fullscreen")
+
+        let maximized = WindowSnapshot(ownerPID: 901, ownerName: "Dia", layer: 0, bounds: CGRect(x: 0, y: 40, width: 1800, height: 1062), isOnscreen: true)
+        try equal(FullscreenHeuristic.fullscreenDisplayUUIDs(windows: [maximized], displays: [primary], ownPID: 100), [], "maximized window stops above Dock")
+    }),
+
+    ("fullscreenHeuristic.filtersOwnDockAndPartialWindows", {
+        let primary = ScreenGeometry(uuid: "primary", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        let cases: [(String, WindowSnapshot)] = [
+            ("own window", WindowSnapshot(ownerPID: 100, ownerName: "LaunchDock", layer: 0, bounds: CGRect(x: 0, y: 0, width: 1800, height: 1169), isOnscreen: true)),
+            ("dock layer", WindowSnapshot(ownerPID: 200, ownerName: "Dock", layer: 20, bounds: CGRect(x: 0, y: 0, width: 1800, height: 1169), isOnscreen: true)),
+            ("ignored owner", WindowSnapshot(ownerPID: 201, ownerName: "Window Server", layer: 0, bounds: CGRect(x: 0, y: 0, width: 1800, height: 1169), isOnscreen: true)),
+            ("too narrow", WindowSnapshot(ownerPID: 202, ownerName: "App", layer: 0, bounds: CGRect(x: 10, y: 39, width: 1790, height: 1130), isOnscreen: true)),
+            ("too low", WindowSnapshot(ownerPID: 203, ownerName: "App", layer: 0, bounds: CGRect(x: 0, y: 60, width: 1800, height: 1109), isOnscreen: true)),
+            ("offscreen", WindowSnapshot(ownerPID: 204, ownerName: "App", layer: 0, bounds: CGRect(x: 0, y: 39, width: 1800, height: 1130), isOnscreen: false))
+        ]
+        for (label, window) in cases {
+            let found = FullscreenHeuristic.fullscreenDisplayUUIDs(windows: [window], displays: [primary], ownPID: 100)
+            try check(found.isEmpty, "should not match \(label)")
+        }
+    }),
+
+    ("fullscreenHeuristic.regularOwnerAllowListIgnoresBackgroundHelperWindows", {
+        let primary = ScreenGeometry(uuid: "primary", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        let larkHelper = WindowSnapshot(ownerPID: 500, ownerName: "Lark Helper", layer: 0, bounds: CGRect(x: 0, y: 0, width: 1800, height: 1169), isOnscreen: true)
+        let fullscreenApp = WindowSnapshot(ownerPID: 501, ownerName: "Safari", layer: 0, bounds: CGRect(x: 0, y: 39, width: 1800, height: 1130), isOnscreen: true)
+        let unfiltered = FullscreenHeuristic.fullscreenDisplayUUIDs(windows: [larkHelper], displays: [primary], ownPID: 100)
+        try equal(unfiltered, ["primary"], "without an owner allow-list the helper's large window matches")
+        let filteredOut = FullscreenHeuristic.fullscreenDisplayUUIDs(windows: [larkHelper], displays: [primary], ownPID: 100, ownerPIDs: [501])
+        try equal(filteredOut, [], "regular-only allow-list ignores accessory helper windows")
+        let filteredIn = FullscreenHeuristic.fullscreenDisplayUUIDs(windows: [larkHelper, fullscreenApp], displays: [primary], ownPID: 100, ownerPIDs: [501])
+        try equal(filteredIn, ["primary"], "a regular app's full-screen window still matches even when not frontmost")
+    }),
+
+    ("fullscreenHeuristic.externalDisplayAndMultiDisplay", {
+        let primary = ScreenGeometry(uuid: "primary", name: "Built-in", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        let external = ScreenGeometry(uuid: "external", name: "HP", frame: CGRect(x: -437, y: 1169, width: 2560, height: 1440), visibleFrame: CGRect(x: -437, y: 1169, width: 2560, height: 1440), safeAreaTop: 0, isBuiltin: false, isPrimary: false, cgFrame: CGRect(x: -437, y: -1440, width: 2560, height: 1440))
+        let extFull = WindowSnapshot(ownerPID: 300, ownerName: "Safari", layer: 0, bounds: CGRect(x: -437, y: -1440, width: 2560, height: 1440), isOnscreen: true)
+        let result = FullscreenHeuristic.fullscreenDisplayUUIDs(windows: [extFull], displays: [primary, external], ownPID: 100)
+        try equal(result, ["external"])
+        try equal(FullscreenHeuristic.fullscreenDisplayUUIDs(windows: [], displays: [primary, external], ownPID: 100), [])
+    }),
+
+    // MARK: Accessibility pure logic
+
+    ("accessibility.clickResolverMatchesSystemDockBehavior", {
+        try equal(DockClickResolver.intent(isRunning: false, isActive: false, axTrusted: false), .launch)
+        try equal(DockClickResolver.intent(isRunning: false, isActive: false, axTrusted: true), .launch)
+        try equal(DockClickResolver.intent(isRunning: true, isActive: true, axTrusted: false), .noop, "minimize requires Accessibility")
+        try equal(DockClickResolver.intent(isRunning: true, isActive: true, axTrusted: true), .minimize)
+        try equal(DockClickResolver.intent(isRunning: true, isActive: false, axTrusted: false), .activate)
+        try equal(DockClickResolver.intent(isRunning: true, isActive: false, axTrusted: true), .activateAndRestore)
+        try equal(AccessibilityService.statusLabelAttribute as String, "AXStatusLabel")
+    }),
+
+    // MARK: AppScanner
+
+    ("scanner.findsAppsSkipsBackgroundAppsAndScansOneVendorLevel", {
+        let root = tempDirectory("scanner")
+        defer { try? FileManager.default.removeItem(at: root) }
+        makeAppBundle(in: root, name: "Alpha", bundleID: "com.example.alpha")
+        makeAppBundle(in: root, name: "Hidden Helper", bundleID: "com.example.helper", background: true)
+        makeAppBundle(in: root, vendor: "Vendor", name: "Beta", bundleID: "com.example.beta")
+        makeAppBundle(in: root, vendor: "Vendor", name: "Nested", bundleID: "com.example.alpha") // duplicate bundle id
+        let apps = AppScanner(roots: [root]).scan()
+        try equal(apps.map(\.bundleID), ["com.example.alpha", "com.example.beta"])
+        try equal(apps.first { $0.bundleID == "com.example.alpha" }?.name, "Alpha")
+        let withBackground = AppScanner(roots: [root], includeBackgroundApps: true).scan()
+        try check(withBackground.contains { $0.bundleID == "com.example.helper" }, "includeBackgroundApps exposes LSUIElement bundles")
+    }),
+
+    // MARK: Launchpad importer
+
+    ("importer.readsLegacySchemaFoldersPagesAndApps", {
+        let dir = tempDirectory("importer")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let dbURL = dir.appendingPathComponent("db")
+        let sql = """
+        CREATE TABLE dbinfo (key VARCHAR, value VARCHAR);
+        CREATE TABLE items (rowid INTEGER PRIMARY KEY ASC, uuid VARCHAR, flags INTEGER, type INTEGER, parent_id INTEGER NOT NULL, ordering INTEGER);
+        CREATE TABLE apps (item_id INTEGER PRIMARY KEY, title VARCHAR, bundleid VARCHAR, storeid VARCHAR);
+        CREATE TABLE groups (item_id INTEGER PRIMARY KEY, category_id INTEGER, title VARCHAR);
+        INSERT INTO items VALUES (1, 'ROOTPAGE', 0, 1, 0, 0);
+        INSERT INTO items VALUES (2, 'HOLDINGPAGE', 0, 3, 1, 0);
+        INSERT INTO items VALUES (10, 'PAGE-1', 0, 3, 1, 1);
+        INSERT INTO items VALUES (11, 'UUID-11', 0, 4, 10, 0);
+        INSERT INTO items VALUES (12, 'UUID-12', 0, 4, 10, 1);
+        INSERT INTO items VALUES (20, 'UUID-20', 0, 2, 10, 2);
+        INSERT INTO items VALUES (21, 'UUID-21', 0, 3, 20, 0);
+        INSERT INTO items VALUES (22, 'UUID-22', 0, 4, 21, 0);
+        INSERT INTO items VALUES (23, 'UUID-23', 0, 4, 21, 1);
+        INSERT INTO items VALUES (30, 'PAGE-2', 0, 3, 1, 2);
+        INSERT INTO items VALUES (31, 'UUID-31', 0, 4, 30, 0);
+        INSERT INTO apps VALUES (11, 'Safari', 'com.apple.Safari', '');
+        INSERT INTO apps VALUES (12, 'Notes', 'com.apple.Notes', '');
+        INSERT INTO apps VALUES (22, 'Terminal', 'com.apple.Terminal', '');
+        INSERT INTO apps VALUES (23, 'Calculator', 'com.apple.calculator', '');
+        INSERT INTO apps VALUES (31, 'Example', 'com.example.app', '');
+        INSERT INTO groups VALUES (20, 0, '工具');
+        """
+        try makeSQLite(at: dbURL, sql: sql)
+        let before = try Data(contentsOf: dbURL)
+        let library = try LaunchpadImporter().importLibrary(from: dbURL)
+        let after = try Data(contentsOf: dbURL)
+        try equal(before, after, "importer must not write to the legacy database")
+        try equal(library.pages.count, 2)
+        try equal(library.apps.count, 5)
+        try equal(library.apps["com.apple.Safari"]?.name, "Safari")
+        try equal(library.apps["com.example.app"]?.isSystem, false)
+        guard case .app(let first) = library.pages[0][0], case .app(let second) = library.pages[0][1], case .folder(let folderID) = library.pages[0][2] else {
+            throw TestFailure(description: "unexpected first page structure: \(library.pages[0])")
+        }
+        try equal(first, "com.apple.Safari")
+        try equal(second, "com.apple.Notes")
+        try equal(library.folders[folderID]?.name, "工具")
+        try equal(library.folders[folderID]?.appIDs, ["com.apple.Terminal", "com.apple.calculator"])
+        try equal(library.pages[1], [.app("com.example.app")])
+    }),
+
+    ("importer.reportsMissingDatabaseUnsupportedSchemaAndEmptyLayout", {
+        let dir = tempDirectory("importer-errors")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let importer = LaunchpadImporter()
+        do {
+            _ = try importer.importLibrary(from: dir.appendingPathComponent("nope"))
+            throw TestFailure(description: "expected databaseNotFound")
+        } catch let error as LaunchpadImportError {
+            try equal(error, .databaseNotFound)
+        }
+
+        let wrong = dir.appendingPathComponent("wrong")
+        try makeSQLite(at: wrong, sql: "CREATE TABLE something (id INTEGER);")
+        do {
+            _ = try importer.importLibrary(from: wrong)
+            throw TestFailure(description: "expected unsupportedSchema")
+        } catch let error as LaunchpadImportError {
+            if case .unsupportedSchema = error {} else { throw TestFailure(description: "wrong error: \(error)") }
+        }
+
+        let empty = dir.appendingPathComponent("empty")
+        try makeSQLite(at: empty, sql: """
+        CREATE TABLE items (rowid INTEGER PRIMARY KEY ASC, uuid VARCHAR, flags INTEGER, type INTEGER, parent_id INTEGER NOT NULL, ordering INTEGER);
+        CREATE TABLE apps (item_id INTEGER PRIMARY KEY, title VARCHAR, bundleid VARCHAR, storeid VARCHAR);
+        INSERT INTO items VALUES (1, 'ROOTPAGE', 0, 1, 0, 0);
+        """)
+        do {
+            _ = try importer.importLibrary(from: empty)
+            throw TestFailure(description: "expected emptyLayout")
+        } catch let error as LaunchpadImportError {
+            try equal(error, .emptyLayout)
+        }
+    }),
+
+    ("importer.readsRealLegacyDatabaseIfPresent", {
+        let url = LaunchpadImporter.defaultDatabaseURL()
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            print("      (skipped: no legacy Launchpad database on this machine)")
+            return
+        }
+        let library = try LaunchpadImporter().importLibrary(from: url)
+        try check(!library.pages.isEmpty, "real database yields pages")
+        try check(library.apps.count > 0, "real database yields apps")
+        try check(library.apps.values.contains { $0.bundleID.hasPrefix("com.apple.") }, "real database includes system apps")
+        let folderCount = library.folders.count
+        print("      (real database: \(library.apps.count) apps, \(library.pages.count) pages, \(folderCount) folders)")
+    }),
+
+    // MARK: Hotkey presets
+
+    ("hotkey.presetsAreUniqueAndIncludeDefault", {
+        let presets = HotkeyConfig.presets
+        try equal(presets.count, 4)
+        let keys = Set(presets.map { "\($0.keyCode):\($0.modifiers)" })
+        try equal(keys.count, presets.count, "presets must be distinct")
+        let labels = Set(presets.map(\.displayString))
+        try equal(labels.count, presets.count, "display strings must be distinct")
+        try check(presets.contains { $0.keyCode == HotkeyConfig.defaultHotkey.keyCode && $0.modifiers == HotkeyConfig.defaultHotkey.modifiers }, "default hotkey must be a preset")
+        try equal(presets[0].displayString, "⌃⌥Space")
+        try equal(presets[2].displayString, "⌃⌥L")
+        try check(presets.allSatisfy { $0.enabled && $0.modifiers != 0 }, "presets enabled with modifiers")
+    }),
+
+    // MARK: Deep hide native Dock (engine with injected failures; never touches real preferences)
+
+    ("deepHide.enableBacksUpAndDisableRestoresOriginalPreferences", {
+        let backend = FakeDeepDockBackend()
+        backend.domain = ["autohide": false, "autohide-delay": 0.5]
+        let engine = DeepDockHiderEngine(dependencies: backend.makeDependencies())
+
+        try check(engine.setEnabled(true) == nil, "enable succeeds")
+        try equal(engine.enabled, true)
+        try check(engine.hasPendingBackup, "backup created")
+        guard case .data(let data) = backend.backupFile else {
+            throw TestFailure(description: "expected backup data to be written")
+        }
+        let saved = try JSONDecoder().decode(DeepDockHiderEngine.Backup.self, from: data)
+        try equal(saved.autohide, false)
+        try equal(saved.autohideDelay, 0.5)
+        try check(saved.autohideTimeModifier == nil, "absent key stays nil in backup")
+        try equal(backend.domain["autohide"] as? Bool, true)
+        try equal(backend.domain["autohide-delay"] as? Double, 1000.0)
+        try equal(backend.domain["autohide-time-modifier"] as? Double, 0.0)
+        try check(backend.commands.contains { $0 == ["/usr/bin/defaults", "write", "com.apple.dock", "autohide-delay", "-float", "1000.0"] }, "writes expected delay")
+        try equal(backend.commandCounts["killall"], 1)
+
+        try check(engine.setEnabled(false) == nil, "disable succeeds")
+        try equal(engine.enabled, false)
+        try check(!engine.hasPendingBackup, "backup removed after restore")
+        try equal(backend.domain["autohide"] as? Bool, false)
+        try equal(backend.domain["autohide-delay"] as? Double, 0.5)
+        try check(backend.domain["autohide-time-modifier"] == nil, "originally absent key removed")
+        try equal(backend.commandCounts["killall"], 2, "Dock restarted on enable and restore")
+    }),
+
+    ("deepHide.corruptOrUnreadableBackupBlocksEnableWithoutOverwriting", {
+        let garbage = Data("not-json".utf8)
+        for (label, file) in [("corrupt", FakeDeepDockBackend.BackupFile.data(garbage)), ("unreadable", .unreadable)] {
+            let backend = FakeDeepDockBackend()
+            backend.domain = ["autohide": true]
+            backend.backupFile = file
+            let engine = DeepDockHiderEngine(dependencies: backend.makeDependencies())
+            let error = engine.setEnabled(true)
+            try check(error != nil, "\(label): enable must fail")
+            try check(error?.contains("enabling Deep Hide was cancelled") == true, "\(label): error explains refusal: \(error ?? "")")
+            try equal(engine.enabled, false, "\(label): stays disabled")
+            try check(backend.commands.isEmpty, "\(label): no preferences or Dock commands run")
+            switch (file, backend.backupFile) {
+            case (.data(let expected), .data(let actual)):
+                try equal(actual, expected, "\(label): original backup bytes untouched")
+            case (.unreadable, .unreadable):
+                break
+            default:
+                throw TestFailure(description: "\(label): backup file changed")
+            }
+        }
+    }),
+
+    ("deepHide.enableBackupWriteFailureTouchesNoPreferences", {
+        let backend = FakeDeepDockBackend()
+        backend.domain = ["autohide": false]
+        backend.failWriteBackup = true
+        let engine = DeepDockHiderEngine(dependencies: backend.makeDependencies())
+        let error = engine.setEnabled(true)
+        try check(error?.contains("Failed to write the deep-hide backup") == true, "error: \(error ?? "")")
+        try equal(engine.enabled, false)
+        try check(!engine.hasPendingBackup, "no backup left behind")
+        try check(backend.commands.isEmpty, "no defaults or killall command runs")
+        try equal(backend.domain["autohide"] as? Bool, false, "domain untouched")
+    }),
+
+    ("deepHide.writeFailureRollsBackAndRemovesBackup", {
+        let backend = FakeDeepDockBackend()
+        backend.domain = ["autohide": false]
+        backend.failingCommands = ["write:autohide-delay": (1, "write failed")]
+        let engine = DeepDockHiderEngine(dependencies: backend.makeDependencies())
+        let error = engine.setEnabled(true)
+        try check(error?.contains("autohide-delay") == true, "names failing key: \(error ?? "")")
+        try check(error?.contains("were rolled back") == true, "reports successful rollback: \(error ?? "")")
+        try equal(engine.enabled, false)
+        try equal(backend.domain["autohide"] as? Bool, false, "original value written back")
+        try check(backend.domain["autohide-delay"] == nil, "originally absent key restored to absent")
+        try check(backend.domain["autohide-time-modifier"] == nil, "originally absent key restored to absent")
+        try check(!engine.hasPendingBackup, "backup removed after full rollback")
+    }),
+
+    ("deepHide.rollbackFailureKeepsBackupAndReportsBoth", {
+        let backend = FakeDeepDockBackend()
+        backend.domain = ["autohide": false, "autohide-delay": 0.5]
+        backend.failingCommands = [
+            "write:autohide-time-modifier": (1, "third write failed"),
+            "write:autohide": (1, "permission denied")
+        ]
+        // autohide is written twice: once to enable (succeeds), once to restore (fails).
+        backend.failOnOccurrence = ["write:autohide": [2]]
+        let engine = DeepDockHiderEngine(dependencies: backend.makeDependencies())
+        let error = engine.setEnabled(true)
+        try check(error?.contains("Failed to write system Dock preference autohide-time-modifier") == true, "reports enabling failure: \(error ?? "")")
+        try check(error?.contains("Rollback failed") == true, "reports rollback failure: \(error ?? "")")
+        try check(error?.contains("the backup was kept") == true, "states backup kept: \(error ?? "")")
+        try equal(engine.enabled, false)
+        try check(engine.hasPendingBackup, "backup kept")
+        guard case .data = backend.backupFile else {
+            throw TestFailure(description: "backup must remain on disk")
+        }
+    }),
+
+    ("deepHide.restoreFailureKeepsBackupAndStaysEnabledForRetry", {
+        let backend = FakeDeepDockBackend()
+        backend.domain = ["autohide": false]
+        let engine = DeepDockHiderEngine(dependencies: backend.makeDependencies())
+        try check(engine.setEnabled(true) == nil, "enable succeeds before fault injection")
+        backend.failingCommands = ["write:autohide": (1, "permission denied")]
+        let error = engine.setEnabled(false)
+        try check(error?.contains("autohide") == true, "names failing key: \(error ?? "")")
+        try check(error?.contains("the backup was kept") == true, "states backup kept: \(error ?? "")")
+        try equal(engine.enabled, true, "stays enabled so the caller retries")
+        try check(engine.hasPendingBackup, "pending backup remains")
+        try equal(backend.commandCounts["killall"], 1, "no Dock restart after failed restore")
+        try equal(backend.domain["autohide"] as? Bool, true, "hidden preference not restored")
+    }),
+
+    ("deepHide.missingKeyDeleteToleratedOnlyForDoesNotExist", {
+        let backup = Data("{}".utf8)
+
+        let tolerant = FakeDeepDockBackend()
+        tolerant.backupFile = .data(backup)
+        let tolerantEngine = DeepDockHiderEngine(dependencies: tolerant.makeDependencies())
+        try check(tolerantEngine.setEnabled(false) == nil, "absent keys tolerated")
+        try equal(tolerantEngine.enabled, false)
+        try check(!tolerantEngine.hasPendingBackup, "backup removed")
+        try equal(tolerant.commandCounts["killall"], 1)
+        try equal(tolerant.commandCounts["delete:autohide"], 1, "delete still attempted once")
+
+        let denied = FakeDeepDockBackend()
+        denied.backupFile = .data(backup)
+        denied.failingCommands = ["delete:autohide": (1, "Permission denied")]
+        let deniedEngine = DeepDockHiderEngine(dependencies: denied.makeDependencies())
+        let error = deniedEngine.setEnabled(false)
+        try check(error?.contains("autohide") == true, "non-absent delete failure surfaces: \(error ?? "")")
+        try check(error?.contains("the backup was kept") == true, "states backup kept")
+        try check(deniedEngine.hasPendingBackup, "backup kept on delete failure")
+        try check(denied.commandCounts["killall"] == nil, "Dock not restarted")
+    }),
+
+    ("deepHide.invalidBackupOnRestoreKeepsFileAndTouchesNothing", {
+        let backend = FakeDeepDockBackend()
+        let garbage = Data("not-json".utf8)
+        backend.backupFile = .data(garbage)
+        let engine = DeepDockHiderEngine(dependencies: backend.makeDependencies())
+
+        let error = engine.setEnabled(false)
+        try check(error?.contains("The backup file is corrupt") == true, "error: \(error ?? "")")
+        try check(error?.contains("the backup was kept") == true, "states backup kept")
+        try check(backend.commands.isEmpty, "no commands executed")
+        try equal(engine.enabled, false)
+        try check(engine.hasPendingBackup, "corrupt backup still present")
+
+        let restoreError = engine.restoreIfNeeded()
+        try check(restoreError?.contains("Could not read the deep-hide backup") == true, "restoreIfNeeded error: \(restoreError ?? "")")
+        try check(backend.commands.isEmpty, "restoreIfNeeded touches nothing")
+        guard case .data(let data) = backend.backupFile else {
+            throw TestFailure(description: "corrupt backup deleted")
+        }
+        try equal(data, garbage)
+    }),
+
+    ("deepHide.removeBackupFailureReportedAndRetried", {
+        let backend = FakeDeepDockBackend()
+        backend.domain = ["autohide": false]
+        let engine = DeepDockHiderEngine(dependencies: backend.makeDependencies())
+        try check(engine.setEnabled(true) == nil, "enable succeeds before injected removal failure")
+        backend.failRemoveBackup = true
+        let error = engine.setEnabled(false)
+        try check(error?.contains("deleting the backup file failed") == true, "error: \(error ?? "")")
+        try check(error?.contains("the backup was kept") == true, "states backup kept")
+        try equal(engine.enabled, true, "not fully restored until backup is retired")
+        try check(engine.hasPendingBackup, "pending backup retained until removal succeeds")
+        try equal(backend.domain["autohide"] as? Bool, false, "preferences were written back before removal failure")
+
+        backend.failRemoveBackup = false
+        try check(engine.setEnabled(false) == nil, "retry succeeds")
+        try equal(engine.enabled, false)
+        try check(!engine.hasPendingBackup, "backup finally removed")
+    }),
+
+    ("deepHide.restartFailureOnEnableRollsBack", {
+        let backend = FakeDeepDockBackend()
+        backend.domain = ["autohide": false]
+        backend.failingCommands = ["killall": (1, "no such process")]
+        let engine = DeepDockHiderEngine(dependencies: backend.makeDependencies())
+        let error = engine.setEnabled(true)
+        try check(error?.contains("Failed to restart the system Dock") == true, "error: \(error ?? "")")
+        try check(error?.contains("Rollback failed") == true, "rollback also needs killall and reports failure: \(error ?? "")")
+        try check(error?.contains("the backup was kept") == true, "states backup kept")
+        try equal(engine.enabled, false)
+        try check(engine.hasPendingBackup, "preferences were written back but Dock restart failed, backup retained")
+        try equal(backend.domain["autohide"] as? Bool, false, "original value written back")
+    }),
+
+    ("deepHide.existingValidBackupIsReusedNotOverwritten", {
+        let backend = FakeDeepDockBackend()
+        backend.domain = ["autohide": true]
+        let original = DeepDockHiderEngine.Backup(autohide: false, autohideDelay: 0.25, autohideTimeModifier: 1.0)
+        let data = try JSONEncoder().encode(original)
+        backend.backupFile = .data(data)
+        backend.failWriteBackup = true
+        let engine = DeepDockHiderEngine(dependencies: backend.makeDependencies())
+
+        try check(engine.setEnabled(true) == nil, "existing backup reused even if writing would fail")
+        try equal(engine.enabled, true)
+        try check(engine.setEnabled(false) == nil, "restores from reused backup")
+        try equal(backend.domain["autohide"] as? Bool, false)
+        try equal(backend.domain["autohide-delay"] as? Double, 0.25)
+        try equal(backend.domain["autohide-time-modifier"] as? Double, 1.0)
+        try check(!engine.hasPendingBackup, "backup gone")
+    }),
+
+    ("deepHide.applyPlannerCoversToggleTransitions", {
+        try equal(DeepHideApplyPlanner.action(force: false, desired: true, lastApplied: nil, enabled: false, hasPendingBackup: false), .enable)
+        try equal(DeepHideApplyPlanner.action(force: false, desired: true, lastApplied: true, enabled: true, hasPendingBackup: false), .none)
+        try equal(DeepHideApplyPlanner.action(force: true, desired: true, lastApplied: true, enabled: true, hasPendingBackup: false), .enable)
+        try equal(DeepHideApplyPlanner.action(force: false, desired: false, lastApplied: false, enabled: false, hasPendingBackup: false), .none)
+        try equal(DeepHideApplyPlanner.action(force: false, desired: false, lastApplied: true, enabled: false, hasPendingBackup: false), .disable)
+        try equal(DeepHideApplyPlanner.action(force: false, desired: false, lastApplied: false, enabled: true, hasPendingBackup: false), .disable)
+        try equal(DeepHideApplyPlanner.action(force: false, desired: false, lastApplied: false, enabled: false, hasPendingBackup: true), .disable, "pending backup must trigger restore even when toggle was already off")
+        try equal(DeepHideApplyPlanner.action(force: true, desired: false, lastApplied: false, enabled: false, hasPendingBackup: false), .disable)
+    }),
+
+    ("deepHide.toggleOffAfterFailedEnableStillRestoresBackup", {
+        let backend = FakeDeepDockBackend()
+        backend.domain = ["autohide": false, "autohide-delay": 0.5]
+        backend.failingCommands = [
+            "write:autohide-time-modifier": (1, "third write failed"),
+            "write:autohide": (1, "permission denied")
+        ]
+        backend.failOnOccurrence = ["write:autohide": [2]]
+        let engine = DeepDockHiderEngine(dependencies: backend.makeDependencies())
+        var lastApplied: Bool?
+
+        let enableAction = DeepHideApplyPlanner.action(
+            force: false,
+            desired: true,
+            lastApplied: lastApplied,
+            enabled: engine.enabled,
+            hasPendingBackup: engine.hasPendingBackup
+        )
+        try equal(enableAction, .enable)
+        if let error = engine.setEnabled(true) {
+            _ = error
+            lastApplied = false
+        } else {
+            lastApplied = true
+        }
+        try equal(lastApplied, false, "failed enable is not recorded as applied")
+        try check(engine.hasPendingBackup, "failed enable + failed rollback keeps the backup")
+        try equal(engine.enabled, false)
+
+        // The user now turns the toggle off. Recovery must be attempted immediately.
+        backend.failingCommands = [:]
+        backend.failOnOccurrence = [:]
+        let disableAction = DeepHideApplyPlanner.action(
+            force: false,
+            desired: false,
+            lastApplied: lastApplied,
+            enabled: engine.enabled,
+            hasPendingBackup: engine.hasPendingBackup
+        )
+        try equal(disableAction, .disable, "turning the toggle off retries the pending restore")
+        if let error = engine.setEnabled(false) {
+            _ = error
+            lastApplied = true
+        } else {
+            lastApplied = false
+        }
+        try equal(lastApplied, false)
+        try equal(engine.enabled, false)
+        try check(!engine.hasPendingBackup, "backup removed after the retry succeeds")
+        try equal(backend.domain["autohide"] as? Bool, false)
+        try equal(backend.domain["autohide-delay"] as? Double, 0.5)
+        try check(backend.domain["autohide-time-modifier"] == nil, "originally absent modifier restored to absent")
+    }),
+
+    ("deepHide.restoreIfNeededIsNoOpWithoutBackup", {
+        let backend = FakeDeepDockBackend()
+        let engine = DeepDockHiderEngine(dependencies: backend.makeDependencies())
+        try check(engine.restoreIfNeeded() == nil, "nothing to restore")
+        try equal(engine.enabled, false)
+        try check(backend.commands.isEmpty, "no commands run")
+    }),
+
+    // MARK: Window avoidance (AX-based desktop space reservation)
+
+    ("config.windowAvoidanceDefaultsOnForLegacyConfigsAndPersistsFalse", {
+        let dir = tempDirectory("avoidance-config")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let store = ConfigStore(directory: dir)
+        let legacy = """
+        {
+          "schemaVersion": 1,
+          "settings": {"hotkey": {"enabled": true, "keyCode": 49, "modifiers": 6144}},
+          "library": {"apps": {}, "folders": {}, "pages": [[]]},
+          "displays": {}
+        }
+        """
+        try legacy.write(to: store.configURL, atomically: true, encoding: .utf8)
+        let loaded = store.load()
+        try equal(loaded.settings.windowAvoidanceEnabled, true, "legacy config defaults window avoidance on")
+        var doc = loaded
+        doc.settings.windowAvoidanceEnabled = false
+        try store.save(doc)
+        try equal(store.load().settings.windowAvoidanceEnabled, false, "disabled flag persists")
+    }),
+
+    ("avoidance.bandBuilderUsesFarSideOfStripOnEveryEdge", {
+        let primary = ScreenGeometry(uuid: "p", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        let bottomNative = NativeDockFootprint(edge: .bottom, thickness: 67, estimated: false, measuredVisible: true)
+        let bottomLayout = DockLayoutCalculator.layout(screen: primary, edge: .bottom, iconSize: 48, edgeMargin: 0, nativeFootprint: bottomNative)
+        let bottomBand = SpaceReservationBuilder.band(edge: .bottom, layout: bottomLayout)
+        try equal(bottomBand, ReservedBand(edge: .bottom, boundary: 151), "67 Dock + 8 gap + 76 strip")
+        try equal(bottomBand.boundary, bottomLayout.stripFrame.maxY)
+
+        let leftLayout = DockLayoutCalculator.layout(screen: primary, edge: .left, iconSize: 48, edgeMargin: 0, nativeFootprint: bottomNative)
+        try equal(SpaceReservationBuilder.band(edge: .left, layout: leftLayout), ReservedBand(edge: .left, boundary: 76))
+        let rightLayout = DockLayoutCalculator.layout(screen: primary, edge: .right, iconSize: 48, edgeMargin: 0, nativeFootprint: bottomNative)
+        try equal(SpaceReservationBuilder.band(edge: .right, layout: rightLayout), ReservedBand(edge: .right, boundary: 1724))
+        let topLayout = DockLayoutCalculator.layout(screen: primary, edge: .top, iconSize: 48, edgeMargin: 0, nativeFootprint: bottomNative)
+        try equal(SpaceReservationBuilder.band(edge: .top, layout: topLayout), ReservedBand(edge: .top, boundary: 1053))
+    }),
+
+    ("avoidance.plannerBottomBandResizeMoveAndZoom", {
+        let bands = [ReservedBand(edge: .bottom, boundary: 151)]
+        let limits = WindowAvoidanceLimits()
+
+        // Dragging the bottom edge down: height grows, top edge stays -> shrink back to the band top.
+        let resized = WindowAvoidancePlanner.adjustedFrame(
+            windowFrame: CGRect(x: 100, y: 90, width: 600, height: 461),
+            previousFrame: CGRect(x: 100, y: 151, width: 600, height: 400),
+            bands: bands,
+            limits: limits
+        )
+        try equal(resized, CGRect(x: 100, y: 151, width: 600, height: 400), "bottom-edge resize stops at the band top, keeping the top edge")
+
+        // Pure move downward: pushed back up as a whole, size unchanged.
+        let moved = WindowAvoidancePlanner.adjustedFrame(
+            windowFrame: CGRect(x: 100, y: 120, width: 600, height: 400),
+            previousFrame: CGRect(x: 100, y: 151, width: 600, height: 400),
+            bands: bands,
+            limits: limits
+        )
+        try equal(moved, CGRect(x: 100, y: 151, width: 600, height: 400), "pure move is pushed out without shrinking")
+
+        // Maximize / zoom: fills the screen -> bottom is clamped to the band top, top stays.
+        let zoomed = WindowAvoidancePlanner.adjustedFrame(
+            windowFrame: CGRect(x: 0, y: 0, width: 1800, height: 1129),
+            previousFrame: CGRect(x: 100, y: 200, width: 600, height: 400),
+            bands: bands,
+            limits: limits
+        )
+        try equal(zoomed, CGRect(x: 0, y: 151, width: 1800, height: 978), "zoom keeps the top edge and shrinks to the band")
+
+        // Compliant or within tolerance -> nil (no AX write).
+        try check(WindowAvoidancePlanner.adjustedFrame(windowFrame: CGRect(x: 100, y: 151, width: 600, height: 400), previousFrame: nil, bands: bands, limits: limits) == nil, "compliant frame untouched")
+        try check(WindowAvoidancePlanner.adjustedFrame(windowFrame: CGRect(x: 100, y: 150.8, width: 600, height: 400.2), previousFrame: nil, bands: bands, limits: limits) == nil, "sub-tolerance deviation ignored")
+    }),
+
+    ("avoidance.plannerTopLeftRightBands", {
+        let limits = WindowAvoidanceLimits()
+        let top = [ReservedBand(edge: .top, boundary: 900)]
+        let topResize = WindowAvoidancePlanner.adjustedFrame(
+            windowFrame: CGRect(x: 100, y: 500, width: 600, height: 450),
+            previousFrame: CGRect(x: 100, y: 500, width: 600, height: 400),
+            bands: top,
+            limits: limits
+        )
+        try equal(topResize, CGRect(x: 100, y: 500, width: 600, height: 400), "top band shrinks keeping the bottom edge")
+        let topMove = WindowAvoidancePlanner.adjustedFrame(
+            windowFrame: CGRect(x: 100, y: 520, width: 600, height: 400),
+            previousFrame: CGRect(x: 100, y: 500, width: 600, height: 400),
+            bands: top,
+            limits: limits
+        )
+        try equal(topMove, CGRect(x: 100, y: 500, width: 600, height: 400), "pure move up is pushed down")
+
+        let left = [ReservedBand(edge: .left, boundary: 76)]
+        let leftResize = WindowAvoidancePlanner.adjustedFrame(
+            windowFrame: CGRect(x: 20, y: 100, width: 600, height: 400),
+            previousFrame: CGRect(x: 76, y: 100, width: 544, height: 400),
+            bands: left,
+            limits: limits
+        )
+        try equal(leftResize, CGRect(x: 76, y: 100, width: 544, height: 400), "left band shrinks keeping the right edge")
+
+        let right = [ReservedBand(edge: .right, boundary: 1724)]
+        let rightResize = WindowAvoidancePlanner.adjustedFrame(
+            windowFrame: CGRect(x: 1200, y: 100, width: 600, height: 400),
+            previousFrame: CGRect(x: 1200, y: 100, width: 524, height: 400),
+            bands: right,
+            limits: limits
+        )
+        try equal(rightResize, CGRect(x: 1200, y: 100, width: 524, height: 400), "right band shrinks keeping the left edge")
+
+        // Multi-edge: bottom + left at once.
+        let multi = WindowAvoidancePlanner.adjustedFrame(
+            windowFrame: CGRect(x: 20, y: 100, width: 600, height: 400),
+            previousFrame: nil,
+            bands: [ReservedBand(edge: .bottom, boundary: 151), ReservedBand(edge: .left, boundary: 76)],
+            limits: limits
+        )
+        try equal(multi, CGRect(x: 76, y: 151, width: 544, height: 349), "independent axes resolve together")
+    }),
+
+    ("avoidance.plannerMinimumSizeAndOpposingBands", {
+        let limits = WindowAvoidanceLimits(minWidth: 120, minHeight: 80)
+        // Short window crossing the bottom band: cannot shrink to >= minHeight keeping top -> lift.
+        let lift = WindowAvoidancePlanner.adjustedFrame(
+            windowFrame: CGRect(x: 100, y: 130, width: 300, height: 60),
+            previousFrame: nil,
+            bands: [ReservedBand(edge: .bottom, boundary: 151)],
+            limits: limits
+        )
+        try equal(lift, CGRect(x: 100, y: 151, width: 300, height: 60), "too short to shrink: whole window lifted")
+
+        let topPush = WindowAvoidancePlanner.adjustedFrame(
+            windowFrame: CGRect(x: 100, y: 850, width: 300, height: 120),
+            previousFrame: nil,
+            bands: [ReservedBand(edge: .top, boundary: 900)],
+            limits: limits
+        )
+        try equal(topPush, CGRect(x: 100, y: 780, width: 300, height: 120), "too short below top band: pushed down")
+
+        let leftPush = WindowAvoidancePlanner.adjustedFrame(
+            windowFrame: CGRect(x: 60, y: 100, width: 40, height: 100),
+            previousFrame: nil,
+            bands: [ReservedBand(edge: .left, boundary: 76)],
+            limits: limits
+        )
+        try equal(leftPush, CGRect(x: 76, y: 100, width: 40, height: 100), "narrow window pushed right")
+
+        let bands = [ReservedBand(edge: .bottom, boundary: 151), ReservedBand(edge: .top, boundary: 900)]
+        let fit = WindowAvoidancePlanner.adjustedFrame(
+            windowFrame: CGRect(x: 0, y: 0, width: 1800, height: 1129),
+            previousFrame: nil,
+            bands: bands,
+            limits: limits
+        )
+        try equal(fit, CGRect(x: 0, y: 151, width: 1800, height: 749), "both bands fit into the remaining interval")
+
+        // Interval narrower than the minimum height: pin to the lower boundary deterministically, and a
+        // second pass sees no further change (no oscillation / AX write loop).
+        let narrowBands = [ReservedBand(edge: .bottom, boundary: 200), ReservedBand(edge: .top, boundary: 250)]
+        let pinned = WindowAvoidancePlanner.adjustedFrame(
+            windowFrame: CGRect(x: 0, y: 0, width: 600, height: 400),
+            previousFrame: nil,
+            bands: narrowBands,
+            limits: limits
+        )
+        try equal(pinned, CGRect(x: 0, y: 200, width: 600, height: 80), "minimum size wins over fitting; pinned to lower boundary")
+        if let pinned {
+            let secondPass = WindowAvoidancePlanner.adjustedFrame(windowFrame: pinned, previousFrame: pinned, bands: narrowBands, limits: limits)
+            try check(secondPass == nil, "already-pinned impossible constraint must be stable")
+        }
+    }),
+
+    ("avoidance.plannerDominantDisplayIndex", {
+        let screens = [
+            CGRect(x: 0, y: 0, width: 1800, height: 1169),
+            CGRect(x: -437, y: 1169, width: 2560, height: 1440)
+        ]
+        try equal(WindowAvoidancePlanner.dominantDisplayIndex(for: CGRect(x: 100, y: 100, width: 400, height: 300), displayFrames: screens), 0)
+        try equal(WindowAvoidancePlanner.dominantDisplayIndex(for: CGRect(x: -200, y: 1400, width: 800, height: 600), displayFrames: screens), 1)
+        // Straddling windows choose the display with the larger intersection.
+        try equal(WindowAvoidancePlanner.dominantDisplayIndex(for: CGRect(x: 1500, y: 1000, width: 300, height: 250), displayFrames: screens), 0, "largest intersection wins: 169pt tall on primary vs 81pt on secondary")
+        // Completely off every display: no dominant display.
+        try equal(WindowAvoidancePlanner.dominantDisplayIndex(for: CGRect(x: -800, y: 300, width: 100, height: 100), displayFrames: screens), nil)
+    }),
+
+    ("avoidance.engineEmitsOnceTracksGesturesAndConfirms", {
+        let engine = WindowAvoidanceEngine()
+        let display = WindowAvoidanceDisplay(
+            displayUUID: "p",
+            frame: CGRect(x: 0, y: 0, width: 1800, height: 1169),
+            visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062),
+            bands: [ReservedBand(edge: .bottom, boundary: 151)]
+        )
+        engine.updateDisplays([display])
+
+        let violating = WindowAvoidanceWindowState(key: 1, pid: 42, bundleID: "com.example.app", frame: CGRect(x: 100, y: 90, width: 600, height: 461), isEligible: true)
+        let first = engine.evaluate([violating], reason: "resized")
+        try equal(first.count, 1)
+        try equal(first[0].newFrame, CGRect(x: 100, y: 151, width: 600, height: 400))
+        try equal(first[0].displayUUID, "p")
+        try check(engine.hasPending(1), "adjustment pending confirmation")
+
+        // Duplicate notifications with the same observed frame do not re-emit while in flight.
+        try equal(engine.evaluate([violating], reason: "resized").count, 0)
+
+        // Read-back equals target: confirmed, pending cleared, next evaluation is a no-op.
+        engine.confirm(key: 1, actualFrame: CGRect(x: 100, y: 151, width: 600, height: 400))
+        try check(!engine.hasPending(1) && !engine.isRejected(1), "confirmed cleanly")
+        try equal(engine.evaluate([WindowAvoidanceWindowState(key: 1, pid: 42, bundleID: "com.example.app", frame: CGRect(x: 100, y: 151, width: 600, height: 400), isEligible: true)], reason: "resized").count, 0)
+        // A compliant frame also has to be observed to become the gesture baseline; drive it once more through evaluate.
+        let movedState = WindowAvoidanceWindowState(key: 1, pid: 42, bundleID: "com.example.app", frame: CGRect(x: 100, y: 120, width: 600, height: 400), isEligible: true)
+        let moved = engine.evaluate([movedState], reason: "moved")
+        try equal(moved.count, 1)
+        try equal(moved[0].newFrame, CGRect(x: 100, y: 151, width: 600, height: 400), "pure move after compliant baseline is pushed, not shrunk")
+
+        // Ineligible windows are ignored and their state forgotten.
+        engine.confirm(key: 1, actualFrame: moved[0].newFrame)
+        try equal(engine.evaluate([WindowAvoidanceWindowState(key: 1, pid: 42, bundleID: "com.example.app", frame: movedState.frame, isEligible: false)], reason: "minimized").count, 0)
+        try check(!engine.hasPending(1), "ineligible window dropped")
+
+        // No bands (e.g., fullscreen Space) means no adjustment.
+        engine.updateDisplays([])
+        try equal(engine.evaluate([WindowAvoidanceWindowState(key: 2, pid: 7, bundleID: "com.other", frame: CGRect(x: 0, y: 0, width: 1800, height: 1129), isEligible: true)], reason: "fullscreen").count, 0)
+    }),
+
+    ("avoidance.engineRejectedCorrectionBacksOffAndRetriesOnChange", {
+        let engine = WindowAvoidanceEngine()
+        let display = WindowAvoidanceDisplay(
+            displayUUID: "p",
+            frame: CGRect(x: 0, y: 0, width: 1800, height: 1169),
+            visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062),
+            bands: [ReservedBand(edge: .bottom, boundary: 151)]
+        )
+        engine.updateDisplays([display])
+
+        let frame = CGRect(x: 100, y: 90, width: 600, height: 461)
+        let state = WindowAvoidanceWindowState(key: 10, pid: 9, bundleID: "com.slow", frame: frame, isEligible: true)
+        let first = engine.evaluate([state], reason: "resized")
+        try equal(first.count, 1)
+        // App refused (read-back identical to before): mark rejected and stop fighting the same frame.
+        engine.confirm(key: 10, actualFrame: frame)
+        try check(engine.isRejected(10), "unchanged read-back marks rejection")
+        try equal(engine.evaluate([state], reason: "resized").count, 0, "rejected frame not re-emitted")
+        let retriedSmall = engine.evaluate([WindowAvoidanceWindowState(key: 10, pid: 9, bundleID: "com.slow", frame: CGRect(x: 100, y: 95, width: 600, height: 456), isEligible: true)], reason: "resized")
+        try equal(retriedSmall.count, 1, "a genuinely different frame clears the rejection and is corrected again")
+        try equal(retriedSmall[0].newFrame, CGRect(x: 100, y: 151, width: 600, height: 400))
+        engine.confirm(key: 10, actualFrame: retriedSmall[0].newFrame)
+
+        // Another resize from the compliant frame is corrected too.
+        let changed = WindowAvoidanceWindowState(key: 10, pid: 9, bundleID: "com.slow", frame: CGRect(x: 100, y: 60, width: 600, height: 491), isEligible: true)
+        let retried = engine.evaluate([changed], reason: "resized")
+        try equal(retried.count, 1, "changed frame triggers a new correction")
+        try equal(retried[0].newFrame, CGRect(x: 100, y: 151, width: 600, height: 400))
+
+        // Partial convergence: retries allowed; once target is read back it is clean.
+        engine.confirm(key: 10, actualFrame: CGRect(x: 100, y: 120, width: 600, height: 431))
+        try check(!engine.isRejected(10), "partial convergence is not rejected yet")
+        let partialState = WindowAvoidanceWindowState(key: 10, pid: 9, bundleID: "com.slow", frame: CGRect(x: 100, y: 120, width: 600, height: 431), isEligible: true)
+        let second = engine.evaluate([partialState], reason: "readback_retry")
+        try equal(second.count, 1, "retry emitted after partial read-back")
+        try equal(second[0].newFrame, CGRect(x: 100, y: 151, width: 600, height: 400))
+        engine.confirm(key: 10, actualFrame: second[0].newFrame)
+        try check(!engine.isRejected(10), "converged after retry")
+        try equal(engine.evaluate([WindowAvoidanceWindowState(key: 10, pid: 9, bundleID: "com.slow", frame: second[0].newFrame, isEligible: true)], reason: "resized").count, 0)
+
+        // Reservation changes clear rejection bookkeeping and retry the same frame.
+        let engine2 = WindowAvoidanceEngine()
+        engine2.updateDisplays([display])
+        let s = WindowAvoidanceWindowState(key: 11, pid: 8, bundleID: "com.other", frame: frame, isEligible: true)
+        try equal(engine2.evaluate([s], reason: "resized").count, 1)
+        engine2.confirm(key: 11, actualFrame: frame)
+        try check(engine2.isRejected(11), "refused frame is rejected")
+        engine2.updateDisplays([display])
+        try check(!engine2.isRejected(11), "display refresh clears rejection")
+        try equal(engine2.evaluate([s], reason: "bands_changed").count, 1)
+    }),
+
+    ("avoidance.engineRetainAndForgetPruneClosedWindows", {
+        let engine = WindowAvoidanceEngine()
+        let display = WindowAvoidanceDisplay(
+            displayUUID: "p",
+            frame: CGRect(x: 0, y: 0, width: 1800, height: 1169),
+            visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062),
+            bands: [ReservedBand(edge: .bottom, boundary: 151)]
+        )
+        engine.updateDisplays([display])
+        let w1 = WindowAvoidanceWindowState(key: 1, pid: 1, bundleID: "a", frame: CGRect(x: 100, y: 90, width: 600, height: 461), isEligible: true)
+        let w2 = WindowAvoidanceWindowState(key: 2, pid: 2, bundleID: "b", frame: CGRect(x: 100, y: 90, width: 600, height: 461), isEligible: true)
+        try equal(engine.evaluate([w1, w2], reason: "start").count, 2)
+        try check(engine.hasPending(1) && engine.hasPending(2), "both windows have in-flight adjustments")
+        engine.retain(keys: [1])
+        try check(engine.hasPending(1) && !engine.hasPending(2), "retain drops closed windows only")
+        engine.forget(1)
+        try check(!engine.hasPending(1), "forget drops the window")
+    }),
+
+    ("avoidance.engineUnreservedDisplayWinsForMostlyUnreservedWindow", {
+        // Two screens side by side: A reserved (bottom band 151), B unreserved (e.g. fullscreen Space).
+        let engine = WindowAvoidanceEngine()
+        let screenA = WindowAvoidanceDisplay(
+            displayUUID: "A",
+            frame: CGRect(x: 0, y: 0, width: 1800, height: 1169),
+            visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062),
+            bands: [ReservedBand(edge: .bottom, boundary: 151)]
+        )
+        let screenB = WindowAvoidanceDisplay(
+            displayUUID: "B",
+            frame: CGRect(x: 1800, y: 0, width: 1800, height: 1169),
+            visibleFrame: CGRect(x: 1800, y: 0, width: 1800, height: 1129),
+            bands: []
+        )
+        engine.updateDisplays([screenA, screenB])
+
+        // Window mostly on B (unreserved) but a small part overlaps A; sits low on both.
+        // Its dominant display is B (empty bands) -> must NOT be adjusted even though it overlaps A's band.
+        let mostlyOnB = WindowAvoidanceWindowState(
+            key: 20, pid: 5, bundleID: "com.example.b",
+            frame: CGRect(x: 1600, y: 50, width: 800, height: 600),
+            isEligible: true
+        )
+        try equal(engine.evaluate([mostlyOnB], reason: "resized").count, 0, "dominant unreserved display means no adjustment")
+
+        // The same frame mostly on A must be adjusted.
+        let mostlyOnA = WindowAvoidanceWindowState(
+            key: 21, pid: 5, bundleID: "com.example.a",
+            frame: CGRect(x: 1000, y: 50, width: 800, height: 600),
+            isEligible: true
+        )
+        let adjusted = engine.evaluate([mostlyOnA], reason: "resized")
+        try equal(adjusted.count, 1)
+        try equal(adjusted[0].displayUUID, "A")
+        try equal(adjusted[0].newFrame, CGRect(x: 1000, y: 151, width: 800, height: 499))
+    }),
+
+    // MARK: Localization
+
+    ("localization.defaultIsEnglishAndConfigPersistsLanguage", {
+        L10n.language = .english
+        defer { L10n.language = .english }
+        try equal(ConfigDocument().settings.language, .english, "fresh config defaults to English")
+        try equal(GlobalSettings().language, .english)
+
+        let legacy = "{\"schemaVersion\": 1, \"settings\": {\"fullscreenMode\": \"auto\"}}"
+        let legacyDoc = try JSONDecoder().decode(ConfigDocument.self, from: Data(legacy.utf8))
+        try equal(legacyDoc.settings.language, .english, "legacy config without language falls back to English")
+
+        let unknown = "{\"schemaVersion\": 1, \"settings\": {\"language\": \"fr\"}}"
+        let unknownDoc = try JSONDecoder().decode(ConfigDocument.self, from: Data(unknown.utf8))
+        try equal(unknownDoc.settings.language, .english, "unknown language falls back to English")
+
+        let dir = tempDirectory("localization")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = ConfigStore(directory: dir)
+        var doc = ConfigDocument()
+        doc.settings.language = .simplifiedChinese
+        try store.save(doc)
+        try equal(store.load().settings.language, .simplifiedChinese, "language persists in config.json")
+        let raw = try String(contentsOf: store.configURL, encoding: .utf8)
+        try check(raw.contains("\"zh-Hans\""), "language value written to config.json")
+    }),
+
+    ("localization.catalogCoversEveryKeyWithBothLanguagesAndMatchingPlaceholders", {
+        L10n.language = .english
+        defer { L10n.language = .english }
+        let placeholderPattern = try NSRegularExpression(pattern: "\\{([0-9]+)\\}")
+        func placeholders(_ text: String) -> [Int] {
+            let ns = text as NSString
+            return placeholderPattern.matches(in: text, range: NSRange(location: 0, length: ns.length)).compactMap {
+                Int(ns.substring(with: $0.range(at: 1)))
+            }
+        }
+        func containsCJK(_ text: String) -> Bool {
+            text.unicodeScalars.contains { scalar in
+                (0x3400...0x4DBF).contains(scalar.value)
+                    || (0x4E00...0x9FFF).contains(scalar.value)
+                    || (0xF900...0xFAFF).contains(scalar.value)
+            }
+        }
+        try check(L10nKey.allCases.count >= 150, "catalog should cover the app's UI strings")
+        for key in L10nKey.allCases {
+            let en = L10n.template(key, in: .english)
+            let zh = L10n.template(key, in: .simplifiedChinese)
+            try check(!en.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "\(key): empty English template")
+            try check(!zh.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "\(key): empty Chinese template")
+            try check(en != zh, "\(key): Chinese template accidentally equals English")
+            try check(!containsCJK(en), "\(key): English template contains CJK: \(en)")
+            let enSlots = placeholders(en)
+            let zhSlots = placeholders(zh)
+            try equal(enSlots, zhSlots, "\(key): placeholder mismatch en=\(en) zh=\(zh)")
+            let slotCount = (enSlots.max() ?? -1) + 1
+            try check(slotCount <= 2, "\(key): unexpected placeholder count \(slotCount)")
+            if slotCount == 0 {
+                try equal(L10n.t(key), en, "\(key): English lookup with no args")
+            } else if slotCount == 1 {
+                let out = L10n.t(key, "X")
+                try check(!out.contains("{0}"), "\(key): unreplaced placeholder: \(out)")
+            } else {
+                let out = L10n.t(key, "X", "Y")
+                try check(!out.contains("{0}") && !out.contains("{1}"), "\(key): unreplaced placeholder: \(out)")
+            }
+        }
+    }),
+
+    ("localization.switchingLanguageLocalizesCoreStrings", {
+        L10n.language = .english
+        defer { L10n.language = .english }
+
+        try equal(Edge.left.displayName, "Left")
+        try equal(Edge.bottom.displayName, "Bottom")
+        try equal(FullscreenMode.edgeOnly.displayName, "Edge Trigger Only")
+        try equal(ConfigStoreError.encodingFailed.errorDescription, "Failed to encode configuration")
+        try equal(ConfigStoreError.replaceFailed("x").errorDescription, "Failed to save configuration: x")
+        try equal(LaunchpadImportError.emptyLayout.errorDescription, "The legacy Launchpad database contains no importable pages")
+        try equal(LaunchpadImportError.unreadable("bad").errorDescription, "Could not read the legacy Launchpad database: bad")
+
+        var englishLibrary = AppLibrary.empty
+        englishLibrary.apps["a"] = makeApp("a")
+        englishLibrary.apps["b"] = makeApp("b")
+        englishLibrary.pages = [[.app("a"), .app("b")]]
+        guard let englishFolder = LibraryOps.combineApp(appID: "b", with: "a", in: &englishLibrary) else {
+            throw TestFailure(description: "English folder not created")
+        }
+        try equal(englishLibrary.folders[englishFolder]?.name, "Folder 1")
+
+        L10n.language = .simplifiedChinese
+        try equal(Edge.left.displayName, "左边")
+        try equal(FullscreenMode.edgeOnly.displayName, "始终只留触发边")
+        try equal(ConfigStoreError.encodingFailed.errorDescription, "配置编码失败")
+        try equal(ConfigStoreError.replaceFailed("x").errorDescription, "配置写入失败：x")
+        try equal(LaunchpadImportError.emptyLayout.errorDescription, "旧 Launchpad 数据库里没有可导入的页面")
+        try equal(LaunchpadImportError.unreadable("bad").errorDescription, "无法读取旧 Launchpad 数据库：bad")
+
+        var chineseLibrary = AppLibrary.empty
+        chineseLibrary.apps["a"] = makeApp("a")
+        chineseLibrary.apps["b"] = makeApp("b")
+        chineseLibrary.pages = [[.app("a"), .app("b")]]
+        guard let chineseFolder = LibraryOps.combineApp(appID: "b", with: "a", in: &chineseLibrary) else {
+            throw TestFailure(description: "Chinese folder not created")
+        }
+        try equal(chineseLibrary.folders[chineseFolder]?.name, "文件夹 1")
+
+        let chineseBackend = FakeDeepDockBackend()
+        chineseBackend.backupFile = .data(Data("not-json".utf8))
+        let chineseEngine = DeepDockHiderEngine(dependencies: chineseBackend.makeDependencies())
+        let chineseError = chineseEngine.setEnabled(true)
+        try check(chineseError?.contains("已取消启用") == true, "Chinese engine error: \(chineseError ?? "")")
+
+        L10n.language = .english
+        let englishBackend = FakeDeepDockBackend()
+        englishBackend.backupFile = .data(Data("not-json".utf8))
+        let englishEngine = DeepDockHiderEngine(dependencies: englishBackend.makeDependencies())
+        let englishError = englishEngine.setEnabled(true)
+        try check(englishError?.contains("enabling Deep Hide was cancelled") == true, "English engine error: \(englishError ?? "")")
+    })
+]
+
+// MARK: - Runner
+
+let filter = CommandLine.arguments.dropFirst().first
+var passed = 0
+var failed = 0
+var failedNames: [String] = []
+
+for (name, body) in tests {
+    if let filter, !name.contains(filter) { continue }
+    do {
+        try body()
+        passed += 1
+        print("PASS  \(name)")
+    } catch {
+        failed += 1
+        failedNames.append(name)
+        print("FAIL  \(name): \(error)")
+    }
+}
+
+print("\n\(passed) passed, \(failed) failed")
+if failed > 0 {
+    print("Failed tests: \(failedNames.joined(separator: ", "))")
+    exit(1)
+}
+exit(0)

@@ -1,0 +1,9 @@
+.build/
+dist/
+prototype/build/
+scripts/**/build/
+artifacts/
+prototype/artifacts/
+__pycache__/
+*.pyc
+.DS_Store

@@ -1,0 +1,548 @@
+# LaunchDock 技术与实施方案（v1）
+
+> 版本：v0.1 评审稿 · 2026-12-23
+> 标记约定：**【已定】** 用户已拍板或已实测；**【提议】** 我建议的默认值，可改；**【待验】** 需 spike 或实测确认后才能写进承诺。
+
+---
+
+## 0. 摘要
+
+### 0.1 结论
+
+方案可行。真正的风险不在"贴边 Dock + 启动台面板"本身（这部分是常规 AppKit/SwiftUI 工程，原型已验证核心链路），而在 4 个**检测类**能力上：键盘焦点、全屏检测、原生 Dock 让位、角标读取。它们都不是硬阻断，但每一个都必须先有"判定方法 + 失败回退"，否则会变成偶发失灵或错位。
+
+### 0.2 已有证据
+
+**原型实测（macOS 27.2.1，主屏左边缘，真实鼠标事件）**
+
+- 独立 App `FullscreenTest` 进入原生全屏 Space（`NSWindow.styleMask.fullScreen` 与 `NSApp.presentationOptions.fullScreen` 均为真，期间收到 `activeSpaceDidChangeNotification`）。
+- 真实指针进入 4pt 边缘触发条 → 收起条浮现（约 90ms）→ 真实点击 → 580×1169 贴边面板展开；全程前台仍是 `FullscreenTest`，未退出全屏。
+- 原型进程 `AXIsProcessTrusted() == false`；`otool -L` 与 `nm -u` 未见 CGS / SkyLight / SLS / MultitouchSupport 等私有框架或符号。
+- 主屏 `safeAreaInsets.top = 38pt`，与全屏窗口顶部 39pt 缺口吻合（缺口来自刘海安全区）；外接屏 `safeAreaInsets` 全 0。
+
+**SDK 核查（本次用探针文件实际编译，typecheck 通过）**
+
+| API | 位置 | 结论 |
+|---|---|---|
+| `NSPanel(.nonactivatingPanel)`、`becomesKeyOnlyIfNeeded`、`isFloatingPanel` | AppKit `NSPanel.h` | 公开 |
+| `collectionBehavior`：`canJoinAllSpaces` / `fullScreenAuxiliary` / `stationary` / `ignoresCycle` | AppKit `NSWindow.h` | 公开（Managed·Transient·Stationary 三选一；FullScreenPrimary·Auxiliary·None 三选一；ParticipatesInCycle·IgnoresCycle 二选一） |
+| `NSScreen.safeAreaInsets`（12.0+）、`visibleFrame`、`localizedName`、`deviceDescription[NSScreenNumber]` | AppKit `NSScreen.h` | 公开 |
+| `CGDisplayCreateUUIDFromDisplayID` | **ColorSync** `ColorSyncDevice.h`（10.4+） | 公开；Swift 侧返回 `Unmanaged<CFUUID>`，需 `takeRetainedValue()` |
+| `NSApplication.didChangeScreenParametersNotification` | AppKit | 公开（**不存在** `NSScreen.screensDidChangeNotification` 这个成员） |
+| `CGWindowListCopyWindowInfo` + `kCGWindowBounds` / `Layer` / `OwnerPID` / `IsOnscreen` / `Name` | CoreGraphics `CGWindow.h` | 公开（无录屏权限时窗口标题可能缺失，方案不依赖标题） |
+| `NSWorkspace.openApplication(at:configuration:)`、`icon(forFile:)`、`runningApplications`、启动/退出/隐藏/激活通知 | AppKit | 公开；`activate(options: [.activateIgnoringOtherApps])` 自 macOS 14 弃用，改用 `activate(options: [])` |
+| `AXUIElementCreateApplication`、`AXUIElementCopy/SetAttributeValue`、`kAXWindowsAttribute`、`kAXMinimizedAttribute`、`kAXTitleAttribute`、`AXIsProcessTrustedWithOptions`、`AXObserverCreate` | HIServices `AX*.h` | 公开 |
+| `kAXStatusLabelAttribute`（角标） | — | **本机 SDK 头文件中不存在该常量**；只能以字符串 `"AXStatusLabel"` 查询，属未文档化属性名，见 §7.5、§12 |
+| `SMAppService.mainApp` | ServiceManagement | 公开 |
+| `RegisterEventHotKey` | Carbon HIToolbox `CarbonEventsCore.h` | 公开 |
+| SQLite3（只读） | 系统库 | 公开 |
+
+**未覆盖**：右/上/下边缘、外接屏全屏、macOS 26、键盘输入、Esc/点击外部收起、移出自动隐藏、原生 Dock 让位、全屏检测、跨屏拖放。
+
+### 0.3 关键待验项（详见 §12）
+
+| # | 事项 | 一句话 |
+|---|---|---|
+| 1 | 可成为 key 的非激活面板在全屏 Space 上能否收键盘且不抢前台 | 决定搜索框能否成立 |
+| 2 | 全屏检测（窗口铺满 ≠ 原生全屏） | 决定"全屏时隐藏"是否可靠 |
+| 3 | 原生 Dock 让位（自动隐藏时公开 API 看不到弹出时机） | 决定同边共存策略 |
+| 4 | 角标 `AXStatusLabel` 可用性与 Apple App 覆盖度 | 角标已定保留为默认关闭的实验开关，此项只影响覆盖度说明 |
+| 5 | 固定自签证书能否让辅助功能授权跨版本延续 | 决定升级体验 |
+| 6 | 旧 Launchpad 库 schema | 决定导入能否做 |
+
+---
+
+## 1. 目标与范围
+
+### 1.1 定位
+
+屏幕边缘常驻的启动台抽屉：收起时是一条贴边的 Dock；点"启动台"入口或按热键后，从所在边展开启动台大面板，可分页浏览、使用文件夹、搜索过滤、拖拽整理；全屏时自动隐藏，鼠标移到对应屏幕边缘时浮现。
+
+### 1.2 v1 做
+
+全局应用库（扫描 + 文件夹/分页）、旧 Launchpad 布局导入、每屏固定不同 App/文件夹、每屏多个 Dock（每边最多一个）、从所在边展开贴边面板、拖拽整理、搜索过滤、运行中指示、最小化/恢复（辅助功能）、角标（辅助功能，实验开关）、全屏隐藏 + 边缘浮现、与原生 Dock 共存并避让 Dock 带（任何边不侵入；同边时 LaunchDock 在原生 Dock 靠屏幕中心一侧，间距 8pt；1 秒内跟随 Dock 尺寸/位置变化整体退开；全屏 Space 恢复整屏高度）、窗口避让（辅助功能，可选：在桌面 Space 为每个 Dock 预留整条边带，其他应用的常规窗口缩放/拖动/最大化进入边带时被推回带外）、可选深度隐藏原生 Dock、全局热键、开机启动、菜单栏与设置。
+
+### 1.3 v1 不做
+
+窗口预览与任何录屏权限、四指/五指手势（私有 API）、按 Space 切换内容（需私有 CGS）、系统级桌面工作区预留（无公开 API；仅以辅助功能实现窗口避让，见 §7.5）、组件/Shelf/系统监控、CLI/TUI、热角、经典全屏启动台、卸载器、右键菜单、内置更新器、使用统计。
+
+### 1.4 已冻结的产品口径【已定】
+
+| 议题 | 决定 |
+|---|---|
+| 窗口预览 | 不做，永不请求录屏权限 |
+| 辅助功能权限 | 按需申请；启动器核心零权限；拒绝时优雅降级 |
+| 原生 Dock 同边 | 允许同时出现；LaunchDock 位于原生 Dock 靠屏幕中心一侧，间距 8pt；底边在上、顶边在下、左边在右、右边在左 |
+| 原生 Dock 自动隐藏且同边 | 始终预留估算厚度，不依赖能否检测到弹出时机；另在设置中提供"离边距离"可调 |
+| 运行中 App 点击行为 | 采用系统 Dock 行为：点击前台 App 最小化其窗口，再点恢复 |
+| 角标 | 保留在 v1，作为默认关闭的实验开关 |
+| 数据 | 全局唯一应用库；每屏可固定不同 App 与文件夹；复制 Dock 只复制配置 |
+| 形态 | 每屏允许多个 Dock，每边最多一个（每屏最多 4 个） |
+| 展开 | 从所在边展开贴边大面板，不切桌面、不挤压其他窗口 |
+| 界面语言 | 支持 English 与简体中文，默认 English；选择存配置并在设置中即时切换 |
+| 分发 | MIT、开源、免费；不公证、不上架；README 提供移除隔离命令；发布用固定自签证书（【待验】授权延续） |
+| 私有 API | 不使用 |
+
+---
+
+## 2. 技术选型
+
+| 项 | 选择 | 理由 | 备选 |
+|---|---|---|---|
+| 语言与工具链 | Swift 6（swift-tools 6.x），Xcode 26 或 CLT；最低 macOS 26.0 | 目标用户是 macOS 26+ | — |
+| 工程形态 | SwiftPM `Package.swift` 为唯一源码真相 + `scripts/build_app.sh` 组装 `.app` | 无 `.xcodeproj` 合并冲突、CI 友好、同类开源项目已有先例 | Xcode 工程（预览方便，但冲突多） |
+| 窗口层 | AppKit：`NSPanel` + `NSTrackingArea` + `NSHostingView` | 贴边、非激活、跨 Space、层级控制只有 AppKit 能精确做到 | 纯 SwiftUI 窗口（层级与触发区控制不足） |
+| 内容层 | SwiftUI（网格、文件夹、设置） | 开发效率高 | 拖拽重排不足时改用 `NSCollectionView`（§12-8） |
+| 持久化 | JSON 文件（原子写 + 版本迁移 + 备份） | 可 diff、可手改、迁移显式、体量小 | SwiftData/CoreData（迁移黑盒、文件不可读） |
+| 图标 | `NSWorkspace.icon(forFile:)` + 自建 LRU 缓存 | 公开 API、免权限 | — |
+| 热键 | Carbon `RegisterEventHotKey` | 免权限 | `CGEventTap`（需权限） |
+| 登录项 | `SMAppService.mainApp` | 公开、13.0+ | — |
+| 旧布局导入 | 系统 SQLite3 只读 | 无需第三方库 | — |
+| 第三方依赖 | 原则上零依赖 | 便于审计私有 API 与许可 | 确需引入时只允许 MIT/Apache-2.0，并列入 LICENSE 附注 |
+
+### 2.1 硬约束
+
+- 不链接、不调用私有框架与私有符号；门禁：`otool -L` + `nm -u` 扫描 + 源码中禁止 `import` 私有框架名。
+- 不使用未在公开头文件声明的 API。**唯一登记的例外**：角标读取使用字符串属性名 `"AXStatusLabel"`（AX 框架公开，该属性名未文档化）——【已定】保留在 v1，作为默认关闭的实验开关（§14-Q1）。
+- 不请求录屏、输入监控、自动化（Apple Events）、完全磁盘访问权限；`Info.plist` 不得出现对应用途描述键（门禁检查）。
+- 不启用 App Sandbox（商店外分发；沙盒会阻断任意路径启动与旧库读取）。
+- 不修改用户系统 Dock 偏好作为默认行为；仅在用户显式开启"深度隐藏原生 Dock"时写入并在退出时恢复。
+
+---
+
+## 3. 总体架构
+
+```mermaid
+graph TD
+  App[LaunchDockApp 入口 / 菜单栏 / 设置] --> Coord[DockCoordinator]
+  App --> HK[HotkeyManager]
+  App --> Login[LoginItemManager]
+  App --> Store[ConfigStore]
+  Coord --> DM[DisplayManager]
+  Coord --> FS[FullscreenObserver]
+  Coord --> ND[NativeDockObserver]
+  Coord --> DI["DockInstance × N（每屏每边一个）"]
+  DI --> Trig[EdgeTriggerPanel 触发条]
+  DI --> Strip[DockStripPanel 收起条]
+  DI --> Panel[LaunchpadPanel 展开面板]
+  DI --> Run[RunningAppsMonitor]
+  DI --> AX[AccessibilityServices 按需]
+  Panel --> Lib[AppLibrary + 图标缓存]
+  Lib --> Import[LaunchpadImporter]
+  Store --> Files[(config.json + backups)]
+```
+
+### 3.1 模块职责
+
+| 模块 | 职责 | 关键公开 API | 线程 |
+|---|---|---|---|
+| `LaunchDockApp` | 生命周期、状态栏图标、设置窗口、菜单 | `NSStatusItem`、`NSApplication` | 主线程 |
+| `DockCoordinator` | 按配置与屏幕创建/销毁/更新 `DockInstance`；全局唯一展开；响应屏幕变化 | — | 主线程 |
+| `DisplayManager` | 枚举屏幕、UUID 映射、镜像/重连/冲突处理 | `NSScreen`、`CGDisplayCreateUUIDFromDisplayID`、`didChangeScreenParametersNotification` | 主线程 |
+| `FullscreenObserver` | 每屏"是否被全屏占用"的启发式判定 | `CGWindowListCopyWindowInfo`、`activeSpaceDidChangeNotification` | 后台采样 + 主线程应用 |
+| `NativeDockObserver` | 原生 Dock 所在边与占位厚度 | `NSScreen.visibleFrame`、`UserDefaults.persistentDomain(forName:)` | 主线程 |
+| `DockInstance` | 单个 Dock 的状态机与三块面板、几何计算（含安全区与原生 Dock 偏移） | `NSPanel`、`NSTrackingArea`、`NSHostingView` | 主线程 |
+| `AppLibrary` | 扫描、索引、文件夹/分页模型、缺失应用、图标缓存 | `FileManager`、`Bundle`、`NSWorkspace.icon(forFile:)` | 后台扫描，主线程发布 |
+| `LaunchpadImporter` | 只读导入旧布局 | SQLite3 | 后台 |
+| `RunningAppsMonitor` | 运行态与指示点 | `NSWorkspace.runningApplications` 及通知 | 主线程 |
+| `AccessibilityServices` | 权限检测、最小化/恢复、角标镜像（懒启动、可撤销） | `AXUIElement*`、`AXIsProcessTrusted*` | 后台队列 |
+| `ConfigStore` | 读写、迁移、备份、损坏恢复 | `FileManager.replaceItemAt` | 串行队列 |
+| `HotkeyManager` / `LoginItemManager` | 全局热键 / 开机启动 | `RegisterEventHotKey` / `SMAppService` | 主线程 |
+
+### 3.2 依赖方向
+
+UI 层依赖 Core 层；Core 层不依赖 UI。`AccessibilityServices` 与 `FullscreenObserver` 走协议，便于单测注入替身。所有几何计算与状态机转移写成纯函数（注入时钟与屏幕几何），便于单元测试与变异测试。
+
+---
+
+## 4. 数据模型与持久化
+
+### 4.1 实体（Swift 伪代码）
+
+```swift
+struct AppItem: Codable {            // 唯一键：bundleID
+    let bundleID: String
+    var name: String                 // CFBundleDisplayName → CFBundleName → 文件名
+    var path: String
+    var isSystem: Bool
+    var isMissing: Bool              // 扫描不到时置位，保留引用
+}
+
+struct Folder: Codable, Identifiable {
+    let id: UUID
+    var name: String
+    var appIDs: [String]             // 有序，元素为 bundleID
+}
+
+enum LibraryNode: Codable { case app(String); case folder(UUID) }
+
+struct AppLibrary: Codable {
+    var apps: [String: AppItem]
+    var folders: [UUID: Folder]
+    var pages: [[LibraryNode]]       // 顺序即位置
+    var hidden: Set<String>          // 用户隐藏的应用
+}
+
+enum Edge: String, Codable { case left, right, bottom, top }
+
+enum PinnedItem: Codable { case app(String); case folder(UUID); case launcher; case separator }
+
+struct DockConfig: Codable, Identifiable {
+    let id: UUID
+    var edge: Edge                   // 同一 DisplayProfile 内唯一
+    var pinned: [PinnedItem]
+    var appearance: Appearance       // 图标尺寸、间距、圆角、主题、标签、离边距离
+    var behavior: Behavior           // 全屏隐藏、边缘触发延时、自动隐藏、指示点、角标
+}
+
+struct DisplayProfile: Codable {
+    var displayUUID: String
+    var displayName: String
+    var docks: [DockConfig]          // 每边最多一个
+}
+
+struct GlobalSettings: Codable {
+    var hotkeys: Hotkeys
+    var launchAtLogin: Bool
+    var showMenuBarIcon: Bool
+    var fullscreenMode: FullscreenMode   // auto / alwaysPinned / edgeOnly
+    var nativeDockPolicy: NativeDockPolicy
+    var launchpadImport: ImportState
+    var language: AppLanguage            // en（默认）/ zh-Hans
+}
+
+struct ConfigDocument: Codable {
+    var schemaVersion: Int
+    var settings: GlobalSettings
+    var library: AppLibrary
+    var displays: [String: DisplayProfile]
+}
+```
+
+### 4.2 引用完整性
+
+- 应用以 `bundleID` 为唯一键，不用路径；同 bundleID 多副本时保留用户选定路径。
+- **应用缺失**（卸载或扫描不到）：库项标记 `isMissing`，图标位显示占位并提供"重新定位 / 移除"；引用它的文件夹与 Dock 固定项**保留引用**（不静默删除，重装后自动恢复）。【提议】
+- **删除文件夹**：库页面与所有 Dock 固定项中的该文件夹引用一并移除，操作前二次确认。
+- **复制 Dock 到目标屏目标边**：目标边已有 Dock 时弹确认"覆盖 / 取消"，不静默覆盖。【提议】
+- **UUID 冲突**（两块屏 EDID 完全相同）：为后来者生成带后缀的实例键并在 UI 标注"无法可靠区分"；配置先到先得，不自动合并。【待验】
+- **镜像屏**：镜像期间只在主屏保留 Dock，副屏不显示；解除镜像后按 UUID 恢复。【提议】
+
+### 4.3 持久化
+
+- 路径：`~/Library/Application Support/LaunchDock/config.json`；备份 `backups/config-<时间戳>.json`，保留最近 10 份。
+- 写入：临时文件 + `FileManager.replaceItemAt` 原子替换；失败保留旧文件并在 UI 提示。
+- 迁移：`schemaVersion` + 逐级迁移函数；未知字段宽容解码不丢数据。
+- 损坏恢复：解析失败时把原文件改名为 `config.corrupt-<时间戳>.json`，回退默认配置并提示。
+- 不存图标二进制，不存任何使用统计。
+
+---
+
+## 5. 显示器与多屏
+
+- 枚举 `NSScreen.screens` → `deviceDescription[NSScreenNumber]` → `CGDirectDisplayID` → `CGDisplayCreateUUIDFromDisplayID`（ColorSync，公开）得到稳定 UUID；**不持久化** `CGDirectDisplayID`。
+- 变化事件：`NSApplication.didChangeScreenParametersNotification`；锁屏/唤醒用 `NSWorkspace.sessionDidBecomeActiveNotification` 强制重排。
+- 重连：按 UUID 找回 `DisplayProfile`；UUID 找不到时**不按名称或分辨率猜测**，提示"新屏幕"由用户决定。
+- 每屏最多 4 个 Dock（每边一个）。几何：左/右为全高（避开顶部菜单栏与安全区）；上边位于菜单栏下方；下边贴底；原生 Dock 同边时向屏幕中心偏移 8pt。
+- 【待验】同型号双屏 UUID 是否稳定区分；镜像、DisplayLink、扩展坞、唤醒后的表现（§12-7、§12-10）。
+
+---
+
+## 6. 交互状态机
+
+```mermaid
+stateDiagram-v2
+    [*] --> desktopPinned
+    desktopPinned --> fullscreenHidden: 该屏检测到全屏
+    fullscreenHidden --> desktopPinned: 全屏结束
+    fullscreenHidden --> revealed: 指针进入触发条（延时 80ms）
+    revealed --> fullscreenHidden: 指针离开触发条与收起条（延时 450ms）
+    desktopPinned --> expanded: 点击"启动台"入口 / 热键
+    revealed --> expanded: 点击"启动台"入口 / 热键
+    expanded --> desktopPinned: Esc / 点击外部 / 启动应用 / 切 Space（桌面态）
+    expanded --> fullscreenHidden: 同上（全屏态）
+```
+
+### 6.1 状态定义
+
+| 状态 | 收起条 | 触发条 | 展开面板 |
+|---|---|---|---|
+| `desktopPinned`（桌面常驻） | 显示 | 不需要 | 隐藏 |
+| `fullscreenHidden`（全屏隐藏） | 隐藏 | 显示（4pt） | 隐藏 |
+| `revealed`（全屏下浮现） | 显示 | 显示 | 隐藏 |
+| `expanded`（面板展开） | 隐藏 | 显示 | 显示 |
+
+### 6.2 规则
+
+- 收起条上的 App 图标采用系统 Dock 行为【已定】：未运行 → 启动；运行中但不在前台 → 激活；已在前台 → 最小化其窗口，再次单击恢复。"启动台"入口：单击 = 展开面板。
+- 最小化/恢复需要辅助功能权限；未授权时"已在前台"的单击退化为无操作，不弹窗。
+- 每个 Dock 有"离边距离"设置（【提议】默认 0pt = 贴边，范围 0–40pt）；同边有原生 Dock 时，实际偏移 = 原生 Dock 厚度 + 8pt 间距 + 离边距离。
+- 全局同一时间只允许一个 `expanded`；展开另一个 Dock 时自动收起当前面板。【提议】
+- 收起条件：Esc、点击面板外、启动应用、切换 Space、该屏进入全屏。拖拽进行中不收起；拖拽取消（Esc）回到展开前状态且布局不变。
+- 计时默认值【提议】：触发延时 80ms、隐藏延时 450ms、展开/收起动画 180ms、触发条宽 4pt、收起条图标 48pt、面板宽（左右）`min(580, 55% 屏宽)`、面板高（上下）`min(440, 55% 屏高)`。
+
+### 6.3 键盘与焦点（原型未覆盖，必须先验）
+
+搜索框需要键盘输入，因此展开面板必须是**可成为 key 的非激活面板**（`nonactivatingPanel` + `canBecomeKey = true`），做到"能收键盘、不激活 LaunchDock、不把全屏 App 挤出前台"。原型的 `canBecomeKey = false` 只用于验证浮现与展开，产品版必须改。
+
+【待验】在原生全屏 Space 上：键盘事件是否送达该面板；面板成为 key 后全屏 App 是否仍为 frontmost、是否退出全屏；Esc 是否可收到。验收与回退见 §12-1。
+
+---
+
+## 7. 关键子系统
+
+### 7.1 应用库扫描
+
+- 目录：`/Applications`、`/System/Applications`、`/Applications/Utilities`、`~/Applications`、`/System/Library/CoreServices/Applications`；【提议】允许用户添加自定义来源。
+- 过滤：仅 `.app` 且 `Bundle` 可解析、`CFBundleIdentifier` 非空；跳过内嵌 Helper；`LSUIElement` 后台应用默认不进库【提议，可在设置中显示】。
+- 触发：启动时、用户手动重新扫描、目录变化（FSEvents，公开 API）、兜底低频重扫（【提议】6 小时）。
+- 性能：扫描与图标解码在后台队列；图标按尺寸分桶 LRU 缓存（【提议】每桶上限 256 张）；主线程只做 UI。
+- 增量：按 bundleID 集合比对，新增/移除分别处理；仅在路径或版本变化时刷新已有项。
+
+### 7.2 旧 Launchpad 布局导入（spike 先行）
+
+- 数据源：`/private$(getconf DARWIN_USER_DIR)com.apple.dock.launchpad/db/db`，只读打开（`SQLITE_OPEN_READONLY`）。
+- 方法：先 dump `sqlite_master` 确认表结构，再映射为页面、应用、文件夹、文件夹内应用与顺序。
+- 【待验】schema 是否随系统版本变化；升级到 26/27 后旧库是否仍存在；全新安装的机器没有旧库。
+- 回退：schema 不识别或读取失败 → 跳过导入，用扫描结果按名称生成默认库，并提示"未能导入旧布局"。
+- 语义：一次性、只读、可重复；再次导入会覆盖当前库布局，需二次确认。【提议】
+
+### 7.3 原生 Dock 让位（spike 先行）
+
+- 目标：同屏同边同时出现时，LaunchDock 在原生 Dock 靠屏幕中心一侧，间距 8pt。
+- 判定方法（仅公开 API）：
+  1. `NSScreen.visibleFrame` 与 `frame` 的差值 → 该屏被系统 Dock / 菜单栏占用的边距（原生 Dock **常显**时精确）。
+  2. `UserDefaults.standard.persistentDomain(forName: "com.apple.dock")` 读取 `autohide`、`orientation`、`tilesize` → 估算自动隐藏时的厚度与所在边。
+- 策略【已定】：同屏同边时**始终预留**原生 Dock 厚度，不依赖能否检测到弹出时机。
+  - 常显：厚度取 `visibleFrame` 精确值。
+  - 自动隐藏：厚度取估算值（由 `tilesize` 等偏好推算）；原生 Dock 隐藏期间，LaunchDock 与屏幕边缘之间会留出这段空隙。
+  - 实际偏移 = 原生 Dock 厚度 + 8pt 间距 + 该 Dock 的"离边距离"设置（【提议】默认 0pt，范围 0–40pt）。
+- 限制（必须写进 UI 与文档）：
+  - 自动隐藏时 `visibleFrame` 不反映 Dock 何时弹出，公开 API 无法得知原生 Dock 此刻是否可见，因此只能预留。
+  - 放大效果会改变实际厚度，估算偏小；【待验】。
+  - 原生 Dock 在另一块屏时本屏 `visibleFrame` 不受影响，判定自然正确。
+- 回退：检测失败 → 不预留、贴边，并在设置中提示"无法检测系统 Dock 位置"。
+
+### 7.4 全屏检测（启发式，spike 先行）
+
+- 需求：该屏有全屏应用时隐藏收起条（只留触发条）；桌面时常驻。
+- 方法：`CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements])` 中，layer 为 0、owner 不是 Dock / WindowServer / 本 App、bounds 覆盖该屏 `frame`（宽高差 < 2pt）的窗口 → 视为该屏被全屏占用；`activeSpaceDidChangeNotification` 触发重算。
+- 限制：**窗口铺满屏幕 ≠ 原生全屏**（最大化窗口、无边框全屏游戏、演示模式都会命中）；菜单栏是否隐藏可作辅助信号；多窗口平铺会误判。不承诺 100% 准确。
+- 回退：设置提供三档 `fullscreenMode`：`auto`（启发式）/ `alwaysPinned`（始终常驻）/ `edgeOnly`（始终只留触发条，最安全）；判定异常时默认 `edgeOnly`。
+
+### 7.5 完整 Dock 模式（辅助功能按需）
+
+- 权限检测 `AXIsProcessTrusted()`；引导 `AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt: true])`；一键打开"隐私与安全性 → 辅助功能"设置面板。
+- **最小化 / 恢复**【已定】：采用系统 Dock 行为。目标 App 的 `kAXWindowsAttribute` → 窗口元素 → 读/写 `kAXMinimizedAttribute`；单击前台 App 时最小化其窗口，再次单击时激活并取消最小化。未授权时该单击退化为无操作；不支持 AX 的窗口（部分非 Cocoa 应用）跳过。
+- **角标镜像**【已定保留】：读取系统 Dock 进程的 AX 树（`AXUIElementCreateApplication(dockPID)` → `kAXChildrenAttribute` → 子角色 `AXApplicationDockItem` → 属性 `AXStatusLabel`）。
+  - **风险**：`AXStatusLabel` 不在本机 SDK 的公开常量中，属未文档化属性名（AX 框架本身公开）；系统升级可能改变 Dock 的 AX 树而静默失效；第三方资料称 Apple 系 App 角标读不到（【待验】）。
+  - 处置：默认**关闭**的实验开关；读不到就不显示；不影响其他功能；覆盖度实测见 §12-4。
+- **运行中指示**：`NSWorkspace.runningApplications` + 启动/退出/隐藏/取消隐藏通知，无需权限。
+- **窗口避让（桌面空间预留的公开 API 近似）**【已定沿用】：macOS 没有第三方修改屏幕可用区（`visibleFrame`）的公开 API；改为在桌面 Space 通过辅助功能把其他应用的常规窗口挡在 LaunchDock 保留的边带之外，需授权，未授权自动不生效；设置项 `windowAvoidanceEnabled` 默认开启，可关闭。
+  - 边带：`SpaceReservationBuilder.band(edge:layout:)` 取折叠收起条的外侧边界（左=strip.maxX、右=strip.minX、底=strip.maxY、顶=strip.minY）；每条边带从物理屏幕边缘到该边界，覆盖整条屏幕边（同边为原生 Dock 厚度 + 8pt 间距 + 收起条厚度；跨边如左侧 Dock 为收起条右沿）；全屏 Space 不计算边带。
+  - 规划：Core 的 `WindowAvoidancePlanner.adjustedFrame(windowFrame:previousFrame:bands:limits:)` 为纯函数，AppKit 坐标；单边缩放/最大化保持对侧边缘并收缩进入边带的一侧；纯移动（尺寸不变）整体推回、尺寸不变；收缩会小于最小尺寸（默认 120×80）时整体推出；对边同时存在时收进剩余区间，不可满足时稳定贴住下界；偏差 <0.5pt 不产生写入。
+  - 引擎：`WindowAvoidanceEngine` 按窗口 key 记录上次合规帧/在途帧/拒绝记录；每窗口同一时刻只发一次 AX 写入，读回确认（容差 1.5pt）；读回不符重试，连续 3 次或读回与写入前相同则标记拒绝并停止追着同一应用改窗口；边带变化（`updateDisplays`）或窗口移动到不同帧时清空拒绝状态重试。
+  - AX 服务：App 层 `WindowAvoidanceService` 在私有串行队列上工作；只观察普通激活策略（`NSWorkspace.runningApplications`，排除自身 PID）的应用，经 `AXObserverCreate` 监听应用级 `AXWindowCreated`/`AXFocusedWindowChanged` 与窗口级 `AXWindowMoved`/`AXWindowResized`，窗口须为 `AXWindow` 且子角色为标准窗口（`AXStandardWindow` 或缺省）、未最小化；坐标转换 `AppKit y = 主屏高度 - CG maxY`；写入只设 `AXSize`/`AXPosition`，读回后才算完成；每 1.5s 兜底扫描 + 应用启动/退出通知重排；窗口超过 3 次调整失败记为 `window_avoidance_rejected`。触发日志：`window_avoidance_started` / `window_avoidance_stopped` / `window_avoidance_adjusted` / `window_avoidance_rejected`。
+  - 边界：不是系统级预留（不改变系统事件流、其他工具/应用可能再次改动窗口）；仅标准窗口，面板/弹窗/全屏 Space/自绘非标准窗口不处理；有最小尺寸限制的应用可能拒绝缩窄后仅被整体推离；全屏启发式误判会临时停用该屏边带；关闭开关不还原已移动窗口；开启瞬间会把当前落入边带的窗口一次性推出（如贴左的全宽窗口）。
+- **权限撤销**：每次调用前检查；被撤销时功能置灰并提示，不崩溃、不反复弹窗；升级后授权失效时提示"移除旧条目后重新添加"。
+
+### 7.6 热键 / 菜单栏 / 设置 / 登录项
+
+- 热键：Carbon `RegisterEventHotKey`；【提议】默认"展开/收起当前屏启动台"；注册失败（被占用）在设置中提示并允许重设。
+- 菜单栏：`NSStatusItem`，`accessory` 激活策略（无 Dock 图标）；菜单含设置、重新扫描、导入旧布局、显示/隐藏全部 Dock、退出。
+- 设置：SwiftUI 常规窗口，页签为通用、显示器与 Dock、外观、快捷键、权限、导入、关于。
+- 登录项：`SMAppService.mainApp.register()`；状态为"需用户批准"时提示。
+
+### 7.7 拖放
+
+- 库内重排、拖到文件夹建组、拖出文件夹、拖到 Dock 固定项、从 Finder 拖入应用。
+- 跨屏拖放与拖到 Finder（提供文件 URL）需要实测；【待验】。
+- 取消（Esc）或失败时布局不变，不留半成品。
+- 承载方式：先试 SwiftUI 网格；不足则改 `NSCollectionView`（§12-8）。
+
+---
+
+## 8. 权限矩阵
+
+| 能力 | 权限 | 说明 |
+|---|---|---|
+| 贴边常驻、展开/收起、文件夹、应用库、拖拽、热键、开机启动、旧布局导入 | 无 | 公开 API |
+| 扫描 / 启动 / 激活 / 隐藏 App、运行中指示 | 无 | 非沙盒分发 |
+| 最小化 / 恢复窗口 | 辅助功能（按需） | macOS 27 中名为"设备控制与数据访问" |
+| 通知角标 | 辅助功能（按需） | 依赖未文档化属性名 `AXStatusLabel`；Apple App 覆盖度【待验】；默认关闭 |
+| 窗口预览 / 录屏 | **永不请求** | v1 不做窗口预览 |
+| 输入监控 / 自动化 / 完全磁盘访问 | 不需要 | — |
+
+辅助功能权限是系统级"全有或全无"，无法只授权角标或只授权最小化。策略：启动器核心零权限；首次开启相关功能时引导授权；拒绝时置灰并解释。
+
+---
+
+## 9. 实施里程碑
+
+粗估为单人工作量，仅用于排期参考。
+
+| 里程碑 | 范围 | 依赖 | 验收标准 | 粗估 |
+|---|---|---|---|---|
+| **M0 工程骨架** | SwiftPM 包、`.app` 打包脚本、门禁脚本、目录结构、LICENSE | — | `scripts/verify.sh` 全绿；产出可启动的菜单栏 App | 1–2 天 |
+| **M1 数据层** | 模型、`ConfigStore`（原子写/迁移/备份/损坏恢复）、引用完整性规则 | M0 | 单元测试覆盖迁移与损坏恢复；变异测试通过 | 2–3 天 |
+| **M2 应用库** | 扫描、索引、图标缓存、缺失应用、增量更新；旧库 schema 调研（只读 dump） | M1 | 300 个应用扫描 < 2s；卸载后显示占位且引用保留 | 3–4 天 |
+| **M3 单 Dock 贴边与状态机** | 左边缘 → 四边缘；触发条/收起条/展开面板；桌面常驻与边缘触发；**键盘焦点 spike** | M1 | 原型 harness 扩展到四边缘并全部 PASS；键盘焦点结论落地 | 4–6 天 |
+| **M4 启动台面板内容** | 网格、分页、文件夹、搜索、拖拽整理 | M2、M3 | 拖拽重排/建文件夹/拖出/搜索可用；取消拖拽不改布局 | 5–8 天 |
+| **M5 多屏与多 Dock** | UUID 映射、每边一个、复制配置、拔插恢复、镜像与冲突处理 | M3 | 双屏拔插后配置回到原屏；复制到已占用边有确认 | 3–5 天 |
+| **M6 全屏与原生 Dock 协同** | 全屏检测（三档开关）、原生 Dock 让位、可选深度隐藏 | M3、M5 | 全屏判定与真值一致率达标；同边不重叠 | 3–5 天 |
+| **M7 完整 Dock 模式** | 运行指示、最小化/恢复、角标实验开关、权限引导与撤销处理 | M3 | 未授权时全部功能可用且无弹窗骚扰；授权后最小化/恢复可用 | 3–5 天 |
+| **M8 旧布局导入** | 导入器（只读）、覆盖确认、失败回退 | M2 | 升级机可导入页面/文件夹/顺序；失败时回退默认库 | 2–4 天 |
+| **M9 设置与入口** | 设置窗口、菜单栏、全局热键、开机启动 | M3–M8 | 设置项即时生效并持久化；热键冲突有提示 | 2–3 天 |
+| **M10 发布准备** | 通用二进制、固定自签证书签名、README 与安装命令、回归门禁、截图 | 全部 | 干净机器按 README 安装可用；门禁全绿 | 2–3 天 |
+
+合计约 30–48 人日（粗估）。
+
+---
+
+## 10. 测试策略
+
+- **单元测试（Swift Testing）**：模型与引用完整性、迁移、几何计算（安全区、原生 Dock 偏移）、状态机（注入时钟）、UUID 映射、搜索匹配、全屏判定与 Dock 让位的纯函数。
+- **集成测试**：`ConfigStore` 原子写与损坏恢复；扫描器对临时目录；导入器对 fixture 数据库。
+- **UI 实测（沿用原型 harness）**：真实指针 + 真实全屏 + 截图 + JSONL 日志断言；每条断言都能被变异（删事件、改前台、改几何）弄红，防止假绿。
+- **门禁 `scripts/verify.sh`**：构建、单元测试、私有符号扫描（`otool -L` / `nm -u`）、禁止的 `import` 与字符串扫描、`Info.plist` 权限键扫描、文档计数。
+- **变异测试**：对状态机、全屏判定、Dock 让位、门禁脚本做"改回 bug 必须变红"。
+- **手工验收清单**：双屏、拔插、镜像、锁屏、休眠唤醒、系统升级后回归。
+
+---
+
+## 11. 性能与稳定性预算【提议】
+
+| 指标 | 目标 |
+|---|---|
+| 冷启动到首个 Dock 可见（100 个应用） | < 1.5s |
+| 扫描 300 个应用（后台） | < 2s |
+| 面板展开动画 | 60fps（ProMotion 120fps 尽力） |
+| 常驻内存 / 图标缓存 | < 150MB / ≤ 64MB |
+| 屏幕变化、拔插后重排 | < 500ms |
+| 全屏切换响应 | < 300ms |
+| 发布前浸泡（多屏 + 全屏 + 拔插 + 休眠） | 48 小时无崩溃 |
+
+---
+
+## 12. 风险与待验证清单
+
+| # | 风险 | 影响 | 验证方法 | 验收 | 回退 |
+|---|---|---|---|---|---|
+| 1 | 可 key 的非激活面板在全屏 Space 收不到键盘或抢前台 | 搜索不可用 / 全屏被打断 | spike：在全屏 helper 上方展开可 key 面板，注入键盘事件 | 全屏 App 仍为 frontmost 且未退全屏；搜索可输入；Esc 可收起 | 搜索改为"点击后激活"，或用独立小窗口承载 |
+| 2 | 全屏检测误判 | 误隐藏或遮挡全屏内容 | 用原型 helper 的原生全屏标志作真值，对比 `CGWindowList` 判定 | 样本（Safari/Chrome/QuickTime/预览/VS Code 全屏 + 最大化窗口）一致率 ≥ 95% | 三档开关，异常时默认 `edgeOnly` |
+| 3 | 原生 Dock 让位 | 重叠或空隙 | 常显 / 自动隐藏 / 放大三种场景实测 | 常显时间距 8pt 不重叠；自动隐藏时按预留厚度不重叠（原生 Dock 隐藏期间允许留空隙）；"离边距离"设置生效 | 不预留、贴边 + 设置提示 |
+| 4 | 角标 `AXStatusLabel` | 读不到或系统升级失效 | 10 个常见 App 实测 | 第三方 App 角标准确；Apple App 读不到则文档说明 | 已定保留为默认关闭的实验开关；读不到不显示 |
+| 5 | 辅助功能授权跨版本延续 | 每次升级重新授权 | 用同一张自签证书签两个构建，升级后读 `AXIsProcessTrusted()` | 仍为 true | README 写"升级后重新授权"步骤 |
+| 6 | 旧 Launchpad 库 schema | 导入失败 | dump schema + 造 fixture | 26/27 升级机可导入页面/文件夹/顺序 | 跳过导入，生成默认库 |
+| 7 | 显示器 UUID 冲突 / 镜像 / DisplayLink | 配置套错屏 | 同型号双屏拔插、镜像切换、扩展坞 | UUID 稳定；冲突有提示；不自动套用 | 不自动套用 + 提示 |
+| 8 | SwiftUI 网格拖拽不足 | 重排或跨屏拖放不可靠 | 原型对比 `NSCollectionView` | 重排、建文件夹、跨屏拖放均可用 | 改用 `NSCollectionView` |
+| 9 | 展开面板在个别全屏 App 上不显示 | 个别 App 失效 | 5 类 App 实测 `fullScreenAuxiliary` | 全部可显示 | 记录已知例外并提供"始终置顶"开关 |
+| 10 | 锁屏 / 唤醒后层级或位置异常 | Dock 消失或错位 | 锁屏、睡眠、唤醒后重排 | 500ms 内恢复 | 监听 `sessionDidBecomeActive` 强制重排 |
+| 11 | FSEvents 监听应用目录 | 权限或性能问题 | 实测新装与卸载 | 5s 内反映 | 定时低频重扫 |
+| 12 | 系统大版本升级破坏 | 需回归 | 每次大版本重跑 harness | 通过 | 降级开关 + 已知例外清单 |
+
+---
+
+## 13. 分发与签名
+
+- **构建**：`scripts/build_app.sh` 产出 `dist/LaunchDock.app`（arm64 + x86_64 通用二进制）；`Info.plist` 设 `LSUIElement=true`，不含 `NSScreenCaptureUsageDescription`、`NSAppleEventsUsageDescription` 等权限用途键。
+- **签名**：维护者持有一张固定自签证书（私钥不入库），所有 Release 用它签名；【待验】TCC 授权跨版本延续（§12-5）。社区构建用自己的证书或 ad-hoc，README 说明会重新授权。
+- **安装**：README 提供 `xattr -dr com.apple.quarantine /Applications/LaunchDock.app`，附 SHA-256 校验值。
+- **升级**：不内置更新器；下载新包覆盖后重新执行上面的命令。
+- **CI**：GitHub Actions 跑构建、单元测试与私有符号扫描；Release 产物由维护者本地签名后上传。
+
+---
+
+## 14. 决策记录
+
+| # | 问题 | 决定 | 日期 |
+|---|---|---|---|
+| Q1 | 角标是否留在 v1（依赖未文档化属性名 `AXStatusLabel`） | 保留为默认关闭的实验开关；读不到不显示，不影响其他功能 | 2026-12-23 |
+| Q2 | 原生 Dock 自动隐藏且与 LaunchDock 同边 | 始终预留估算厚度；另在设置中提供"离边距离"可调 | 2026-12-23 |
+| Q3 | 运行中 App 的点击行为 | 采用系统 Dock 行为：点击前台 App 最小化其窗口，再点恢复 | 2026-12-23 |
+
+后续新增决策追加到本表，不改写历史行。
+
+---
+
+## 附录 A 目录结构
+
+```
+LaunchDock/
+├── LICENSE                      # MIT
+├── README.md                    # 安装（含 xattr）、使用、构建
+├── docs/PLAN.md                 # 本文件
+├── Package.swift
+├── Sources/
+│   ├── LaunchDockApp/           # 入口、菜单栏、设置
+│   ├── LaunchDockCore/          # 模型、配置、应用库、显示器、检测、权限
+│   └── LaunchDockUI/            # 触发条、收起条、展开面板、设置视图
+├── Tests/LaunchDockTests/
+├── scripts/
+│   ├── build_app.sh             # 组装并签名 .app
+│   ├── verify.sh                # 门禁
+│   └── ui_harness/              # 真实指针 + 全屏实测
+└── prototype/                   # 本次最小原型（构建、日志与截图为本地产物，不入库）
+```
+
+## 附录 B 复现原型验证
+
+需保持屏幕解锁；脚本使用真实鼠标事件并临时进入一次全屏，约 10 秒后自动清理进程。
+
+```bash
+cd LaunchDock
+bash prototype/build.sh
+caffeinate -d -u -t 90 bash prototype/run_validation.sh
+```
+
+## 附录 C 术语
+
+- **收起条**：贴边常驻的图标条（桌面态可见）。
+- **触发条**：屏幕边缘 4pt 宽的不可见区域，全屏隐藏时用于唤出收起条。
+- **展开面板**：从所在边展开的启动台大面板。
+- **原生 Dock**：macOS 系统 Dock。
+- **spike**：为验证单一技术风险而做的短周期试验，先于正式实现。
+
+---
+
+## 附录 D 实施记录（2026-12-23）
+
+### D.1 已落地
+
+- 工程：SwiftPM（`LaunchDockCore`、`LaunchDockApp/LaunchDock`、`LaunchDockTests`）；`scripts/build_app.sh` 产出通用二进制（arm64 + x86_64）的 `dist/LaunchDock.app`；`scripts/audit.sh`、`scripts/verify.sh`、`scripts/ui_harness/`。
+- 数据层：`ConfigDocument`（含自定义 Codable，解决 `[UUID: AppFolder]` 被编码为数组的问题）、`ConfigStore`（原子替换、10 份备份轮转、损坏隔离、未来 schema 保护、schema 0→1 迁移）、`ConfigValidator`。
+- 应用库：`AppScanner`、`LibraryOps`（合并/缺失应用保留引用/文件夹创建移出解散/顶层排序/跨页移动/归一化）、`LibrarySearch`、`LaunchpadImporter`（按真实 schema：ROOTPAGE → page(type3) → app(type4/5) 或 folder(type2)+groups+容器页(type3)）。
+- 几何与状态机：`DockLayoutCalculator`（四边、菜单栏避让、以 `visibleFrame` 为可用区；原生 Dock 带无论在底/左/右还是与 LaunchDock 同边/跨边一律不侵入，自动隐藏时按估算带预留；同边 8pt 间距、每 Dock 离边距离；真正的全屏 Space 忽略已隐藏的 Dock 带、恢复整屏可用高度；输出 `workFrame` 便于日志与验收）、`DockStateMachine`（desktopPinned / fullscreenHidden / revealed / expanded 及取消后超时边界）、`NativeDockCalculator`、`FullscreenHeuristic`（regular 激活策略应用白名单 + 几何阈值；排除 accessory 后台 helper）。
+- 窗口避让：`WindowSpaceReservation.swift`（`ReservedBand`、`SpaceReservationBuilder`、`WindowAvoidancePlanner` 纯几何、`WindowAvoidanceEngine` 状态机/退避/读回确认）；App 层 `WindowAvoidanceService.swift`（AXObserver、窗口资格过滤、坐标转换、写入与读回、兜底扫描），由 `DockCoordinator` 在每次布局重排后推送边带；`GlobalSettings.windowAvoidanceEnabled` 默认开启；设置页「完整 Dock 模式」增加开关。
+- 桌面交互补全：`LibraryNodeTile` 拖拽悬停高亮（应用→应用显示 `＋`、→文件夹显示 `↓`，放大 1.06 与背景高亮）；`AppModel.handleLibraryDrop` 合并区扩大到横向 15%–85%（两端 15% 仍为重排），并记录 `library_folder_created` / `library_folder_app_added`；`AppModel.addPin` 允许重复 `.separator`，新增 `addSeparator`、`pinFolderToDock` 与 `pin_added(kind=separator|folder|app)`；`LaunchpadPanelView` 底部改为 `dockShelf`（左：`显示器名 · 边`；中：本 dock 常驻图标/间隔；右：`＋间隔`；货架是应用/文件夹投放目标，只影响当前 dock）；`LaunchpadGridMetrics.footerHeight` 改为 70（页码 16 + 间距 8 + 货架 46）；设置页「添加固定项 → 间隔」同步改名。
+- 桌面界面与分页（本轮重设计）：`PanelViews.swift` 改为 Liquid Glass 风格（`glassEffect(.regular, in:)`，旧系统 `.regularMaterial`）：玻璃药丸收起条 + 彩色九宫格 Launchpad 图标；面板为半透明玻璃（`panelShape` 贴边圆角），标题「启动台」+ 胶囊搜索框 + 齿轮设置入口（`⌘,`，回调 `AppModel.onOpenSettings`）+ 紧凑页码点 + 底部固定胶囊；`LaunchpadGridMetrics` 与 `LibraryOps.reflowPages` 按实际网格容量重排分页（`AppLibrary.pageCapacity` 24→45；`ConfigValidator.normalized` 不再按固定容量硬切页）。
+- 深度隐藏引擎：`DeepDockHiderEngine`（Core，依赖注入命令与备份读写）——备份失败/损坏阻止启用且不覆盖原备份、偏好写入失败回滚、恢复失败保留备份并保持待重试、`defaults delete` 仅容忍键不存在的非零退出（按本机 CLI 实测同时识别 `Could not find key` 与旧版 `does not exist` 文案）、重启 Dock 失败回滚；App 层 `DeepDockHider` 仅封装真实 `defaults`/`killall` 与日志。
+- App 层：`AppDelegate`（菜单栏、显示器/唤醒观察、热键、登录项、深度隐藏失败状态提示与重试）、`AppModel`（状态与配置变更、扫描、导入、启动/激活/最小化意图、FSEvents 目录监听、`pin_added` 日志）、`DockCoordinator`（1 秒轮询原生 Dock 偏好与 `NSScreen.visibleFrame` 并重排，Dock 尺寸/位置/放大选项变化后整体退开；重复显示 UUID 去重；热键优先鼠标所在屏且含启动台的 Dock）、`DockInstance`（三面板 NSPanel、全局/本地点击与 Esc 监听、展开时成为 key 的非激活面板、日志）、`DockStripView` / `LaunchpadPanelView`（底部固定投放区「把应用拖到这里，固定到收起条」）/ `FolderOverlayView`（SwiftUI，`@StateObject` 本地状态；角标按各 Dock `showBadges` 开关）、`SettingsView`（通用 / 显示器与 Dock / 应用库 / 关于；热键预设 `⌃⌥Space`、`⌘⌥Space`、`⌃⌥L`、`⌘⌥L`；已改版为自绘侧边栏 + 卡片布局：暖纸 `#F6F2E9` / 墨色 `#171A1F` / 朱红 `#B93A20`（AA 5.1:1）、衬线标题与超大页码、点阵纸纹、硬偏移阴影、自绘开关/分段/快捷键芯片/滑块刻度尺，隐藏式标题栏，移除解释性说明）、`AccessibilityService`（最小化/恢复、实验性 `AXStatusLabel` 角标）。
+- 权限口径：不请求录屏、输入监控、自动化、完全磁盘访问；辅助功能仅在开启完整 Dock 模式功能时按需提示；应用不自签/不公证/不上架，README 提供移除隔离命令与固定自签证书的升级建议。
+
+### D.2 实测通过
+
+> 注：下文引用的 `artifacts/...` 截图与日志均为本机实测产物，已由 `.gitignore` 排除、不随仓库分发。
+
+- `swift run LaunchDockTests`：61 项测试全部通过（新增 14 项深度隐藏引擎/开关决策故障注入测试、1 项热键预设测试、4 项 Dock 带避让几何测试、10 项窗口避让规划/引擎测试与 2 项分页重排/网格度量测试）；包含本机真实旧 Launchpad 库只读导入（98 应用 / 1 页 / 4 文件夹）。
+- 深度隐藏引擎变异测试：忽略损坏备份、恢复失败仍删备份、容忍任意 `delete` 失败、只认旧版 `does not exist` 文案、决策忽略待恢复备份五类变异均被测试捕获（exit 1）。Dock 带避让变异测试：忽略 `visibleFrame`、只预留同边 Dock 带、忽略自动隐藏估算三类变异均被测试捕获（exit 1）。窗口避让变异测试：去掉纯移动语义、忽略最小尺寸回退、边带取近侧、去掉拒绝退避四类变异均被测试捕获（exit 1），还原后全绿。
+- `scripts/audit.sh`：真实应用通过；注入私有框架引用、注入 `NSScreenCaptureUsageDescription` 均被拦截（退出码 1）。
+- 生产 App UI harness（`scripts/ui_harness/run.sh`，重设计后重跑通过）：桌面态（原生 Dock 常显；启动时若已有其他全屏 Space 自动跳过桌面阶段）点击默认收起条展开玻璃面板 → 收起条与面板均在 `visibleFrame` 可用区内，面板底部精确停在 Dock 带顶边（`y=67`、`work=[0,67,1800,1062]`）→ Esc 回 `desktopPinned`（截图 `00_desktop_expanded_above_dock.png`）；随后全屏 Space 下左边缘浮现 → `work` 扩为 `[0,0,1800,1129]` → 点击展开玻璃面板，按 5×10 网格重排为 50/50/11 三页 → 真实鼠标把首个应用（微信读书）拖到面板底部固定区（`pin_added`、`config.json` 持久化）→ 键盘输入 `safari`（1 个结果）→ Esc 收起 → 再次唤出收起条；全屏测试 App 未退出全屏、前台不被抢。随后 AXPress 两次「添加间隔」（`pin_added` kind=separator ×2）持久化 `[启动台, 微信读书, 间隔, 间隔]`；再真实拖拽「活动监视器」到「AirPort 实用工具」创建文件夹（`library_folder_created`，配置 `folders` 含两应用，页面计数 `[49,50,11]`、总应用仍 111）；校验器断言这些状态与 `library_pages_reflowed` 事件（截图 `03c_folder_created.png`、`04b_separators_added.png`）。
+- 窗口避让 harness（`scripts/window_avoidance_harness/run.sh`）：底部 Dock（收起条 `[670,75,460,76]`，边带边界 151pt）。启动生产 `LaunchDock`（直接执行可执行文件，继承终端辅助功能信任，`accessibility_trusted_for_app=true`，`window_avoidance_started displays=1 bands=1`）与 `ResizeTest` 普通窗口 App（`[650,350,500,350]`）：真实鼠标从窗口下边缘 `(900,818)` 拖到 `(900,1078)`（进入边带 60pt），日志显示窗口尝试越过边界（出现 43 个 resize 帧）后由 `window_avoidance_adjusted` 压回 `[650,151,500,549]`，最终窗口底边 151、上沿保持 700；触发缩放后窗口被压为 `[0,151,1800,978]`（顶边保持菜单栏下沿 1129、宽度铺满 1800）；截图 `artifacts/window_avoidance/01_after_drag.png`、`02_after_zoom.png`。
+- 桌面实际查看：玻璃收起条与展开面板截图 `artifacts/desktop_redesign/00_desktop_strip.png`、`01_desktop_panel.png`、`02_panel_window.png`；面板右上齿轮（AXPress）可打开设置（`settings_opened`），`⌘,` 快捷键同样可打开；分页自检：111 应用桌面 3 页 45/45/21、全屏 3 页 50/50/11。
+- 首次启动桌面态：隔离配置启动最终构建，主屏左边缘显示默认收起条，菜单栏应用无 Dock 图标（`artifacts/first_run/first_run_desktop.png`；重设计前旧截图，仅作历史证据）。
+- 设置窗口改版：`--show-settings` 冒烟通过并逐页查看窗口级截图——整屏首次打开 `artifacts/settings_redesign/00_opening_fullscreen.png`、通用 `01_general.png`、显示器与 Dock `02_docks.png`、应用库 `03_library.png`、关于 `04_about.png`、复制 Dock 弹层 `05_copy_sheet.png`；四个页签渲染、侧边栏高亮/悬浮/自定义焦点环、卡片对齐、按钮等高、滑块刻度尺、窗口圆角与交通灯位置均正常。辅助功能 `AXPress` 实测：显示全部 LaunchDock 开关写入 false→true、热键芯片 `⌘⌥Space` 写入 modifiers 2304 再切回 6144、离边距离滑块 AXIncrement/Decrement 写入 0→1→0、复制 Dock 弹层打开并按「取消」关闭、AX 树含「复制到…/删除此 Dock/上移/下移/移除」无障碍名称；设置窗口用 `screencapture -l` 单独抓取（并在启动时另抓一张整屏），验证期间不移动用户鼠标。
+- 底边 Dock + 离边距离 12pt：`edge_offset=87 = 67 + 8 + 12`，截图中位于原生 Dock 上方（`artifacts/native_dock_offset/desktop_bottom_dock.png`）。
+- 通用二进制：`lipo -archs` 显示 `x86_64 arm64`。
+
+### D.3 未验证 / 已知缺口
+
+- 辅助功能相关运行时：最小化/恢复与实验性角标读取未获授权实测（仅点击意图纯逻辑有测试）；窗口避让已通过直接启动继承信任完成真实 AX 实测（拖拽 + 缩放），但通过 `open`/Finder 启动的 ad-hoc 构建需用户在系统设置中手动授予辅助功能权限后才生效。
+- 深度隐藏原生 Dock 未实际触发（会改真实偏好并重启 Dock）；核心引擎由注入故障的单元测试覆盖，真实 `defaults`/`killall` 调用路径未运行。
+- 固定自签证书跨版本保留 TCC 授权未验证；当前发布默认为 ad-hoc 签名。
+- 真实拖动原生 Dock 分隔线改变 Dock 大小后的 1 秒内动态跟随未在真实系统 Dock 上实测（不改动用户 `com.apple.dock` 偏好）；由几何单测（Dock 带 67→100pt 时同边收起条/面板整体上移 33pt、跨边面板底边上移 33pt、自动隐藏/放大估算变化）与全屏切换触发的实时 `layout_updated` 覆盖同一重排链路。
+- 窗口避让未在以下场景逐一实测：右/上/左边缘的实时拖拽与缩放、多显示器/外接屏上的边带、有最小尺寸或拒绝 AX 改尺寸的真实第三方应用、全屏 Space 进出时边带启停（单测覆盖但未真机全屏切换验证窗口边缘）、面板/弹窗等非标准窗口的排除（只做了逻辑过滤）、辅助功能权限在拖拽中途被撤销（每个 AX 写入口前有 `ensureTrusted` 二次检查，但未做真机撤销测试）；全屏启发式为既有近似判定，无边框铺满的普通窗口可能被误判为全屏使该屏避让暂时失效。
+- 其余边缘（右/上）、外接屏 UI、macOS 26、x86_64 运行、跨屏拖拽、设置里的复制 Dock 对话框、文件夹拖拽与设置内常驻项拖拽排序未逐一自动化验证。
+- 全屏检测仍为启发式（本轮已修复 accessory helper 误判与「前台切换但 Space 未切」导致的漏判，改为 regular 应用白名单；无边框铺满窗口仍可能误判）。
+- FSEvents 自动重扫已接入但未做真实安装/卸载应用的端到端验证。
+- 开发环境限制：CLT 缺少 XCTest、Swift Testing 宏插件与 SwiftUIMacros，故测试为可执行运行器，界面层用 `@StateObject` 替代 `@State`。

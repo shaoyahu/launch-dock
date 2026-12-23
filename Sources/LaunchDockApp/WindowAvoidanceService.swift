@@ -1,0 +1,629 @@
+import Foundation
+import AppKit
+import ApplicationServices
+import LaunchDockCore
+
+/// Moves / shrinks other apps' standard windows out of the full edge bands reserved by
+/// LaunchDock, approximating the workspace reservation the system Dock performs.
+///
+/// Everything here goes through public Accessibility (AX) APIs and degrades to a no-op when
+/// Accessibility is not granted. All AX work runs on a private serial queue; AX observer callbacks
+/// and workspace notifications are forwarded onto that queue.
+final class WindowAvoidanceService {
+    private struct TrackedWindow {
+        let element: AXUIElement
+        let key: Int64
+    }
+
+    private final class AppObservation {
+        let pid: pid_t
+        let bundleID: String
+        let appElement: AXUIElement
+        let observer: AXObserver
+        var windows: [TrackedWindow] = []
+
+        init(pid: pid_t, bundleID: String, appElement: AXUIElement, observer: AXObserver) {
+            self.pid = pid
+            self.bundleID = bundleID
+            self.appElement = appElement
+            self.observer = observer
+        }
+    }
+
+    private let logger: AppLogger
+    private let engine = WindowAvoidanceEngine()
+    private let queue = DispatchQueue(label: "com.launchdock.window-avoidance", qos: .userInitiated)
+
+    // State owned by `queue`.
+    private var screens: [ScreenGeometry] = []
+    private var bandsByDisplay: [String: [ReservedBand]] = [:]
+    private var fullscreenDisplays: Set<String> = []
+    private var primaryHeight: CGFloat = 0
+    private var active = false
+    private var observations: [pid_t: AppObservation] = [:]
+    private var nextWindowKey: Int64 = 1
+    private var lastLogTimes: [Int64: TimeInterval] = [:]
+    private var loggedRejections: Set<Int64> = []
+    private var lastAppliedDisplays: [WindowAvoidanceDisplay] = []
+
+    // Hooks are owned by the main thread.
+    private var hooksInstalled = false
+    private var scanTimer: Timer?
+    private var workspaceObservers: [NSObjectProtocol] = []
+
+    init(logger: AppLogger) {
+        self.logger = logger
+    }
+
+    // MARK: Public API (main thread)
+
+    /// Called from layout/config/trust changes. Cheap; work is forwarded to the AX queue.
+    func update(
+        screens: [ScreenGeometry],
+        bandsByDisplay: [String: [ReservedBand]],
+        fullscreenDisplays: Set<String>,
+        enabled: Bool,
+        trusted: Bool
+    ) {
+        let hasBands = screens.contains { screen in
+            !fullscreenDisplays.contains(screen.uuid) && !(bandsByDisplay[screen.uuid] ?? []).isEmpty
+        }
+        let shouldRun = enabled && trusted && hasBands
+        if shouldRun != hooksInstalled {
+            hooksInstalled = shouldRun
+            if shouldRun {
+                installHooks()
+            } else {
+                removeHooks()
+            }
+        }
+        queue.async { [weak self] in
+            self?.applyUpdate(
+                screens: screens,
+                bandsByDisplay: bandsByDisplay,
+                fullscreenDisplays: fullscreenDisplays,
+                activeNow: shouldRun
+            )
+        }
+    }
+
+    /// Tears down observers and timers. Safe to call when inactive.
+    func shutdown() {
+        hooksInstalled = false
+        removeHooks()
+        queue.sync {
+            self.teardownObservations()
+            self.engine.reset()
+            self.lastAppliedDisplays = []
+            if self.active {
+                self.active = false
+                self.logger.log("window_avoidance_stopped", ["role": "launcher", "reason": "shutdown"])
+            }
+        }
+    }
+
+    // MARK: Main-thread hooks
+
+    private func installHooks() {
+        let center = NSWorkspace.shared.notificationCenter
+        let names: [NSNotification.Name] = [
+            NSWorkspace.didLaunchApplicationNotification,
+            NSWorkspace.didTerminateApplicationNotification
+        ]
+        for name in names {
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                guard let self else { return }
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                self.queue.async {
+                    guard self.active else { return }
+                    if name == NSWorkspace.didTerminateApplicationNotification {
+                        if let app {
+                            self.removeObservation(for: app.processIdentifier)
+                        } else {
+                            self.pruneDeadApps()
+                        }
+                    } else {
+                        self.queue.asyncAfter(deadline: .now() + 0.15) {
+                            guard self.active else { return }
+                            self.reconcileAppLaunch()
+                        }
+                    }
+                }
+            }
+            workspaceObservers.append(token)
+        }
+        let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.queue.async {
+                guard self.active else { return }
+                self.reconcileAll(reason: "timer")
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        scanTimer = timer
+    }
+
+    private func removeHooks() {
+        if let timer = scanTimer {
+            timer.invalidate()
+            scanTimer = nil
+        }
+        if !workspaceObservers.isEmpty {
+            let center = NSWorkspace.shared.notificationCenter
+            for token in workspaceObservers {
+                center.removeObserver(token)
+            }
+            workspaceObservers.removeAll()
+        }
+    }
+
+    // MARK: Queue-side state updates
+
+    private func applyUpdate(
+        screens: [ScreenGeometry],
+        bandsByDisplay: [String: [ReservedBand]],
+        fullscreenDisplays: Set<String>,
+        activeNow: Bool
+    ) {
+        self.screens = screens
+        self.bandsByDisplay = bandsByDisplay
+        self.fullscreenDisplays = fullscreenDisplays
+        self.primaryHeight = primaryScreenHeight(from: screens)
+
+        let displays = makeEngineDisplays()
+        let displaysChanged = displays != lastAppliedDisplays
+        if displaysChanged {
+            engine.updateDisplays(displays)
+            lastAppliedDisplays = displays
+            loggedRejections.removeAll()
+        }
+
+        if activeNow != active {
+            active = activeNow
+            if active {
+                logger.log("window_avoidance_started", [
+                    "role": "launcher",
+                    "displays_with_bands": displays.filter { !$0.bands.isEmpty }.count,
+                    "bands": displays.reduce(0) { $0 + $1.bands.count }
+                ])
+            } else {
+                teardownObservations()
+                engine.reset()
+                logger.log("window_avoidance_stopped", ["role": "launcher", "reason": "disabled_or_untrusted"])
+            }
+        }
+        guard active else { return }
+        if displaysChanged {
+            // Reservation changed (dock edge/size/display/fullscreen): reconcile immediately
+            // instead of waiting for the 1.5s scan (which might even be the only trigger).
+            reconcileAll(reason: "bands_changed")
+        } else if observations.isEmpty {
+            reconcileAll(reason: "start")
+        }
+    }
+
+    private func makeEngineDisplays() -> [WindowAvoidanceDisplay] {
+        // Keep every screen in the list, even those without bands (fullscreen Spaces or screens
+        // with no LaunchDock). A window that mostly sits on an unreserved screen but slightly
+        // overlaps a reserved one must be attributed to the unreserved screen and left alone.
+        screens.map { screen in
+            let fullscreen = fullscreenDisplays.contains(screen.uuid)
+            return WindowAvoidanceDisplay(
+                displayUUID: screen.uuid,
+                frame: screen.frame,
+                visibleFrame: screen.visibleFrame,
+                bands: fullscreen ? [] : (bandsByDisplay[screen.uuid] ?? [])
+            )
+        }
+    }
+
+    private func primaryScreenHeight(from screens: [ScreenGeometry]) -> CGFloat {
+        if let primary = screens.first(where: { $0.frame.origin == .zero }) {
+            return primary.frame.maxY
+        }
+        return screens.first?.frame.maxY ?? NSScreen.screens.first?.frame.maxY ?? 0
+    }
+
+    // MARK: Observations
+
+    private func installableApps() -> [NSRunningApplication] {
+        NSWorkspace.shared.runningApplications.filter { app in
+            app.activationPolicy == .regular && app.processIdentifier != getpid()
+        }
+    }
+
+    private func ensureObservation(for app: NSRunningApplication) -> AppObservation? {
+        let pid = app.processIdentifier
+        if let existing = observations[pid] { return existing }
+        let appElement = AXUIElementCreateApplication(pid)
+        var observerRef: AXObserver?
+        let result = AXObserverCreate(pid, windowAvoidanceAXCallback, &observerRef)
+        guard result == .success, let observer = observerRef else { return nil }
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        // App-level notification lets us pick up new windows immediately.
+        _ = AXObserverAddNotification(observer, appElement, kAXWindowCreatedNotification as CFString, refcon)
+        _ = AXObserverAddNotification(observer, appElement, kAXFocusedWindowChangedNotification as CFString, refcon)
+        let source = AXObserverGetRunLoopSource(observer)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        let observation = AppObservation(
+            pid: pid,
+            bundleID: app.bundleIdentifier ?? "",
+            appElement: appElement,
+            observer: observer
+        )
+        observations[pid] = observation
+        return observation
+    }
+
+    private func removeObservation(for pid: pid_t) {
+        guard let observation = observations.removeValue(forKey: pid) else { return }
+        for tracked in observation.windows {
+            engine.forget(tracked.key)
+            lastLogTimes[tracked.key] = nil
+            loggedRejections.remove(tracked.key)
+        }
+        removeObserverSource(observation.observer)
+    }
+
+    private func removeObserverSource(_ observer: AXObserver) {
+        let source = AXObserverGetRunLoopSource(observer)
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+    }
+
+    private func teardownObservations() {
+        for observation in observations.values {
+            removeObserverSource(observation.observer)
+        }
+        observations.removeAll()
+        lastLogTimes.removeAll()
+        loggedRejections.removeAll()
+        engine.reset()
+    }
+
+    private func pruneDeadApps() {
+        let livePids = Set(installableApps().map(\.processIdentifier))
+        for pid in observations.keys where !livePids.contains(pid) {
+            removeObservation(for: pid)
+        }
+    }
+
+    private func reconcileAppLaunch() {
+        guard active else { return }
+        var liveKeys = Set<Int64>()
+        for app in installableApps() {
+            // Only enforce windows of newly launched apps without touching established ones.
+            if observations[app.processIdentifier] == nil {
+                if let observation = ensureObservation(for: app) {
+                    let states = refreshWindows(for: observation)
+                    for state in states { liveKeys.insert(state.key) }
+                    apply(engine.evaluate(states, reason: "app_launched"))
+                }
+            } else if let observation = observations[app.processIdentifier] {
+                // Keep tracking list fresh without moving compliant windows unnecessarily.
+                _ = refreshWindows(for: observation)
+            }
+        }
+        if !observations.isEmpty {
+            for observation in observations.values {
+                for tracked in observation.windows { liveKeys.insert(tracked.key) }
+            }
+        }
+        engine.retain(keys: liveKeys)
+    }
+
+    /// Reads AX windows for one app, updates tracked window records/keys and returns eligible
+    /// window states. New windows get moved/resized notifications registered.
+    private func refreshWindows(for observation: AppObservation) -> [WindowAvoidanceWindowState] {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(observation.appElement, kAXWindowsAttribute as CFString, &value) == .success,
+              let axWindows = value as? [AXUIElement] else {
+            // Some apps expose no windows momentarily; keep existing observations until next scan.
+            return []
+        }
+        var states: [WindowAvoidanceWindowState] = []
+        var kept: [TrackedWindow] = []
+
+        for window in axWindows {
+            guard isEligibleStandardWindow(window) else {
+                if let existing = observation.windows.first(where: { CFEqual($0.element, window) }) {
+                    engine.forget(existing.key)
+                    lastLogTimes[existing.key] = nil
+                    loggedRejections.remove(existing.key)
+                }
+                continue
+            }
+            guard let cgFrame = frameCG(of: window), cgFrame.width > 1, cgFrame.height > 1 else { continue }
+            let appKitFrame = appKitRect(fromCG: cgFrame)
+
+            let tracked: TrackedWindow
+            if let existing = observation.windows.first(where: { CFEqual($0.element, window) }) {
+                tracked = existing
+            } else {
+                tracked = TrackedWindow(element: window, key: nextWindowKey)
+                nextWindowKey += 1
+                let refcon = Unmanaged.passUnretained(self).toOpaque()
+                _ = AXObserverAddNotification(observation.observer, window, kAXWindowMovedNotification as CFString, refcon)
+                _ = AXObserverAddNotification(observation.observer, window, kAXWindowResizedNotification as CFString, refcon)
+                observation.windows.append(tracked)
+            }
+            kept.append(tracked)
+            states.append(WindowAvoidanceWindowState(
+                key: tracked.key,
+                pid: observation.pid,
+                bundleID: observation.bundleID,
+                frame: appKitFrame,
+                isEligible: true
+            ))
+        }
+
+        // Release state for windows that no longer exist / became ineligible.
+        let keptKeys = Set(kept.map(\.key))
+        for existing in observation.windows where !keptKeys.contains(existing.key) {
+            engine.forget(existing.key)
+            lastLogTimes[existing.key] = nil
+            loggedRejections.remove(existing.key)
+        }
+        observation.windows = kept
+        return states
+    }
+
+    // MARK: Reconciliation
+
+    private func deactivateForRevokedPermission() {
+        guard active else { return }
+        active = false
+        teardownObservations()
+        logger.log("window_avoidance_stopped", ["role": "launcher", "reason": "permission_revoked"])
+    }
+
+    /// Re-checks Accessibility trust on the AX queue. Queued work (observer callbacks, timers)
+    /// may outlive a revocation that only the main-thread poll noticed.
+    private func ensureTrusted() -> Bool {
+        guard active else { return false }
+        if AccessibilityPermission.isTrusted() { return true }
+        deactivateForRevokedPermission()
+        return false
+    }
+
+    private func reconcileAll(reason: String) {
+        guard active, !screens.isEmpty else { return }
+        guard ensureTrusted() else { return }
+        var states: [WindowAvoidanceWindowState] = []
+        var liveKeys = Set<Int64>()
+        let running = installableApps()
+        let livePids = Set(running.map(\.processIdentifier))
+        for pid in observations.keys where !livePids.contains(pid) {
+            removeObservation(for: pid)
+        }
+        for app in running {
+            guard let observation = ensureObservation(for: app) else { continue }
+            let appStates = refreshWindows(for: observation)
+            states.append(contentsOf: appStates)
+            for state in appStates { liveKeys.insert(state.key) }
+        }
+        engine.retain(keys: liveKeys)
+        for key in lastLogTimes.keys where !liveKeys.contains(key) { lastLogTimes[key] = nil }
+        for key in loggedRejections where !liveKeys.contains(key) { loggedRejections.remove(key) }
+        apply(engine.evaluate(states, reason: reason))
+    }
+
+    private func reconcileApp(pid: pid_t, reason: String) {
+        guard active, ensureTrusted(), let app = NSRunningApplication(processIdentifier: pid),
+              app.activationPolicy == .regular, pid != getpid() else { return }
+        guard let observation = ensureObservation(for: app) else { return }
+        let states = refreshWindows(for: observation)
+        apply(engine.evaluate(states, reason: reason))
+    }
+
+    private func apply(_ adjustments: [WindowAvoidanceAdjustment]) {
+        guard !adjustments.isEmpty, active, ensureTrusted() else { return }
+        for adjustment in adjustments where active {
+            execute(adjustment, depth: 0)
+        }
+    }
+
+    // MARK: AX callbacks
+
+    fileprivate func receiveAXNotification(element: AXUIElement, notification: String) {
+        queue.async { [weak self] in
+            guard let self, self.active, self.ensureTrusted() else { return }
+            var pid: pid_t = 0
+            _ = AXUIElementGetPid(element, &pid)
+            if notification == (kAXWindowCreatedNotification as String)
+                || notification == (kAXFocusedWindowChangedNotification as String) {
+                if pid > 0 {
+                    self.reconcileApp(pid: pid, reason: notification == (kAXWindowCreatedNotification as String) ? "window_created" : "focus_changed")
+                }
+                return
+            }
+            let reason = notification == (kAXWindowResizedNotification as String) ? "resized" : "moved"
+            if let observation = self.observations[pid] {
+                if let tracked = observation.windows.first(where: { CFEqual($0.element, element) }) {
+                    self.process(tracked: tracked, observation: observation, reason: reason)
+                } else {
+                    self.reconcileApp(pid: pid, reason: "untracked_window_event")
+                }
+            } else if pid > 0 {
+                self.reconcileApp(pid: pid, reason: "untracked_app_event")
+            }
+        }
+    }
+
+    private func process(tracked: TrackedWindow, observation: AppObservation, reason: String, depth: Int = 0) {
+        guard active, depth <= WindowAvoidanceEngine.maxAttempts + 1 else { return }
+        guard isEligibleStandardWindow(tracked.element), let cgFrame = frameCG(of: tracked.element) else {
+            engine.forget(tracked.key)
+            return
+        }
+        let appKitFrame = appKitRect(fromCG: cgFrame)
+        let state = WindowAvoidanceWindowState(
+            key: tracked.key,
+            pid: observation.pid,
+            bundleID: observation.bundleID,
+            frame: appKitFrame,
+            isEligible: true
+        )
+        let adjustments = engine.evaluate([state], reason: reason)
+        for adjustment in adjustments where active {
+            execute(adjustment, depth: depth)
+        }
+        if adjustments.isEmpty, engine.isRejected(tracked.key), !loggedRejections.contains(tracked.key) {
+            loggedRejections.insert(tracked.key)
+            logger.log("window_avoidance_rejected", [
+                "role": "launcher",
+                "pid": Int(observation.pid),
+                "bundle_id": observation.bundleID,
+                "reason": reason,
+                "observed_frame_appkit": rectArray(appKitFrame)
+            ])
+        }
+    }
+
+    // MARK: AX writes + read-back
+
+    private func execute(_ adjustment: WindowAvoidanceAdjustment, depth: Int) {
+        guard active, ensureTrusted(), depth <= WindowAvoidanceEngine.maxAttempts + 1 else { return }
+        guard let observation = observations[adjustment.pid],
+              let tracked = observation.windows.first(where: { $0.key == adjustment.key }),
+              let currentCG = frameCG(of: tracked.element) else {
+            engine.confirm(key: adjustment.key, actualFrame: adjustment.oldFrame)
+            return
+        }
+
+        let targetCG = cgRect(fromAppKit: adjustment.newFrame)
+        let sizeChanged = abs(currentCG.width - targetCG.width) > 0.25
+            || abs(currentCG.height - targetCG.height) > 0.25
+        let originChanged = abs(currentCG.minX - targetCG.minX) > 0.25
+            || abs(currentCG.minY - targetCG.minY) > 0.25
+
+        var wroteSize = false
+        var wroteOrigin = false
+        if sizeChanged {
+            var size = CGSize(width: targetCG.width, height: targetCG.height)
+            if let value = AXValueCreate(.cgSize, &size) {
+                wroteSize = AXUIElementSetAttributeValue(tracked.element, kAXSizeAttribute as CFString, value) == .success
+            }
+        }
+        if originChanged {
+            var origin = CGPoint(x: targetCG.minX, y: targetCG.minY)
+            if let value = AXValueCreate(.cgPoint, &origin) {
+                wroteOrigin = AXUIElementSetAttributeValue(tracked.element, kAXPositionAttribute as CFString, value) == .success
+            }
+        }
+
+        let readBackCG = frameCG(of: tracked.element) ?? currentCG
+        let readBackAppKit = appKitRect(fromCG: readBackCG)
+        engine.confirm(key: adjustment.key, actualFrame: readBackAppKit)
+
+        let now = ProcessInfo.processInfo.systemUptime
+        let shouldLog = now - (lastLogTimes[adjustment.key] ?? 0) > 0.12
+        if shouldLog {
+            lastLogTimes[adjustment.key] = now
+            logger.log("window_avoidance_adjusted", [
+                "role": "launcher",
+                "pid": Int(adjustment.pid),
+                "bundle_id": adjustment.bundleID,
+                "display_uuid": adjustment.displayUUID,
+                "reason": adjustment.reason,
+                "old_frame_appkit": rectArray(adjustment.oldFrame),
+                "target_frame_appkit": rectArray(adjustment.newFrame),
+                "actual_frame_appkit": rectArray(readBackAppKit),
+                "size_write_ok": wroteSize,
+                "origin_write_ok": wroteOrigin
+            ])
+        }
+
+        if engine.isRejected(adjustment.key) {
+            if !loggedRejections.contains(adjustment.key) {
+                loggedRejections.insert(adjustment.key)
+                logger.log("window_avoidance_rejected", [
+                    "role": "launcher",
+                    "pid": Int(adjustment.pid),
+                    "bundle_id": adjustment.bundleID,
+                    "reason": adjustment.reason,
+                    "target_frame_appkit": rectArray(adjustment.newFrame),
+                    "actual_frame_appkit": rectArray(readBackAppKit)
+                ])
+            }
+            return
+        }
+
+        let stillOff = abs(readBackAppKit.minX - adjustment.newFrame.minX) > 1.5
+            || abs(readBackAppKit.minY - adjustment.newFrame.minY) > 1.5
+            || abs(readBackAppKit.width - adjustment.newFrame.width) > 1.5
+            || abs(readBackAppKit.height - adjustment.newFrame.height) > 1.5
+        if stillOff, !engine.hasPending(adjustment.key) {
+            // Read-back did not converge yet: retry through the normal evaluator (bounded by engine).
+            process(tracked: tracked, observation: observation, reason: "readback_retry", depth: depth + 1)
+        }
+    }
+
+    // MARK: AX helpers
+
+    private func isEligibleStandardWindow(_ window: AXUIElement) -> Bool {
+        guard stringAttribute(window, kAXRoleAttribute as CFString) == "AXWindow" else { return false }
+        let subrole = stringAttribute(window, kAXSubroleAttribute as CFString)
+        guard subrole == (kAXStandardWindowSubrole as String) || subrole == nil || subrole == "" else { return false }
+        if let minimized = (rawAttribute(window, kAXMinimizedAttribute as CFString) as? NSNumber)?.boolValue, minimized {
+            return false
+        }
+        return true
+    }
+
+    private func frameCG(of element: AXUIElement) -> CGRect? {
+        guard let position = pointAttribute(element, kAXPositionAttribute as CFString),
+              let size = sizeAttribute(element, kAXSizeAttribute as CFString),
+              size.width > 0, size.height > 0 else {
+            return nil
+        }
+        return CGRect(origin: position, size: size)
+    }
+
+    private func pointAttribute(_ element: AXUIElement, _ attribute: CFString) -> CGPoint? {
+        guard let raw = rawAttribute(element, attribute) else { return nil }
+        let value = unsafeBitCast(raw, to: AXValue.self)
+        guard AXValueGetType(value) == .cgPoint else { return nil }
+        var point = CGPoint.zero
+        guard AXValueGetValue(value, .cgPoint, &point) else { return nil }
+        return point
+    }
+
+    private func sizeAttribute(_ element: AXUIElement, _ attribute: CFString) -> CGSize? {
+        guard let raw = rawAttribute(element, attribute) else { return nil }
+        let value = unsafeBitCast(raw, to: AXValue.self)
+        guard AXValueGetType(value) == .cgSize else { return nil }
+        var size = CGSize.zero
+        guard AXValueGetValue(value, .cgSize, &size) else { return nil }
+        return size
+    }
+
+    private func rawAttribute(_ element: AXUIElement, _ attribute: CFString) -> CFTypeRef? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success else { return nil }
+        return value
+    }
+
+    private func stringAttribute(_ element: AXUIElement, _ attribute: CFString) -> String? {
+        rawAttribute(element, attribute) as? String
+    }
+
+    // MARK: Coordinates
+
+    /// AX (CG) coordinates have the origin at the top-left of the primary display, y downwards;
+    /// the planner works in AppKit global coordinates (origin bottom-left of the primary display).
+    private func appKitRect(fromCG rect: CGRect) -> CGRect {
+        CGRect(x: rect.minX, y: primaryHeight - rect.maxY, width: rect.width, height: rect.height)
+    }
+
+    private func cgRect(fromAppKit rect: CGRect) -> CGRect {
+        CGRect(x: rect.minX, y: primaryHeight - rect.maxY, width: rect.width, height: rect.height)
+    }
+}
+
+// MARK: - AX observer callback
+
+private let windowAvoidanceAXCallback: AXObserverCallback = { _, element, notification, refcon in
+    guard let refcon else { return }
+    let service = Unmanaged<WindowAvoidanceService>.fromOpaque(refcon).takeUnretainedValue()
+    service.receiveAXNotification(element: element, notification: notification as String)
+}
