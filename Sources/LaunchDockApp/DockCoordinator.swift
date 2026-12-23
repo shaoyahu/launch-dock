@@ -10,6 +10,7 @@ final class DockCoordinator {
     private var fullscreenUUIDs: Set<String> = []
     private var nativePrefs: NativeDockPrefs = .defaults
     private let fullscreenMonitor: FullscreenMonitor
+    private let nativeDockMonitor: NativeDockMonitor
     private let windowAvoidance: WindowAvoidanceService
     private var prefsTimer: Timer?
     private var started = false
@@ -19,8 +20,15 @@ final class DockCoordinator {
         self.model = model
         self.logger = logger
         self.fullscreenMonitor = FullscreenMonitor(displaysProvider: { [weak model] in model?.displays ?? [] })
+        self.nativeDockMonitor = NativeDockMonitor(screensProvider: { [weak model] in model?.displays ?? [] })
         self.windowAvoidance = WindowAvoidanceService(logger: logger)
         self.fullscreenMonitor.onChange = { [weak self] set in self?.handleFullscreenChange(set) }
+        self.nativeDockMonitor.onChange = { [weak self] in
+            // Async so monitor updates triggered from refreshAll never re-enter it synchronously.
+            DispatchQueue.main.async {
+                self?.handleNativeDockVisibilityChanged()
+            }
+        }
     }
 
     func start() {
@@ -28,6 +36,10 @@ final class DockCoordinator {
         started = true
         nativePrefs = NativeDockPrefsReader.read()
         lastAccessibilityTrusted = AccessibilityPermission.isTrusted()
+        nativeDockMonitor.update(
+            prefs: nativePrefs,
+            suppressed: model.config.settings.nativeDockDeepHide
+        )
         fullscreenMonitor.start()
         refreshAll()
         let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
@@ -39,6 +51,7 @@ final class DockCoordinator {
 
     func stop() {
         fullscreenMonitor.stop()
+        nativeDockMonitor.stop()
         prefsTimer?.invalidate()
         prefsTimer = nil
         windowAvoidance.shutdown()
@@ -99,6 +112,17 @@ final class DockCoordinator {
         }
     }
 
+    private func handleNativeDockVisibilityChanged() {
+        guard started else { return }
+        logger.log("native_dock_visibility_changed", [
+            "role": "launcher",
+            "revealed": nativeDockMonitor.revealed,
+            "autohide": nativePrefs.autohide,
+            "orientation": nativePrefs.orientation.rawValue
+        ])
+        refreshAll()
+    }
+
     private func handleFullscreenChange(_ set: Set<String>) {
         let old = fullscreenUUIDs
         fullscreenUUIDs = set
@@ -126,6 +150,9 @@ final class DockCoordinator {
     }
 
     func refreshAll() {
+        let nativeDockSuppressed = model.config.settings.nativeDockDeepHide
+            || !model.config.settings.docksVisible
+        nativeDockMonitor.update(prefs: nativePrefs, suppressed: nativeDockSuppressed)
         guard model.config.settings.docksVisible else {
             for instance in instances.values { instance.destroy() }
             instances.removeAll()
@@ -140,7 +167,13 @@ final class DockCoordinator {
 
         for (displayUUID, profile) in model.config.displays {
             guard let screen = displaysByUUID[displayUUID] else { continue }
-            let footprint = NativeDockCalculator.footprint(for: screen, prefs: nativePrefs)
+            let footprint = nativeDockSuppressed
+                ? nil
+                : NativeDockCalculator.footprint(
+                    for: screen,
+                    prefs: nativePrefs,
+                    autohideRevealed: nativeDockMonitor.revealed
+                )
             // A genuine fullscreen Space hides the system Dock; expand to the full usable height there.
             let nativeDockHidden = fullscreenUUIDs.contains(displayUUID)
             var seenEdges = Set<Edge>()
@@ -153,8 +186,10 @@ final class DockCoordinator {
                     nativeFootprint: footprint,
                     nativeDockHidden: nativeDockHidden
                 )
-                // Reserving desktop space for other apps only applies on the desktop Space.
-                if !nativeDockHidden {
+                // Reserving desktop space for other apps only applies on the desktop Space, and an
+                // auto-hiding LaunchDock should float over windows (like an auto-hidden native Dock)
+                // instead of permanently shrinking their workspace.
+                if !nativeDockHidden && !dock.behavior.autoHide {
                     bandsByDisplay[displayUUID, default: []].append(
                         SpaceReservationBuilder.band(edge: dock.edge, layout: layout)
                     )
@@ -195,6 +230,7 @@ final class DockCoordinator {
                         "work_frame_appkit": rectArray(layout.workFrame),
                         "edge_offset": Double(layout.edgeOffset),
                         "reserved_native_thickness": Double(layout.reservedNativeThickness),
+                        "native_dock_revealed": nativeDockMonitor.revealed,
                         "top_inset": Double(layout.topInset)
                     ]
                     if let footprint {

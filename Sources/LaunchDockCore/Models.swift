@@ -63,6 +63,18 @@ public enum LibraryNode: Codable, Equatable, Sendable {
     }
 }
 
+/// A library node flattened out of the stored pages for the continuously scrolling grid.
+public struct FlatLibraryNode: Equatable, Sendable {
+    public var node: LibraryNode
+    /// Index of the stored page this node originally lives on (used by drag-and-drop moves).
+    public var pageIndex: Int
+
+    public init(node: LibraryNode, pageIndex: Int) {
+        self.node = node
+        self.pageIndex = pageIndex
+    }
+}
+
 public struct AppLibrary: Codable, Equatable, Sendable {
     /// Default page capacity, matching the 5 × 9 grid of the default 580pt edge drawer.
     public static let pageCapacity = 45
@@ -130,6 +142,31 @@ public enum PinnedItem: Codable, Equatable, Sendable {
     case separator
 }
 
+/// Pure ordering rules for dragging pinned items inside the collapsed dock strip.
+public enum PinnedReorder {
+    /// Destination index in the post-removal array when the dragged item takes `target`'s slot.
+    /// Returns nil for invalid indices, a self-drop, or a single-item list.
+    public static func destinationIndex(source: Int, target: Int, count: Int) -> Int? {
+        guard count > 1,
+              source >= 0, source < count,
+              target >= 0, target < count,
+              source != target else { return nil }
+        return target
+    }
+
+    /// Moves the pinned item at `source` so it occupies `target`'s old slot, preserving all
+    /// other items' relative order. Returns true when the order changed.
+    @discardableResult
+    public static func move(_ pinned: inout [PinnedItem], from source: Int, to target: Int) -> Bool {
+        guard let destination = destinationIndex(source: source, target: target, count: pinned.count) else {
+            return false
+        }
+        let item = pinned.remove(at: source)
+        pinned.insert(item, at: destination)
+        return true
+    }
+}
+
 public struct DockAppearance: Codable, Equatable, Sendable {
     /// Icon size in points, clamped to 28...96.
     public var iconSize: Double
@@ -167,6 +204,8 @@ public struct DockAppearance: Codable, Equatable, Sendable {
 
 public struct DockBehavior: Codable, Equatable, Sendable {
     public var hideInFullscreen: Bool
+    /// When true the collapsed strip auto-hides when unused and appears on edge hover/hotkey.
+    public var autoHide: Bool
     public var revealDelay: Double
     public var hideDelay: Double
     public var showRunningIndicators: Bool
@@ -174,24 +213,27 @@ public struct DockBehavior: Codable, Equatable, Sendable {
 
     public init(
         hideInFullscreen: Bool = true,
+        autoHide: Bool = true,
         revealDelay: Double = 0.08,
         hideDelay: Double = 0.45,
         showRunningIndicators: Bool = true,
         showBadges: Bool = false
     ) {
         self.hideInFullscreen = hideInFullscreen
+        self.autoHide = autoHide
         self.revealDelay = max(0, revealDelay)
         self.hideDelay = max(0, hideDelay)
         self.showRunningIndicators = showRunningIndicators
         self.showBadges = showBadges
     }
 
-    private enum CodingKeys: String, CodingKey { case hideInFullscreen, revealDelay, hideDelay, showRunningIndicators, showBadges }
+    private enum CodingKeys: String, CodingKey { case hideInFullscreen, autoHide, revealDelay, hideDelay, showRunningIndicators, showBadges }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.init(
             hideInFullscreen: try c.decodeIfPresent(Bool.self, forKey: .hideInFullscreen) ?? true,
+            autoHide: try c.decodeIfPresent(Bool.self, forKey: .autoHide) ?? true,
             revealDelay: try c.decodeIfPresent(Double.self, forKey: .revealDelay) ?? 0.08,
             hideDelay: try c.decodeIfPresent(Double.self, forKey: .hideDelay) ?? 0.45,
             showRunningIndicators: try c.decodeIfPresent(Bool.self, forKey: .showRunningIndicators) ?? true,
@@ -331,6 +373,9 @@ public struct GlobalSettings: Codable, Equatable, Sendable {
     /// When Accessibility is granted, keep other apps' standard windows outside
     /// the full edge bands reserved by LaunchDock (opt-in full Dock feature; defaults on).
     public var windowAvoidanceEnabled: Bool
+    /// Include `LSUIElement` background apps (menu bar apps without a Dock icon) in the library.
+    /// Defaults on; toggling rescans and adds/removes them.
+    public var showBackgroundApps: Bool
     /// UI language. Defaults to English; stored in the config document.
     public var language: AppLanguage
 
@@ -343,6 +388,7 @@ public struct GlobalSettings: Codable, Equatable, Sendable {
         nativeDockDeepHide: Bool = false,
         docksVisible: Bool = true,
         windowAvoidanceEnabled: Bool = true,
+        showBackgroundApps: Bool = true,
         language: AppLanguage = .english
     ) {
         self.hotkey = hotkey
@@ -353,13 +399,14 @@ public struct GlobalSettings: Codable, Equatable, Sendable {
         self.nativeDockDeepHide = nativeDockDeepHide
         self.docksVisible = docksVisible
         self.windowAvoidanceEnabled = windowAvoidanceEnabled
+        self.showBackgroundApps = showBackgroundApps
         self.language = language
     }
 
     private enum CodingKeys: String, CodingKey {
         case hotkey, launchAtLogin, showMenuBarIcon, fullscreenMode
         case experimentalBadgesEnabled, nativeDockDeepHide, docksVisible, windowAvoidanceEnabled
-        case language
+        case showBackgroundApps, language
     }
 
     public init(from decoder: Decoder) throws {
@@ -373,6 +420,7 @@ public struct GlobalSettings: Codable, Equatable, Sendable {
             nativeDockDeepHide: try c.decodeIfPresent(Bool.self, forKey: .nativeDockDeepHide) ?? false,
             docksVisible: try c.decodeIfPresent(Bool.self, forKey: .docksVisible) ?? true,
             windowAvoidanceEnabled: try c.decodeIfPresent(Bool.self, forKey: .windowAvoidanceEnabled) ?? true,
+            showBackgroundApps: try c.decodeIfPresent(Bool.self, forKey: .showBackgroundApps) ?? true,
             // Tolerate unknown/legacy language values: fall back to the English default.
             language: (try? c.decodeIfPresent(AppLanguage.self, forKey: .language)) ?? .english
         )

@@ -47,35 +47,46 @@ struct AppOptions {
 
 final class AppLogger {
     private let url: URL?
-    private let queue = DispatchQueue(label: "com.launchdock.app.logger")
-    private let formatter: ISO8601DateFormatter
+    private let queue = DispatchQueue(label: "com.launchdock.app.logger", qos: .utility)
+    private let formatter = ISO8601DateFormatter()
+    private var handle: FileHandle?
 
     init(url: URL?) {
         self.url = url
-        let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        self.formatter = formatter
         guard let url else { return }
         let dir = url.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         if !FileManager.default.fileExists(atPath: url.path) {
             FileManager.default.createFile(atPath: url.path, contents: nil)
         }
+        handle = FileHandle(forWritingAtPath: url.path)
+        handle?.seekToEndOfFile()
     }
 
+    deinit {
+        try? handle?.close()
+    }
+
+    /// Serializes and writes on a background queue so main-thread UI work never waits on disk I/O.
     func log(_ event: String, _ fields: [String: Any] = [:]) {
-        guard let url else { return }
-        var payload: [String: Any] = ["ts": formatter.string(from: Date()), "event": event]
-        for (key, value) in fields { payload[key] = value }
-        guard JSONSerialization.isValidJSONObject(payload),
-              let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
-              let line = String(data: data, encoding: .utf8) else { return }
-        queue.sync {
-            guard let handle = FileHandle(forWritingAtPath: url.path) else { return }
-            handle.seekToEndOfFile()
+        guard url != nil else { return }
+        let timestamp = Date()
+        queue.async { [weak self] in
+            guard let self, let handle = self.handle else { return }
+            var payload: [String: Any] = ["ts": self.formatter.string(from: timestamp), "event": event]
+            for (key, value) in fields { payload[key] = value }
+            guard JSONSerialization.isValidJSONObject(payload),
+                  let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+                  let line = String(data: data, encoding: .utf8) else { return }
             handle.write(Data((line + "\n").utf8))
-            handle.closeFile()
         }
+    }
+
+    /// Blocks until queued log lines are on disk (used right before process exit).
+    func flush() {
+        guard url != nil else { return }
+        queue.sync {}
     }
 }
 
@@ -152,16 +163,27 @@ enum NativeDockPrefsReader {
 
 final class FullscreenMonitor {
     private let displaysProvider: () -> [ScreenGeometry]
+    private let queue = DispatchQueue(label: "com.launchdock.fullscreen-monitor", qos: .utility)
     private var timer: Timer?
     private var observers: [NSObjectProtocol] = []
     private(set) var current: Set<String> = []
     var onChange: ((Set<String>) -> Void)?
+
+    // Main-thread owned lifecycle state.
+    private var started = false
+    private var inFlight = false
+    private var generation = 0
+    // Queue-owned cache so normal window lists never trigger per-app LaunchServices queries.
+    private var regularPolicyCache: [Int32: Bool] = [:]
 
     init(displaysProvider: @escaping () -> [ScreenGeometry]) {
         self.displaysProvider = displaysProvider
     }
 
     func start() {
+        guard !started else { return }
+        started = true
+        generation += 1
         refresh()
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.refresh() }
         RunLoop.main.add(timer, forMode: .common)
@@ -176,6 +198,9 @@ final class FullscreenMonitor {
     }
 
     func stop() {
+        started = false
+        generation += 1
+        inFlight = false
         timer?.invalidate()
         timer = nil
         for observer in observers {
@@ -186,28 +211,49 @@ final class FullscreenMonitor {
     }
 
     func refresh() {
+        guard started, !inFlight else { return }
+        inFlight = true
+        let gen = generation
         let displays = displaysProvider()
-        let windows = Self.windowSnapshots()
-        // Only windows owned by regular-policy apps are considered: this ignores background
-        // helpers / accessory overlays (e.g. Electron helpers) while still detecting a visible
-        // full-screen window even if NSWorkspace.frontmostApplication lags during a Space change.
-        let regularPIDs = Set(
-            NSWorkspace.shared.runningApplications
-                .filter { $0.activationPolicy == .regular && $0.processIdentifier != getpid() }
-                .map(\.processIdentifier)
-        )
-        var found = Set<String>()
-        if !regularPIDs.isEmpty {
-            found = FullscreenHeuristic.fullscreenDisplayUUIDs(
-                windows: windows,
-                displays: displays,
-                ownPID: getpid(),
-                ownerPIDs: regularPIDs
-            )
-        }
-        if found != current {
-            current = found
-            onChange?(found)
+        let ownPID = getpid()
+        // Window enumeration and activation-policy lookups can block on LaunchServices; run them
+        // on a private queue and only hop back to main when the fullscreen set actually changes.
+        queue.async { [weak self] in
+            guard let self else { return }
+            let windows = Self.windowSnapshots()
+            let candidates = FullscreenHeuristic.candidateOwnerPIDs(windows: windows, displays: displays, ownPID: ownPID)
+            // Resolve activation policy only for the few windows that look full-screen. This
+            // ignores background helpers while avoiding synchronous XPC for every running app.
+            var regularPIDs = Set<Int32>()
+            var nextCache: [Int32: Bool] = [:]
+            for pid in candidates {
+                let isRegular: Bool
+                if let cached = self.regularPolicyCache[pid] {
+                    isRegular = cached
+                } else {
+                    isRegular = NSRunningApplication(processIdentifier: pid)?.activationPolicy == .regular
+                }
+                nextCache[pid] = isRegular
+                if isRegular { regularPIDs.insert(pid) }
+            }
+            self.regularPolicyCache = nextCache
+            var found = Set<String>()
+            if !regularPIDs.isEmpty {
+                found = FullscreenHeuristic.fullscreenDisplayUUIDs(
+                    windows: windows,
+                    displays: displays,
+                    ownPID: ownPID,
+                    ownerPIDs: regularPIDs
+                )
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, gen == self.generation else { return }
+                self.inFlight = false
+                if found != self.current {
+                    self.current = found
+                    self.onChange?(found)
+                }
+            }
         }
     }
 

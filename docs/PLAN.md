@@ -294,7 +294,7 @@ stateDiagram-v2
 ### 7.1 应用库扫描
 
 - 目录：`/Applications`、`/System/Applications`、`/Applications/Utilities`、`~/Applications`、`/System/Library/CoreServices/Applications`；【提议】允许用户添加自定义来源。
-- 过滤：仅 `.app` 且 `Bundle` 可解析、`CFBundleIdentifier` 非空；跳过内嵌 Helper；`LSUIElement` 后台应用默认不进库【提议，可在设置中显示】。
+- 过滤：仅 `.app` 且 `Bundle` 可解析、`CFBundleIdentifier` 非空；跳过内嵌 Helper；`LSUIElement` 后台应用默认进库（设置「显示后台应用」默认开启；关闭后重新扫描并把这些应用移出库，不记为缺失）。
 - 触发：启动时、用户手动重新扫描、目录变化（FSEvents，公开 API）、兜底低频重扫（【提议】6 小时）。
 - 性能：扫描与图标解码在后台队列；图标按尺寸分桶 LRU 缓存（【提议】每桶上限 256 张）；主线程只做 UI。
 - 增量：按 bundleID 集合比对，新增/移除分别处理；仅在路径或版本变化时刷新已有项。

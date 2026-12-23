@@ -12,11 +12,9 @@ public struct LaunchpadGridMetrics: Equatable, Sendable {
     public static let horizontalPadding: CGFloat = 24
     public static let verticalPadding: CGFloat = 20
     public static let headerHeight: CGFloat = 46
-    public static let dotsHeight: CGFloat = 16
-    public static let footerSpacing: CGFloat = 8
     public static let shelfHeight: CGFloat = 46
-    /// Page dots row + spacing + pinned-dock shelf row.
-    public static let footerHeight: CGFloat = dotsHeight + footerSpacing + shelfHeight
+    /// The footer is the pinned-dock shelf only (the app grid scrolls vertically instead of paging).
+    public static let footerHeight: CGFloat = shelfHeight
     public static let sectionSpacing: CGFloat = 12
 
     public var columns: Int

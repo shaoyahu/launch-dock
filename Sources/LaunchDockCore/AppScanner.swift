@@ -40,13 +40,7 @@ public struct AppScanner {
                   !bundleID.isEmpty,
                   !seenBundleIDs.contains(bundleID) else { return }
 
-            if !includeBackgroundApps {
-                let element = info["LSUIElement"]
-                let isBackground = (element as? Bool) == true
-                    || (element as? NSNumber)?.boolValue == true
-                    || (element as? String) == "1"
-                if isBackground { return }
-            }
+            if !includeBackgroundApps && Self.isBackground(info) { return }
 
             let displayName = (info["CFBundleDisplayName"] as? String)
                 ?? (info["CFBundleName"] as? String)
@@ -89,5 +83,18 @@ public struct AppScanner {
             if order != .orderedSame { return order == .orderedAscending }
             return lhs.bundleID < rhs.bundleID
         }
+    }
+
+    /// True when the bundle on disk declares `LSUIElement` (menu bar / background app).
+    public static func isBackgroundApp(atPath path: String) -> Bool {
+        guard let bundle = Bundle(path: path), let info = bundle.infoDictionary else { return false }
+        return isBackground(info)
+    }
+
+    private static func isBackground(_ info: [String: Any]) -> Bool {
+        let element = info["LSUIElement"]
+        return (element as? Bool) == true
+            || (element as? NSNumber)?.boolValue == true
+            || (element as? String) == "1"
     }
 }

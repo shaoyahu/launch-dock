@@ -58,6 +58,14 @@ public enum L10nKey: String, CaseIterable, Sendable {
     case statusAllEdgesOccupied
     case statusTargetEdgeOccupied
 
+    // Dock item context menu
+    case contextUnpin
+    case contextOpen
+    case contextOpenFolder
+    case contextOpenLaunchpad
+    case contextHide
+    case contextQuit
+
     // Launchpad panel
     case removedAppLabel
     case removedAppAccessibility
@@ -66,7 +74,6 @@ public enum L10nKey: String, CaseIterable, Sendable {
     case noMatchingApps
     case noAppsYet
     case openSettings
-    case pageAccessibility
     case addSpacer
     case pinToShelf
     case back
@@ -120,6 +127,7 @@ public enum L10nKey: String, CaseIterable, Sendable {
     case behavior
     case showLabels
     case hideInFullscreen
+    case autoHide
     case runningIndicators
     case badgesUnavailableHelp
     case pinnedItems
@@ -141,6 +149,8 @@ public enum L10nKey: String, CaseIterable, Sendable {
     case statsPages
     case statsFolders
     case sectionMaintenance
+    case showBackgroundApps
+    case showBackgroundAppsHelp
     case sectionMissingApps
     case noMissingApps
     case sectionFolders
@@ -307,6 +317,14 @@ public enum L10n {
             "目标边已有 LaunchDock（每屏每边只允许一个）"
         ),
 
+        // Dock item context menu
+        .contextUnpin: ("Unpin", "取消常驻"),
+        .contextOpen: ("Open", "打开"),
+        .contextOpenFolder: ("Open Folder", "打开文件夹"),
+        .contextOpenLaunchpad: ("Open Launchpad", "打开启动台"),
+        .contextHide: ("Hide", "隐藏"),
+        .contextQuit: ("Quit", "退出"),
+
         // Launchpad panel
         .removedAppLabel: ("Removed", "已移除"),
         .removedAppAccessibility: ("Removed app", "已移除的应用"),
@@ -315,7 +333,6 @@ public enum L10n {
         .noMatchingApps: ("No matching apps found", "没有找到匹配的应用"),
         .noAppsYet: ("No apps yet", "还没有应用"),
         .openSettings: ("Open Settings", "打开设置"),
-        .pageAccessibility: ("Page {0}", "第 {0} 页"),
         .addSpacer: ("Add Spacer", "添加间隔"),
         .pinToShelf: ("Pin to {0}", "固定到 {0}"),
         .back: ("Back", "返回"),
@@ -378,6 +395,7 @@ public enum L10n {
         .behavior: ("Behavior", "行为"),
         .showLabels: ("Show Labels", "显示标签"),
         .hideInFullscreen: ("Hide in Full Screen", "全屏隐藏"),
+        .autoHide: ("Auto-hide", "自动隐藏"),
         .runningIndicators: ("Running Indicators", "运行指示"),
         .badgesUnavailableHelp: (
             "Turn on Notification Badges and grant Accessibility first",
@@ -405,6 +423,11 @@ public enum L10n {
         .statsPages: ("Pages", "页面"),
         .statsFolders: ("Folders", "文件夹"),
         .sectionMaintenance: ("Maintenance", "维护"),
+        .showBackgroundApps: ("Show Background Apps", "显示后台应用"),
+        .showBackgroundAppsHelp: (
+            "Include menu bar apps and other apps without a Dock icon",
+            "包含菜单栏应用等没有 Dock 图标的后台应用"
+        ),
         .sectionMissingApps: ("Missing Applications", "缺失的应用"),
         .noMissingApps: ("No missing applications", "没有缺失的应用"),
         .sectionFolders: ("Folders", "文件夹"),

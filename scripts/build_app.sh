@@ -4,6 +4,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+# Fail before the release build when the icon is missing, and before the existing bundle is replaced.
+APP="$ROOT/dist/LaunchDock.app"
+ICON="$ROOT/assets/icon/AppIcon.icns"
+[ -f "$ICON" ] || { echo "missing app icon: $ICON (run scripts/make_icon.sh)" >&2; exit 1; }
+
 # Prefer a universal binary (arm64 + x86_64); fall back to the host architecture.
 UNIVERSAL_ARCHS="arm64 x86_64"
 BIN_DIR="$(swift build -c release --show-bin-path)"
@@ -18,10 +23,10 @@ else
   swift build -c release --product LaunchDock
 fi
 
-APP="$ROOT/dist/LaunchDock.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN_DIR/LaunchDock" "$APP/Contents/MacOS/LaunchDock"
+cp "$ICON" "$APP/Contents/Resources/AppIcon.icns"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -36,6 +41,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   </array>
   <key>CFBundleDisplayName</key><string>LaunchDock</string>
   <key>CFBundleExecutable</key><string>LaunchDock</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleIdentifier</key><string>com.launchdock.app</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>LaunchDock</string>

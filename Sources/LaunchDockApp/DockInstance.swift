@@ -121,7 +121,18 @@ final class DockInstance {
     private var localMouseMonitor: Any?
     private var escapeKeyMonitor: Any?
     private var activationObserver: NSObjectProtocol?
+    private var menuObservers: [NSObjectProtocol] = []
+    private var stripInteractionActive = false
+    private var menuTrackingActive = false
     private var destroyed = false
+
+    // Presence animation state for the SwiftUI content of the strip and expanded panel.
+    private let stripPresentation = PanelPresentation()
+    private let panelPresentation = PanelPresentation()
+    private var stripShowWork: DispatchWorkItem?
+    private var panelShowWork: DispatchWorkItem?
+    private var stripHideWork: DispatchWorkItem?
+    private var panelHideWork: DispatchWorkItem?
 
     var isExpanded: Bool { phase == .expanded }
 
@@ -155,10 +166,44 @@ final class DockInstance {
         self.layout = layout
         self.behavior = behavior
         self.coordinator = coordinator
-        self.stateMachine = DockStateMachine(startsFullscreen: startsFullscreen)
+        self.stateMachine = DockStateMachine(startsFullscreen: startsFullscreen, autoHide: behavior.autoHide)
         self.phase = stateMachine.phase
         setupPanels()
+        observeContextMenuTracking()
         applyInitialPhase()
+    }
+
+    /// A right-click context menu is tracked by AppKit in its own modal run loop; keep an
+    /// edge-revealed strip alive while its menu is open even if the pointer moves into the menu.
+    private func observeContextMenuTracking() {
+        let center = NotificationCenter.default
+        menuObservers.append(center.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil) { [weak self] _ in
+            guard let self, !self.destroyed else { return }
+            self.menuTrackingActive = true
+            if self.phase == .revealed {
+                self.dispatch(.stripEntered, sourceEvent: "menu_tracking_begin")
+            }
+        })
+        menuObservers.append(center.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: nil) { [weak self] _ in
+            guard let self, !self.destroyed else { return }
+            self.menuTrackingActive = false
+            if self.phase == .revealed {
+                self.dispatch(.stripExited, sourceEvent: "menu_tracking_end")
+            }
+        })
+    }
+
+    /// Called by the strip while a pinned item is being dragged so a fullscreen-revealed strip
+    /// does not auto-hide mid-drag when the pointer leaves its bounds.
+    func setStripInteraction(_ active: Bool) {
+        guard !destroyed, stripInteractionActive != active else { return }
+        stripInteractionActive = active
+        guard phase == .revealed else { return }
+        if active {
+            dispatch(.stripEntered, sourceEvent: "strip_interaction_begin")
+        } else {
+            dispatch(.stripExited, sourceEvent: "strip_interaction_end")
+        }
     }
 
     // MARK: Setup
@@ -189,9 +234,11 @@ final class DockInstance {
             model: model,
             displayUUID: displayUUID,
             dockID: dockID,
+            presentation: stripPresentation,
             onLauncher: { [weak self] in self?.launcherClicked() },
             onAppTap: { [weak self] appID in self?.model.handleDockIconTap(appID) },
-            onFolderTap: { [weak self] folderID in self?.folderClicked(folderID) }
+            onFolderTap: { [weak self] folderID in self?.folderClicked(folderID) },
+            onStripInteraction: { [weak self] active in self?.setStripInteraction(active) }
         )
         let stripHosting = NSHostingView(rootView: stripRoot)
         stripHosting.frame = NSRect(origin: .zero, size: layout.stripFrame.size)
@@ -214,6 +261,7 @@ final class DockInstance {
             model: model,
             displayUUID: displayUUID,
             dockID: dockID,
+            presentation: panelPresentation,
             onDismiss: { [weak self] in self?.dispatch(.dismiss, sourceEvent: "dismiss_requested") }
         )
         let panelHosting = NSHostingView(rootView: panelRoot)
@@ -246,12 +294,13 @@ final class DockInstance {
         ]) { _, new in new }
         logger.log("dock_ready", fields)
 
-        if phase == .fullscreenHidden {
+        if phase.isHidden {
             triggerPanel.setFrame(layout.triggerFrame, display: true)
             triggerPanel.orderFrontRegardless()
         } else {
             stripPanel.setFrame(layout.stripFrame, display: true)
             stripPanel.orderFrontRegardless()
+            stripPresentation.isShown = true
         }
     }
 
@@ -259,22 +308,37 @@ final class DockInstance {
 
     func update(layout newLayout: DockLayout, behavior newBehavior: DockBehavior) {
         guard !destroyed else { return }
-        let changed = newLayout != layout
+        let layoutChanged = newLayout != layout
+        let autoHideChanged = newBehavior.autoHide != behavior.autoHide
         layout = newLayout
         behavior = newBehavior
-        guard changed else { return }
-        triggerPanel.setFrame(newLayout.triggerFrame, display: true)
-        stripPanel.setFrame(newLayout.stripFrame, display: true)
-        expandedPanel.setFrame(newLayout.panelFrame, display: true)
-        logger.log("layout_updated", baseLogFields.merging([
-            "state": phase.rawValue,
-            "trigger_frame_appkit": rectArray(newLayout.triggerFrame),
-            "strip_frame_appkit": rectArray(newLayout.stripFrame),
-            "panel_frame_appkit": rectArray(newLayout.panelFrame),
-            "work_frame_appkit": rectArray(newLayout.workFrame),
-            "edge_offset": Double(newLayout.edgeOffset),
-            "reserved_native_thickness": Double(newLayout.reservedNativeThickness)
-        ]) { _, new in new })
+        if layoutChanged {
+            triggerPanel.setFrame(newLayout.triggerFrame, display: true)
+            stripPanel.setFrame(newLayout.stripFrame, display: true)
+            expandedPanel.setFrame(newLayout.panelFrame, display: true)
+            logger.log("layout_updated", baseLogFields.merging([
+                "state": phase.rawValue,
+                "trigger_frame_appkit": rectArray(newLayout.triggerFrame),
+                "strip_frame_appkit": rectArray(newLayout.stripFrame),
+                "panel_frame_appkit": rectArray(newLayout.panelFrame),
+                "work_frame_appkit": rectArray(newLayout.workFrame),
+                "edge_offset": Double(newLayout.edgeOffset),
+                "reserved_native_thickness": Double(newLayout.reservedNativeThickness)
+            ]) { _, new in new })
+        }
+        if autoHideChanged {
+            let oldPhase = phase
+            let effects = stateMachine.setAutoHide(newBehavior.autoHide)
+            phase = stateMachine.phase
+            if phase != oldPhase {
+                logger.log("state_changed", baseLogFields.merging([
+                    "from": oldPhase.rawValue,
+                    "to": phase.rawValue,
+                    "frontmost": frontmostAppInfo()
+                ]) { _, new in new })
+            }
+            apply(effects)
+        }
     }
 
     func setFullscreen(_ isFullscreen: Bool) {
@@ -308,7 +372,19 @@ final class DockInstance {
         destroyed = true
         revealWork?.cancel()
         hideWork?.cancel()
+        stripShowWork?.cancel()
+        stripShowWork = nil
+        panelShowWork?.cancel()
+        panelShowWork = nil
+        stripHideWork?.cancel()
+        stripHideWork = nil
+        panelHideWork?.cancel()
+        panelHideWork = nil
         removePanelMonitors()
+        for observer in menuObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        menuObservers.removeAll()
         triggerPanel.orderOut(nil)
         stripPanel.orderOut(nil)
         expandedPanel.orderOut(nil)
@@ -363,32 +439,24 @@ final class DockInstance {
             case .showStrip:
                 stripPanel.setFrame(layout.stripFrame, display: true)
                 stripPanel.orderFrontRegardless()
+                presentStripContent()
                 logger.log("strip_shown", baseLogFields.merging([
                     "state": phase.rawValue,
                     "trigger_visible": triggerPanel.isVisible,
                     "strip_visible": stripPanel.isVisible,
                     "panel_visible": expandedPanel.isVisible,
                     "frontmost": frontmostAppInfo(),
-                    "pointer_cg": pointerCGArray(),
-                    "windows": windowSnapshot()
+                    "pointer_cg": pointerCGArray()
                 ]) { _, new in new })
 
             case .hideStrip:
                 let wasVisible = stripPanel.isVisible
-                stripPanel.orderOut(nil)
-                if wasVisible {
-                    logger.log("strip_hidden", baseLogFields.merging([
-                        "state": phase.rawValue,
-                        "trigger_visible": triggerPanel.isVisible,
-                        "strip_visible": stripPanel.isVisible,
-                        "frontmost": frontmostAppInfo(),
-                        "pointer_cg": pointerCGArray()
-                    ]) { _, new in new })
-                }
+                dismissStripContent(wasVisible: wasVisible)
 
             case .showPanel(let focusSearch):
                 expandedPanel.setFrame(layout.panelFrame, display: true)
                 expandedPanel.orderFrontRegardless()
+                presentPanelContent()
                 expandedPanel.makeKey()
                 installPanelMonitors()
                 if focusSearch {
@@ -404,8 +472,7 @@ final class DockInstance {
                     "panel_frame_appkit": rectArray(layout.panelFrame),
                     "work_frame_appkit": rectArray(layout.workFrame),
                     "frontmost": frontmostAppInfo(),
-                    "pointer_cg": pointerCGArray(),
-                    "windows": windowSnapshot()
+                    "pointer_cg": pointerCGArray()
                 ]) { _, new in new })
                 scheduleKeyStateLog()
                 coordinator?.dockDidExpand(self)
@@ -413,19 +480,102 @@ final class DockInstance {
             case .hidePanel:
                 let wasVisible = expandedPanel.isVisible
                 removePanelMonitors()
-                expandedPanel.orderOut(nil)
-                if wasVisible {
-                    logger.log("panel_dismissed", baseLogFields.merging([
-                        "state": phase.rawValue,
-                        "panel_visible": expandedPanel.isVisible,
-                        "trigger_visible": triggerPanel.isVisible,
-                        "strip_visible": stripPanel.isVisible,
-                        "frontmost": frontmostAppInfo(),
-                        "app_is_active": NSApp.isActive
-                    ]) { _, new in new })
-                }
+                dismissPanelContent(wasVisible: wasVisible)
             }
         }
+    }
+
+    // MARK: Presence transitions
+
+    private var reduceMotion: Bool {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
+    /// Orders the strip in on its hidden first frame, then flips the SwiftUI presence flag on the
+    /// next display cycle so the fade/slide animation always starts from a rendered hidden state.
+    private func presentStripContent() {
+        stripHideWork?.cancel()
+        stripHideWork = nil
+        guard !stripPresentation.isShown else { return }
+        stripShowWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.destroyed, self.stripPanel.isVisible else { return }
+            self.stripPresentation.isShown = true
+        }
+        stripShowWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + PanelMotion.showCommitDelay, execute: work)
+    }
+
+    /// Animates the strip out, then orders the window out so `isVisible` in the hide log is truthful.
+    /// Pending work is cancelled if the strip is shown again before the fade finishes.
+    private func dismissStripContent(wasVisible: Bool) {
+        stripShowWork?.cancel()
+        stripShowWork = nil
+        stripHideWork?.cancel()
+        stripHideWork = nil
+        stripPresentation.isShown = false
+        guard wasVisible else {
+            stripPanel.orderOut(nil)
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.destroyed, !self.stripPresentation.isShown else { return }
+            let stillVisible = self.stripPanel.isVisible
+            self.stripPanel.orderOut(nil)
+            guard stillVisible else { return }
+            self.logger.log("strip_hidden", self.baseLogFields.merging([
+                "state": self.phase.rawValue,
+                "trigger_visible": self.triggerPanel.isVisible,
+                "strip_visible": self.stripPanel.isVisible,
+                "frontmost": frontmostAppInfo(),
+                "pointer_cg": self.pointerCGArray()
+            ]) { _, new in new })
+        }
+        stripHideWork = work
+        let delay = PanelMotion.hideDuration(forPanel: false, reduceMotion: reduceMotion)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func presentPanelContent() {
+        panelHideWork?.cancel()
+        panelHideWork = nil
+        guard !panelPresentation.isShown else { return }
+        panelShowWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.destroyed, self.expandedPanel.isVisible else { return }
+            self.panelPresentation.isShown = true
+        }
+        panelShowWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + PanelMotion.showCommitDelay, execute: work)
+    }
+
+    private func dismissPanelContent(wasVisible: Bool) {
+        panelShowWork?.cancel()
+        panelShowWork = nil
+        panelHideWork?.cancel()
+        panelHideWork = nil
+        panelPresentation.isShown = false
+        guard wasVisible else {
+            expandedPanel.orderOut(nil)
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.destroyed, !self.panelPresentation.isShown else { return }
+            let stillVisible = self.expandedPanel.isVisible
+            self.expandedPanel.orderOut(nil)
+            guard stillVisible else { return }
+            self.logger.log("panel_dismissed", self.baseLogFields.merging([
+                "state": self.phase.rawValue,
+                "panel_visible": self.expandedPanel.isVisible,
+                "trigger_visible": self.triggerPanel.isVisible,
+                "strip_visible": self.stripPanel.isVisible,
+                "frontmost": frontmostAppInfo(),
+                "app_is_active": NSApp.isActive
+            ]) { _, new in new })
+        }
+        panelHideWork = work
+        let delay = PanelMotion.hideDuration(forPanel: true, reduceMotion: reduceMotion)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func scheduleKeyStateLog() {
@@ -510,6 +660,7 @@ final class DockInstance {
     }
 
     private func pointerInsideEdgeTargets() -> Bool {
+        if menuTrackingActive || stripInteractionActive { return true }
         let pointer = NSEvent.mouseLocation
         return layout.stripFrame.contains(pointer) || layout.triggerFrame.contains(pointer)
     }
@@ -518,30 +669,5 @@ final class DockInstance {
         let pointer = NSEvent.mouseLocation
         let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
         return [Double(pointer.x), Double(primaryHeight - pointer.y)]
-    }
-
-    private func windowSnapshot() -> [[String: Any]] {
-        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
-        guard let raw = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return [] }
-        var result: [[String: Any]] = []
-        for item in raw.prefix(12) {
-            let owner = item[kCGWindowOwnerName as String] as? String ?? ""
-            let layer = (item[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -999
-            let number = (item[kCGWindowNumber as String] as? NSNumber)?.intValue ?? -1
-            let onscreen = (item[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? true
-            let bounds = item[kCGWindowBounds as String] as? [String: Any] ?? [:]
-            let x = (bounds["X"] as? NSNumber)?.doubleValue ?? 0
-            let y = (bounds["Y"] as? NSNumber)?.doubleValue ?? 0
-            let width = (bounds["Width"] as? NSNumber)?.doubleValue ?? 0
-            let height = (bounds["Height"] as? NSNumber)?.doubleValue ?? 0
-            result.append([
-                "owner": owner,
-                "layer": layer,
-                "number": number,
-                "onscreen": onscreen,
-                "bounds_cg": [x, y, width, height]
-            ])
-        }
-        return result
     }
 }

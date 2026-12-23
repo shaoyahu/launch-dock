@@ -182,13 +182,13 @@ for index in range(int(sys.argv[2]), len(lines)):
 PY
 )
 # First app tile center, computed with the same grid metrics as LaunchpadGridMetrics.swift
-# (24/20pt padding, 46pt header, 70pt footer, 12pt section gaps, 96x82 tiles, 12/14pt gaps,
+# (24/20pt padding, 46pt header, 46pt footer, 12pt section gaps, 96x82 tiles, 12/14pt gaps,
 # 58pt icons; the grid is centered inside the available area).
 # Docked shelf: 46pt tall, 20pt above the panel bottom -> center 43pt from the bottom.
 read -r SRC_X SRC_Y < <(python3 - "$PANEL_X" "$PANEL_Y" "$PANEL_W" "$PANEL_H" "$H" <<'PY'
 import sys
 px, py, pw, ph, H = map(float, sys.argv[1:6])
-hpad, vpad, header, footer, sec = 24, 20, 46, 70, 12
+hpad, vpad, header, footer, sec = 24, 20, 46, 46, 12
 tw, th, cg, rg, icon = 96, 82, 12, 14, 58
 cols = max(1, int((pw - 2 * hpad + cg) // (tw + cg)))
 grid_h = max(0, ph - 2 * vpad - header - footer - 2 * sec)
@@ -221,7 +221,7 @@ apps = [(i, n["app"]["_0"]) for i, n in enumerate(page) if isinstance(n, dict) a
 if len(apps) < 3:
     sys.exit(1)
 (i1, a), (i2, b) = apps[1], apps[2]
-hpad, vpad, header, footer, sec = 24, 20, 46, 70, 12
+hpad, vpad, header, footer, sec = 24, 20, 46, 46, 12
 tw, th, cg, rg, icon = 96, 82, 12, 14, 58
 cols = max(1, int((pw - 2 * hpad + cg) // (tw + cg)))
 grid_h = max(0, ph - 2 * vpad - header - footer - 2 * sec)

@@ -64,19 +64,24 @@ final class AppModel: ObservableObject {
     let store: ConfigStore
     let accessibility = AccessibilityService()
     let displayManager = DisplayManager()
-    let appScanner = AppScanner()
 
     var onConfigChanged: (() -> Void)?
     /// Set by AppDelegate so in-panel buttons can bring up the settings window.
     var onOpenSettings: (() -> Void)?
 
     private var iconCache: [String: NSImage] = [:]
+    private var iconPrewarmGeneration = 0
     private var workspaceObservers: [NSObjectProtocol] = []
     private var appObservers: [NSObjectProtocol] = []
     private var badgeTimer: Timer?
     private var scanGeneration = 0
     private var badgeRequestInFlight = false
     private var directoryWatcher: DirectoryWatcher?
+    /// Config writes are debounced and performed on a serial queue so rapid interactions never
+    /// block the main thread on disk I/O or backup copying.
+    private let persistenceQueue = DispatchQueue(label: "com.launchdock.config-persistence", qos: .utility)
+    private var persistWork: DispatchWorkItem?
+    private var pendingPersistence = false
 
     init(store: ConfigStore, logger: AppLogger) {
         let loaded = store.load()
@@ -109,6 +114,8 @@ final class AppModel: ObservableObject {
         directoryWatcher = nil
         badgeTimer?.invalidate()
         badgeTimer = nil
+        flushPendingPersistence()
+        iconPrewarmGeneration += 1
         for observer in workspaceObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
@@ -125,14 +132,53 @@ final class AppModel: ObservableObject {
         let normalized = ConfigValidator.normalized(next)
         L10n.language = normalized.settings.language
         config = normalized
-        do {
-            try store.save(normalized)
-        } catch {
-            statusMessage = error.localizedDescription
-            logger.log("config_save_failed", ["role": "launcher", "error": error.localizedDescription])
-        }
+        schedulePersistence()
         startOrStopBadgeTimer()
         onConfigChanged?()
+    }
+
+    private func schedulePersistence() {
+        pendingPersistence = true
+        persistWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.persistNow()
+        }
+        persistWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+    }
+
+    private func persistNow() {
+        persistWork?.cancel()
+        persistWork = nil
+        guard pendingPersistence else { return }
+        pendingPersistence = false
+        let snapshot = config
+        persistenceQueue.async { [weak self] in
+            guard let self else { return }
+            do {
+                try self.store.save(snapshot)
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.statusMessage = error.localizedDescription
+                    self.logger.log("config_save_failed", ["role": "launcher", "error": error.localizedDescription])
+                }
+            }
+        }
+    }
+
+    private func flushPendingPersistence() {
+        persistWork?.cancel()
+        persistWork = nil
+        if pendingPersistence {
+            pendingPersistence = false
+            let snapshot = config
+            persistenceQueue.async { [weak self] in
+                try? self?.store.save(snapshot)
+            }
+        }
+        // Wait for any already-scheduled save too, so quitting right after a change never loses it.
+        persistenceQueue.sync {}
     }
 
     func mutateConfig(_ body: (inout ConfigDocument) -> Void) {
@@ -228,9 +274,16 @@ final class AppModel: ObservableObject {
     }
 
     func syncRunningApps() {
-        let running = NSWorkspace.shared.runningApplications.compactMap { $0.bundleIdentifier }
-        runningBundleIDs = Set(running)
-        frontmostBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let running = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleIdentifier })
+        // Workspace notifications fire in bursts (activate/hide/unhide); publish only real changes
+        // so every observing icon view is not rebuilt for each notification.
+        if running != runningBundleIDs {
+            runningBundleIDs = running
+        }
+        let frontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        if frontmost != frontmostBundleID {
+            frontmostBundleID = frontmost
+        }
     }
 
     func isRunning(_ bundleID: String) -> Bool {
@@ -257,7 +310,7 @@ final class AppModel: ObservableObject {
         let shouldRun = config.settings.experimentalBadgesEnabled && accessibilityTrusted
         if shouldRun {
             guard badgeTimer == nil else { return }
-            let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
+            let timer = Timer(timeInterval: 3.0, repeats: true) { [weak self] _ in
                 self?.refreshBadges()
             }
             RunLoop.main.add(timer, forMode: .common)
@@ -279,7 +332,9 @@ final class AppModel: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.badgeRequestInFlight = false
-                if self.config.settings.experimentalBadgesEnabled, self.accessibilityTrusted {
+                if self.config.settings.experimentalBadgesEnabled,
+                   self.accessibilityTrusted,
+                   badges != self.badgeByAppName {
                     self.badgeByAppName = badges
                 }
             }
@@ -333,20 +388,30 @@ final class AppModel: ObservableObject {
 
     func scanApps() {
         guard !scanInProgress else { return }
+        startScan()
+    }
+
+    /// Starts a scan immediately, replacing any in-flight scan (results carry a generation).
+    private func startScan() {
         scanInProgress = true
         statusMessage = L10n.t(.statusScanning)
         scanGeneration += 1
         let generation = scanGeneration
-        let scanner = appScanner
+        let includeBackgroundApps = config.settings.showBackgroundApps
+        let scanner = AppScanner(includeBackgroundApps: includeBackgroundApps)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let scanned = scanner.scan()
             DispatchQueue.main.async {
                 guard let self, generation == self.scanGeneration else { return }
                 var next = self.config
                 let result = LibraryOps.merge(scanned: scanned, into: &next.library)
+                let removedBackground = includeBackgroundApps
+                    ? []
+                    : LibraryOps.removeBackgroundAppsFromLibrary(&next.library)
                 self.iconCache.removeAll()
                 self.scanInProgress = false
                 self.commit(next)
+                self.prewarmIcons()
                 self.statusMessage = L10n.t(.statusScanComplete, "\(next.library.apps.count)", "\(result.added.count)")
                 self.logger.log("library_scanned", [
                     "role": "launcher",
@@ -354,7 +419,9 @@ final class AppModel: ObservableObject {
                     "pages": next.library.pages.count,
                     "folders": next.library.folders.count,
                     "added": result.added.count,
-                    "newly_missing": result.newlyMissing.count
+                    "newly_missing": result.newlyMissing.count,
+                    "removed_background": removedBackground.count,
+                    "include_background_apps": includeBackgroundApps
                 ])
             }
         }
@@ -406,6 +473,7 @@ final class AppModel: ObservableObject {
         next.library.hidden = []
         iconCache.removeAll()
         commit(next)
+        prewarmIcons()
         statusMessage = L10n.t(.statusImportComplete, "\(mergedApps.count)", "\(next.library.folders.count)")
         logger.log("launchpad_imported", [
             "role": "launcher",
@@ -418,14 +486,7 @@ final class AppModel: ObservableObject {
     func removeMissingApp(_ bundleID: String) {
         mutateConfig { doc in
             LibraryOps.removeAppPins(bundleID, from: &doc)
-            doc.library.apps.removeValue(forKey: bundleID)
-            for folderID in doc.library.folders.keys {
-                doc.library.folders[folderID]?.appIDs.removeAll { $0 == bundleID }
-            }
-            for pageIndex in doc.library.pages.indices {
-                doc.library.pages[pageIndex].removeAll { $0 == .app(bundleID) }
-            }
-            doc.library.hidden.remove(bundleID)
+            LibraryOps.removeApp(bundleID, from: &doc.library)
         }
         logger.log("missing_app_removed", ["role": "launcher", "bundle_id": bundleID])
     }
@@ -443,6 +504,28 @@ final class AppModel: ObservableObject {
         }
         iconCache[app.bundleID] = image
         return image
+    }
+
+    /// Loads application icons off the main thread so the first scroll through the grid does not
+    /// stall on LaunchServices icon lookups for each newly visible tile.
+    func prewarmIcons() {
+        iconPrewarmGeneration += 1
+        let generation = iconPrewarmGeneration
+        let pending = config.library.apps.values.filter {
+            !$0.isMissing && !$0.path.isEmpty && iconCache[$0.bundleID] == nil
+        }
+        guard !pending.isEmpty else { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            for app in pending {
+                let image = NSWorkspace.shared.icon(forFile: app.path)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, generation == self.iconPrewarmGeneration else { return }
+                    if self.iconCache[app.bundleID] == nil {
+                        self.iconCache[app.bundleID] = image
+                    }
+                }
+            }
+        }
     }
 
     // MARK: Launching
@@ -520,6 +603,33 @@ final class AppModel: ObservableObject {
         ])
     }
 
+    /// Context-menu action: hide the represented app without quitting it.
+    /// `NSRunningApplication.hide()` may report false even when the hide request succeeds, so
+    /// treat a live target as accepted and let workspace notifications reflect the state.
+    @discardableResult
+    func hideApp(_ bundleID: String) -> Bool {
+        guard let running = runningApplication(for: bundleID), !running.isTerminated else { return false }
+        _ = running.hide()
+        logger.log("app_hidden", [
+            "role": "launcher",
+            "bundle_id": bundleID
+        ])
+        return true
+    }
+
+    /// Context-menu action: request the represented app to quit.
+    @discardableResult
+    func quitApp(_ bundleID: String) -> Bool {
+        guard let running = runningApplication(for: bundleID), !running.isTerminated else { return false }
+        let requested = running.terminate()
+        logger.log("app_quit_requested", [
+            "role": "launcher",
+            "bundle_id": bundleID,
+            "success": requested
+        ])
+        return requested
+    }
+
     // MARK: Settings mutations
 
     func updateSettings(_ body: (inout GlobalSettings) -> Void) {
@@ -550,6 +660,13 @@ final class AppModel: ObservableObject {
         guard config.settings.language != language else { return }
         updateSettings { $0.language = language }
         logger.log("language_changed", ["role": "launcher", "language": language.rawValue])
+    }
+
+    func setShowBackgroundApps(_ enabled: Bool) {
+        guard config.settings.showBackgroundApps != enabled else { return }
+        updateSettings { $0.showBackgroundApps = enabled }
+        logger.log("background_apps_toggled", ["role": "launcher", "enabled": enabled])
+        startScan()
     }
 
     func refreshAllDisplaysAndNotify() {
@@ -683,17 +800,68 @@ final class AppModel: ObservableObject {
     }
 
     func removePin(displayUUID: String, dockID: UUID, at index: Int) {
+        guard let dock = config.displays[displayUUID]?.docks.first(where: { $0.id == dockID }),
+              dock.pinned.indices.contains(index) else { return }
+        let removed = dock.pinned[index]
         updateDock(displayUUID: displayUUID, dockID: dockID) { dock in
             guard dock.pinned.indices.contains(index) else { return }
             dock.pinned.remove(at: index)
         }
+        logger.log("pin_removed", [
+            "role": "launcher",
+            "display_uuid": displayUUID,
+            "dock_id": dockID.uuidString,
+            "index": index,
+            "kind": pinKind(removed)
+        ])
     }
 
     func movePin(displayUUID: String, dockID: UUID, from: Int, to: Int) {
+        guard let dock = config.displays[displayUUID]?.docks.first(where: { $0.id == dockID }),
+              PinnedReorder.destinationIndex(source: from, target: to, count: dock.pinned.count) != nil else { return }
         updateDock(displayUUID: displayUUID, dockID: dockID) { dock in
-            guard dock.pinned.indices.contains(from), to >= 0, to < dock.pinned.count, from != to else { return }
-            let item = dock.pinned.remove(at: from)
-            dock.pinned.insert(item, at: to)
+            _ = PinnedReorder.move(&dock.pinned, from: from, to: to)
+        }
+        logger.log("pin_reordered", [
+            "role": "launcher",
+            "display_uuid": displayUUID,
+            "dock_id": dockID.uuidString,
+            "from": from,
+            "to": to
+        ])
+    }
+
+    /// Inserts a dragged app/folder at a specific position in the pinned strip. Unique items
+    /// (apps, folders, launcher) are ignored when already pinned; spacers are repeatable.
+    func insertPin(item: PinnedItem, at index: Int, displayUUID: String, dockID: UUID) {
+        guard let dock = config.displays[displayUUID]?.docks.first(where: { $0.id == dockID }) else { return }
+        switch item {
+        case .launcher:
+            if dock.pinned.contains(.launcher) { return }
+        case .app, .folder:
+            if dock.pinned.contains(item) { return }
+        case .separator:
+            break
+        }
+        updateDock(displayUUID: displayUUID, dockID: dockID) { dock in
+            let clamped = min(max(index, 0), dock.pinned.count)
+            dock.pinned.insert(item, at: clamped)
+        }
+        logger.log("pin_added", [
+            "role": "launcher",
+            "kind": pinKind(item),
+            "display_uuid": displayUUID,
+            "dock_id": dockID.uuidString,
+            "pinned_count": dock.pinned.count + 1
+        ])
+    }
+
+    private func pinKind(_ item: PinnedItem) -> String {
+        switch item {
+        case .app: return "app"
+        case .folder: return "folder"
+        case .launcher: return "launcher"
+        case .separator: return "separator"
         }
     }
 

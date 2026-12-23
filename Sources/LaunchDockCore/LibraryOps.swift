@@ -118,6 +118,50 @@ public enum LibraryOps {
         library.pages[library.pages.count - 1].append(.app(appID))
     }
 
+    /// Flattens all stored pages into one reading-order sequence for the vertical scroll grid.
+    public static func flattenedNodes(in library: AppLibrary) -> [FlatLibraryNode] {
+        var result: [FlatLibraryNode] = []
+        for (pageIndex, page) in library.pages.enumerated() {
+            for node in page {
+                result.append(FlatLibraryNode(node: node, pageIndex: pageIndex))
+            }
+        }
+        return result
+    }
+
+    // MARK: Removal
+
+    /// Removes an app from the library: index entry, folder memberships, pages, and hidden set.
+    public static func removeApp(_ appID: String, from library: inout AppLibrary) {
+        library.apps.removeValue(forKey: appID)
+        for folderID in library.folders.keys {
+            library.folders[folderID]?.appIDs.removeAll { $0 == appID }
+        }
+        for pageIndex in library.pages.indices {
+            library.pages[pageIndex].removeAll { $0 == .app(appID) }
+        }
+        library.hidden.remove(appID)
+    }
+
+    /// Removes library entries whose bundle still exists on disk as an `LSUIElement` background app.
+    /// Run after a scan that excluded background apps so they leave the library instead of
+    /// lingering as "missing". Apps that are genuinely gone from disk are left untouched.
+    @discardableResult
+    public static func removeBackgroundAppsFromLibrary(_ library: inout AppLibrary) -> [String] {
+        let backgroundIDs = library.apps.values
+            .filter { app in
+                !app.path.isEmpty
+                    && FileManager.default.fileExists(atPath: app.path)
+                    && AppScanner.isBackgroundApp(atPath: app.path)
+            }
+            .map(\.bundleID)
+            .sorted()
+        for appID in backgroundIDs {
+            removeApp(appID, from: &library)
+        }
+        return backgroundIDs
+    }
+
     // MARK: Scanner merge
 
     @discardableResult

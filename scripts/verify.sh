@@ -20,7 +20,7 @@ echo "== [5/6] localization hygiene gate =="
 python3 scripts/check_localization.py "$ROOT"
 
 echo "== [6/6] docs & hygiene =="
-for f in LICENSE README.md docs/PLAN.md scripts/ui_harness/run.sh scripts/window_avoidance_harness/run.sh scripts/window_avoidance_harness/run.py scripts/check_localization.py; do
+for f in LICENSE README.md docs/PLAN.md scripts/ui_harness/run.sh scripts/window_avoidance_harness/run.sh scripts/window_avoidance_harness/run.py scripts/check_localization.py assets/icon/AppIcon.svg assets/icon/AppIcon.icns scripts/make_icon.sh; do
   [ -f "$f" ] || { echo "missing required file: $f" >&2; exit 1; }
 done
 # @State requires the SwiftUIMacros plugin, which Command Line Tools lacks; the app uses

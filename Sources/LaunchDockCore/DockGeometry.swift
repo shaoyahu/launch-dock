@@ -97,9 +97,15 @@ public enum NativeDockCalculator {
     /// Returns the native Dock space to reserve on this screen/edge.
     ///
     /// - When the Dock is not auto-hidden, its thickness is measured from `visibleFrame`.
-    /// - When it is auto-hidden, public APIs do not expose its visibility; the user decision is to
-    ///   always reserve an estimated thickness on the primary display (the default Dock screen).
-    public static func footprint(for screen: ScreenGeometry, prefs: NativeDockPrefs) -> NativeDockFootprint? {
+    /// - When it is auto-hidden, nothing is reserved while it is hidden (so LaunchDock can sit
+    ///   flush with the screen edge); once the pointer reveals the Dock, `autohideRevealed` is
+    ///   true and the estimated thickness is reserved on the primary display so LaunchDock moves
+    ///   clear of the revealed Dock.
+    public static func footprint(
+        for screen: ScreenGeometry,
+        prefs: NativeDockPrefs,
+        autohideRevealed: Bool = false
+    ) -> NativeDockFootprint? {
         let orientation: Edge = prefs.orientation == .top ? .bottom : prefs.orientation
         let leftInset = max(0, screen.visibleFrame.minX - screen.frame.minX)
         let rightInset = max(0, screen.frame.maxX - screen.visibleFrame.maxX)
@@ -119,11 +125,69 @@ public enum NativeDockCalculator {
             return nil
         }
 
-        // Auto-hidden Dock: only the primary display is assumed to host the system Dock.
+        // Auto-hidden Dock: hidden means no reserved band at all; only while revealed do we
+        // reserve the estimated thickness (on the primary display hosting the system Dock).
+        guard autohideRevealed else { return nil }
         guard screen.isPrimary else { return nil }
         let estimate = estimatedThickness(for: prefs)
         guard estimate > 0 else { return nil }
         return NativeDockFootprint(edge: orientation, thickness: estimate, estimated: true, measuredVisible: false)
+    }
+}
+
+/// Public-API pointer heuristic for an auto-hidden native Dock: the Dock reveals when the pointer
+/// reaches its screen edge and stays visible while the pointer is inside its edge band.
+public enum NativeDockReveal {
+    /// Thickness of the physical edge trigger strip that reveals an auto-hidden Dock.
+    public static let edgeTriggerThickness: CGFloat = 4
+
+    public static func orientation(of prefs: NativeDockPrefs) -> Edge {
+        prefs.orientation == .top ? .bottom : prefs.orientation
+    }
+
+    public static func triggerRect(for screen: ScreenGeometry, prefs: NativeDockPrefs) -> CGRect? {
+        guard screen.isPrimary else { return nil }
+        let frame = screen.frame
+        switch orientation(of: prefs) {
+        case .left:
+            return CGRect(x: frame.minX, y: frame.minY, width: edgeTriggerThickness, height: frame.height)
+        case .right:
+            return CGRect(x: frame.maxX - edgeTriggerThickness, y: frame.minY, width: edgeTriggerThickness, height: frame.height)
+        case .bottom:
+            return CGRect(x: frame.minX, y: frame.minY, width: frame.width, height: edgeTriggerThickness)
+        case .top:
+            return CGRect(x: frame.minX, y: frame.maxY - edgeTriggerThickness, width: frame.width, height: edgeTriggerThickness)
+        }
+    }
+
+    /// Band the pointer may move into after the Dock is revealed without hiding it.
+    public static func holdRect(for screen: ScreenGeometry, prefs: NativeDockPrefs) -> CGRect? {
+        guard screen.isPrimary else { return nil }
+        let thickness = max(edgeTriggerThickness, NativeDockCalculator.estimatedThickness(for: prefs))
+        let frame = screen.frame
+        switch orientation(of: prefs) {
+        case .left:
+            return CGRect(x: frame.minX, y: frame.minY, width: thickness, height: frame.height)
+        case .right:
+            return CGRect(x: frame.maxX - thickness, y: frame.minY, width: thickness, height: frame.height)
+        case .bottom:
+            return CGRect(x: frame.minX, y: frame.minY, width: frame.width, height: thickness)
+        case .top:
+            return CGRect(x: frame.minX, y: frame.maxY - thickness, width: frame.width, height: thickness)
+        }
+    }
+
+    /// Pointer touches the Dock's physical edge: a hidden auto-hide Dock would start revealing.
+    public static func shouldReveal(pointer: CGPoint, screen: ScreenGeometry, prefs: NativeDockPrefs) -> Bool {
+        guard prefs.autohide else { return false }
+        return triggerRect(for: screen, prefs: prefs)?.contains(pointer) ?? false
+    }
+
+    /// Pointer is still at the edge or inside the revealed Dock band: keep it revealed.
+    public static func shouldHold(pointer: CGPoint, screen: ScreenGeometry, prefs: NativeDockPrefs) -> Bool {
+        guard prefs.autohide else { return false }
+        if triggerRect(for: screen, prefs: prefs)?.contains(pointer) == true { return true }
+        return holdRect(for: screen, prefs: prefs)?.contains(pointer) ?? false
     }
 }
 
@@ -169,7 +233,9 @@ public enum DockStripCalculator {
     public static let thicknessExtra: CGFloat = 4
     public static let separatorCrossLength: CGFloat = 32
     public static let separatorLine: CGFloat = 1
-    public static let separatorPadding: CGFloat = 2
+    /// Axial extent of a separator's invisible grab area (the visual line stays 1pt).
+    /// Large enough to grab and drag it directly in the strip.
+    public static let separatorGrabLength: CGFloat = 16
     /// Label metrics mirrored from `DockStripView` (`AppTileView` / folder item).
     /// Line heights measured with `NSHostingView` on macOS for `.system(size: 12/10, weight: .medium)`.
     public static let appLabelGap: CGFloat = 6
@@ -209,8 +275,8 @@ public enum DockStripCalculator {
                 along = icon
                 cross = icon
             case .separator:
-                // A hairline with 2pt padding on the dock's axis and 32pt across it.
-                along = separatorLine + 2 * separatorPadding
+                // A hairline centered in a 16pt grab area along the dock's axis, 32pt across it.
+                along = separatorGrabLength
                 cross = separatorCrossLength
             case .app:
                 let labelLength = appLabelGap + appLabelHeight

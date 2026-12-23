@@ -2,9 +2,15 @@ import Foundation
 
 public enum DockPhase: String, Equatable, Sendable {
     case desktopPinned
+    case desktopHidden
     case fullscreenHidden
     case revealed
     case expanded
+
+    /// Strip is hidden and only the edge trigger is visible.
+    public var isHidden: Bool {
+        self == .desktopHidden || self == .fullscreenHidden
+    }
 }
 
 public enum DockEvent: Equatable, Sendable {
@@ -39,12 +45,35 @@ public enum DockEffect: Equatable, Sendable {
 /// `.revealTimeout` event when the timer fires.
 public struct DockStateMachine: Equatable, Sendable {
     public private(set) var phase: DockPhase
+    public private(set) var autoHide: Bool
     private var fullscreen: Bool
     private var revealPending: Bool = false
 
-    public init(startsFullscreen: Bool) {
+    public init(startsFullscreen: Bool, autoHide: Bool = false) {
         self.fullscreen = startsFullscreen
-        self.phase = startsFullscreen ? .fullscreenHidden : .desktopPinned
+        self.autoHide = autoHide
+        self.phase = startsFullscreen ? .fullscreenHidden : (autoHide ? .desktopHidden : .desktopPinned)
+    }
+
+    /// Switches auto-hide at runtime (from Settings) and moves to the matching resting phase.
+    public mutating func setAutoHide(_ enabled: Bool) -> [DockEffect] {
+        guard autoHide != enabled else { return [] }
+        autoHide = enabled
+        guard !fullscreen else { return [] }
+        switch phase {
+        case .desktopPinned:
+            guard enabled else { return [] }
+            revealPending = false
+            phase = .desktopHidden
+            return [.cancelReveal, .cancelHide, .hideStrip, .showTrigger]
+        case .desktopHidden, .revealed:
+            guard !enabled else { return [] }
+            revealPending = false
+            phase = .desktopPinned
+            return [.cancelReveal, .cancelHide, .hideTrigger, .showStrip]
+        case .fullscreenHidden, .expanded:
+            return []
+        }
     }
 
     public mutating func handle(
@@ -57,13 +86,13 @@ public struct DockStateMachine: Equatable, Sendable {
             return handleFullscreen(isFullscreen)
 
         case .edgeEntered:
-            guard phase == .fullscreenHidden else { return [] }
+            guard phase.isHidden else { return [] }
             revealPending = true
             return [.scheduleReveal(revealDelay)]
 
         case .edgeExited:
             switch phase {
-            case .fullscreenHidden:
+            case .desktopHidden, .fullscreenHidden:
                 revealPending = false
                 return [.cancelReveal]
             case .revealed:
@@ -73,7 +102,7 @@ public struct DockStateMachine: Equatable, Sendable {
             }
 
         case .revealTimeout:
-            guard phase == .fullscreenHidden, revealPending else { return [] }
+            guard phase.isHidden, revealPending else { return [] }
             revealPending = false
             phase = .revealed
             return [.cancelReveal, .showStrip]
@@ -91,7 +120,7 @@ public struct DockStateMachine: Equatable, Sendable {
             if pointerInside {
                 return [.cancelHide]
             }
-            phase = .fullscreenHidden
+            phase = restingPhase
             return [.cancelHide, .hideStrip]
 
         case .stripClicked:
@@ -102,7 +131,7 @@ public struct DockStateMachine: Equatable, Sendable {
             case .revealed:
                 phase = .expanded
                 return [.cancelHide, .hideStrip, .showPanel(focusSearch: true)]
-            case .fullscreenHidden, .expanded:
+            case .desktopHidden, .fullscreenHidden, .expanded:
                 return []
             }
 
@@ -111,7 +140,7 @@ public struct DockStateMachine: Equatable, Sendable {
             case .desktopPinned:
                 phase = .expanded
                 return [.hideStrip, .showPanel(focusSearch: true)]
-            case .fullscreenHidden:
+            case .desktopHidden, .fullscreenHidden:
                 revealPending = false
                 phase = .expanded
                 return [.cancelReveal, .showPanel(focusSearch: true)]
@@ -132,12 +161,18 @@ public struct DockStateMachine: Equatable, Sendable {
                 return dismissEffects()
             case .revealed:
                 revealPending = false
-                phase = .fullscreenHidden
+                phase = restingPhase
                 return [.cancelHide, .hideStrip]
-            case .desktopPinned, .fullscreenHidden:
+            case .desktopPinned, .desktopHidden, .fullscreenHidden:
                 return []
             }
         }
+    }
+
+    /// Phase to settle into when the strip/panel is dismissed or hidden.
+    private var restingPhase: DockPhase {
+        if fullscreen { return .fullscreenHidden }
+        return autoHide ? .desktopHidden : .desktopPinned
     }
 
     private mutating func handleFullscreen(_ isFullscreen: Bool) -> [DockEffect] {
@@ -154,19 +189,24 @@ public struct DockStateMachine: Equatable, Sendable {
             guard phase != .desktopPinned else { return [] }
             let wasExpanded = phase == .expanded
             revealPending = false
-            phase = .desktopPinned
             var effects: [DockEffect] = [.cancelReveal, .cancelHide, .hideTrigger, .hideStrip]
             if wasExpanded { effects.append(.hidePanel) }
-            effects.append(.showStrip)
+            if autoHide {
+                phase = .desktopHidden
+                effects.append(.showTrigger)
+            } else {
+                phase = .desktopPinned
+                effects.append(.showStrip)
+            }
             return effects
         }
     }
 
     private mutating func dismissEffects() -> [DockEffect] {
         revealPending = false
-        phase = fullscreen ? .fullscreenHidden : .desktopPinned
+        phase = restingPhase
         var effects: [DockEffect] = [.cancelReveal, .cancelHide, .hidePanel]
-        if fullscreen {
+        if phase.isHidden {
             effects.append(.hideStrip)
             effects.append(.showTrigger)
         } else {

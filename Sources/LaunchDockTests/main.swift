@@ -190,6 +190,18 @@ let tests: [(String, () throws -> Void)] = [
         try check(leftovers.isEmpty, "no temporary config files left behind")
     }),
 
+    ("config.behaviorAutoHideDefaultsOnAndPersistsFalse", {
+        let legacy = "{\"hideInFullscreen\": false, \"revealDelay\": 0.1, \"hideDelay\": 0.5, \"showRunningIndicators\": true, \"showBadges\": false}"
+        let decoded = try JSONDecoder().decode(DockBehavior.self, from: Data(legacy.utf8))
+        try equal(decoded.autoHide, true, "legacy behavior without autoHide defaults to on")
+        try equal(DockBehavior().autoHide, true, "new docks default to auto-hide")
+
+        let behavior = DockBehavior(autoHide: false)
+        let data = try JSONEncoder().encode(behavior)
+        let roundTrip = try JSONDecoder().decode(DockBehavior.self, from: data)
+        try equal(roundTrip.autoHide, false, "explicitly disabled auto-hide persists")
+    }),
+
     ("config.corruptFileQuarantinedAndDefaultsReturned", {
         let dir = tempDirectory("config-corrupt")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -311,7 +323,7 @@ let tests: [(String, () throws -> Void)] = [
         try equal(LibraryOps.reflowPages(&library, capacity: 45), true, "underfilled pages merged")
         try equal(library.pages.map(\.count), [45, 25], "sparse pages merged to fill capacity; overflow split")
         try equal(library.pages.flatMap { $0 }, (0..<70).map { .app("a\($0)") }, "order preserved")
-        try equal(LaunchpadGridMetrics.footerHeight, 70, "footer = page dots + gap + dock shelf")
+        try equal(LaunchpadGridMetrics.footerHeight, LaunchpadGridMetrics.shelfHeight, "footer is the dock shelf only (no page dots)")
         try equal(LibraryOps.reflowPages(&library, capacity: 45), false, "idempotent when already packed")
         try equal(LibraryOps.reflowPages(&library, capacity: 30), true, "smaller capacity splits pages")
         try equal(library.pages.map(\.count), [30, 30, 10])
@@ -330,8 +342,8 @@ let tests: [(String, () throws -> Void)] = [
         try equal(side.capacity, AppLibrary.pageCapacity, "default page capacity matches the drawer grid")
         let bottom = LaunchpadGridMetrics.metrics(for: CGSize(width: 1800, height: 440))
         try equal(bottom.columns, 16)
-        try equal(bottom.rows, 2)
-        try equal(bottom.capacity, 32)
+        try equal(bottom.rows, 3)
+        try equal(bottom.capacity, 48)
         let tiny = LaunchpadGridMetrics.metrics(for: CGSize(width: 120, height: 120))
         try equal(tiny.columns, 1, "never collapses to zero columns")
         try equal(tiny.rows, 1, "never collapses to zero rows")
@@ -348,6 +360,11 @@ let tests: [(String, () throws -> Void)] = [
         let folderID = try LibraryOps.combineApp(appID: "c", with: "b", in: &library)
         try check(folderID != nil, "folder created")
         try equal(library.pages, [[.app("a"), .folder(folderID!), .app("d")]])
+        try equal(LibraryOps.flattenedNodes(in: library), [
+            FlatLibraryNode(node: .app("a"), pageIndex: 0),
+            FlatLibraryNode(node: .folder(folderID!), pageIndex: 0),
+            FlatLibraryNode(node: .app("d"), pageIndex: 0)
+        ], "flat scroll order matches stored page order with page indices preserved")
         try equal(library.folders[folderID!]?.appIDs, ["b", "c"])
 
         let sameFolder = try LibraryOps.combineApp(appID: "d", with: "c", in: &library)
@@ -381,6 +398,37 @@ let tests: [(String, () throws -> Void)] = [
         try check(LibraryOps.dissolveFolder(folder2, in: &library), "dissolve")
         try equal(library.pages, [[.app("a"), .app("b"), .app("c")]])
         try check(library.folders[folder2] == nil, "folder deleted after dissolve")
+    }),
+
+    ("library.flattenedNodesSpanPagesInReadingOrder", {
+        var library = AppLibrary.empty
+        for id in ["a", "b", "c"] { library.apps[id] = makeApp(id) }
+        let folderID = UUID()
+        library.folders[folderID] = AppFolder(id: folderID, name: "Tools", appIDs: ["c"])
+        library.pages = [[.app("a"), .app("b")], [.folder(folderID)], []]
+        try equal(LibraryOps.flattenedNodes(in: library), [
+            FlatLibraryNode(node: .app("a"), pageIndex: 0),
+            FlatLibraryNode(node: .app("b"), pageIndex: 0),
+            FlatLibraryNode(node: .folder(folderID), pageIndex: 1)
+        ], "pages flatten continuously without empty separators")
+        try equal(LibraryOps.flattenedNodes(in: .empty), [], "empty library has no nodes")
+    }),
+
+    ("pins.reorderTakesTargetSlotIncludingSpacers", {
+        var pins: [PinnedItem] = [.launcher, .app("a"), .separator, .app("b"), .separator]
+        try check(PinnedReorder.move(&pins, from: 1, to: 3), "app moved to target slot")
+        try equal(pins, [.launcher, .separator, .app("b"), .app("a"), .separator])
+        try check(PinnedReorder.move(&pins, from: 4, to: 1), "separator moved to target slot")
+        try equal(pins, [.launcher, .separator, .separator, .app("b"), .app("a")])
+        try check(PinnedReorder.move(&pins, from: 0, to: 4), "first item can move to the last slot")
+        try equal(pins.last, .launcher)
+        try check(!PinnedReorder.move(&pins, from: 2, to: 2), "self drop is a no-op")
+        try check(!PinnedReorder.move(&pins, from: 0, to: 9), "out-of-range target rejected")
+        try check(!PinnedReorder.move(&pins, from: -1, to: 0), "out-of-range source rejected")
+        var single: [PinnedItem] = [.launcher]
+        try check(!PinnedReorder.move(&single, from: 0, to: 0), "single-item strip cannot reorder")
+        try equal(PinnedReorder.destinationIndex(source: 0, target: 2, count: 5), 2)
+        try check(PinnedReorder.destinationIndex(source: 2, target: 2, count: 5) == nil, "self-drop has no destination")
     }),
 
     ("library.reorderAndMoveAcrossPages", {
@@ -489,20 +537,41 @@ let tests: [(String, () throws -> Void)] = [
         try equal(leftFootprint?.thickness, 84)
     }),
 
-    ("geometry.autohideReservesEstimateOnPrimaryOnly", {
+    ("geometry.autohideReservesEstimateOnlyWhileRevealedOnPrimary", {
         let prefs = NativeDockPrefs(autohide: true, orientation: .bottom, tilesize: 47, magnification: false, largesize: 80)
         let primary = ScreenGeometry(uuid: "p", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 0, width: 1800, height: 1129), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
-        let fp = try NativeDockCalculator.footprint(for: primary, prefs: prefs)
-        try equal(fp?.thickness, 67, "47 + 20 estimate")
+        try check(NativeDockCalculator.footprint(for: primary, prefs: prefs) == nil, "hidden auto-hide Dock reserves no band")
+        let fp = try NativeDockCalculator.footprint(for: primary, prefs: prefs, autohideRevealed: true)
+        try equal(fp?.thickness, 67, "47 + 20 estimate once revealed")
         try equal(fp?.estimated, true)
         try equal(fp?.measuredVisible, false)
         let magPrefs = NativeDockPrefs(autohide: true, orientation: .bottom, tilesize: 47, magnification: true, largesize: 87)
-        let magFP = try NativeDockCalculator.footprint(for: primary, prefs: magPrefs)
+        let magFP = try NativeDockCalculator.footprint(for: primary, prefs: magPrefs, autohideRevealed: true)
         try equal(magFP?.thickness, 87, "magnification adds half of (largesize - tilesize)")
 
         let external = ScreenGeometry(uuid: "e", name: "E", frame: CGRect(x: -437, y: 1169, width: 2560, height: 1440), visibleFrame: CGRect(x: -437, y: 1169, width: 2560, height: 1440), safeAreaTop: 0, isBuiltin: false, isPrimary: false, cgFrame: CGRect(x: -437, y: -1440, width: 2560, height: 1440))
-        try check(NativeDockCalculator.footprint(for: external, prefs: prefs) == nil, "non-primary screen reserves nothing for auto-hidden Dock")
+        try check(NativeDockCalculator.footprint(for: external, prefs: prefs, autohideRevealed: true) == nil, "non-primary screen reserves nothing for auto-hidden Dock")
         try check(NativeDockCalculator.normalizedOrientation("bogus") == .bottom, "unknown orientation falls back to bottom")
+    }),
+
+    ("geometry.nativeDockAutoHideRevealZonesFollowOrientationAndDisplay", {
+        let primary = ScreenGeometry(uuid: "p", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 0, width: 1800, height: 1129), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        let external = ScreenGeometry(uuid: "e", name: "E", frame: CGRect(x: -437, y: 1169, width: 2560, height: 1440), visibleFrame: CGRect(x: -437, y: 1169, width: 2560, height: 1440), safeAreaTop: 0, isBuiltin: false, isPrimary: false, cgFrame: CGRect(x: -437, y: -1440, width: 2560, height: 1440))
+        let bottom = NativeDockPrefs(autohide: true, orientation: .bottom, tilesize: 47, magnification: false, largesize: 80)
+        try check(NativeDockReveal.shouldReveal(pointer: CGPoint(x: 900, y: 1), screen: primary, prefs: bottom), "bottom edge reveals")
+        try check(!NativeDockReveal.shouldReveal(pointer: CGPoint(x: 900, y: 20), screen: primary, prefs: bottom), "pointer inside band does not begin reveal")
+        try check(NativeDockReveal.shouldHold(pointer: CGPoint(x: 900, y: 20), screen: primary, prefs: bottom), "pointer inside revealed band holds it")
+        try check(NativeDockReveal.shouldHold(pointer: CGPoint(x: 900, y: 1), screen: primary, prefs: bottom), "edge holds it")
+        try check(!NativeDockReveal.shouldHold(pointer: CGPoint(x: 900, y: 100), screen: primary, prefs: bottom), "leaving the band lets it hide")
+        try check(!NativeDockReveal.shouldReveal(pointer: CGPoint(x: -10, y: 1), screen: external, prefs: bottom), "non-primary screen has no auto-hide zone")
+
+        let left = NativeDockPrefs(autohide: true, orientation: .left, tilesize: 47, magnification: false, largesize: 80)
+        try check(NativeDockReveal.shouldReveal(pointer: CGPoint(x: 1, y: 500), screen: primary, prefs: left), "left edge reveals a left Dock")
+        try check(NativeDockReveal.shouldHold(pointer: CGPoint(x: 40, y: 500), screen: primary, prefs: left), "left revealed band holds it")
+        try check(!NativeDockReveal.shouldHold(pointer: CGPoint(x: 100, y: 500), screen: primary, prefs: left), "away from a left Dock releases it")
+
+        let off = NativeDockPrefs(autohide: false, orientation: .bottom, tilesize: 47, magnification: false, largesize: 80)
+        try check(!NativeDockReveal.shouldReveal(pointer: CGPoint(x: 900, y: 1), screen: primary, prefs: off), "non-auto-hide Dock has no reveal state")
     }),
 
     ("geometry.layoutLeftEdgeAndNativeDockOffset", {
@@ -654,6 +723,16 @@ let tests: [(String, () throws -> Void)] = [
         try equal(magnified.stripFrame.minY, 95, "larger magnification estimate moves the strip further away")
         try equal(magnified.stripFrame.minY - bottom.stripFrame.minY, 20)
 
+        // While the native Dock's auto-hide is hidden (footprint nil), LaunchDock reclaims the full edge.
+        let hiddenLeft = DockLayoutCalculator.layout(screen: screen, edge: .left, iconSize: 48, edgeMargin: 0, nativeFootprint: nil)
+        try equal(hiddenLeft.workFrame, CGRect(x: 0, y: 0, width: 1800, height: 1129), "hidden auto-hide Dock leaves the full work area")
+        try equal(hiddenLeft.panelFrame, CGRect(x: 0, y: 0, width: 580, height: 1129))
+        try equal(hiddenLeft.stripFrame, CGRect(x: 0, y: 528.5, width: 76, height: 72))
+        let hiddenBottom = DockLayoutCalculator.layout(screen: screen, edge: .bottom, iconSize: 48, edgeMargin: 0, nativeFootprint: nil)
+        try equal(hiddenBottom.stripFrame.minY, 0, "bottom strip sits flush with the edge when the native Dock is hidden")
+        try equal(hiddenBottom.panelFrame.minY, 0)
+        try equal(hiddenBottom.edgeOffset, 0)
+
         let huge = NativeDockFootprint(edge: .bottom, thickness: 5000, estimated: true, measuredVisible: false)
         let fallback = DockLayoutCalculator.layout(screen: screen, edge: .left, iconSize: 48, edgeMargin: 0, nativeFootprint: huge)
         try equal(fallback.workFrame, screen.visibleFrame, "degenerate footprint falls back to visibleFrame instead of collapsing")
@@ -677,7 +756,7 @@ let tests: [(String, () throws -> Void)] = [
         // Separator and folder contribute their real along-axis sizes: 48 + 5 + 48 + 48 + 3*10 + 24 = 203pt.
         let mixed: [PinnedItem] = [.launcher, .separator, .folder(folderID), .app("app.0")]
         let mixedLayout = DockLayoutCalculator.layout(screen: primary, edge: .left, iconSize: 48, edgeMargin: 0, nativeFootprint: nil, pinned: mixed)
-        try equal(mixedLayout.stripFrame.height, 203, "separator (5pt) and folder participate in strip length")
+        try equal(mixedLayout.stripFrame.height, 214, "separator (16pt grab area) and folder participate in strip length")
 
         // Spacing changes the length between items: 4 icons, spacing 0 -> 216pt; spacing 20 -> 276pt.
         let fourPins: [PinnedItem] = (0..<4).map { .app("app.\($0)") }
@@ -763,6 +842,51 @@ let tests: [(String, () throws -> Void)] = [
     }),
 
     // MARK: State machine
+
+    ("stateMachine.desktopAutoHideRevealHideHotkeyAndDismiss", {
+        var machine = DockStateMachine(startsFullscreen: false, autoHide: true)
+        try equal(machine.phase, .desktopHidden, "auto-hide starts hidden on desktop")
+        try equal(machine.handle(.stripEntered), [], "hidden strip ignores strip hover")
+        try equal(machine.handle(.edgeEntered), [.scheduleReveal(0.08)])
+        try equal(machine.handle(.edgeExited), [.cancelReveal], "leaving the edge cancels a pending reveal")
+        try equal(machine.handle(.edgeEntered), [.scheduleReveal(0.08)])
+        try equal(machine.handle(.revealTimeout), [.cancelReveal, .showStrip])
+        try equal(machine.phase, .revealed)
+        try equal(machine.handle(.stripEntered), [.cancelHide])
+        try equal(machine.handle(.stripExited), [.scheduleHide(0.45)])
+        try equal(machine.handle(.hideTimeout(pointerInside: true)), [.cancelHide])
+        try equal(machine.handle(.hideTimeout(pointerInside: false)), [.cancelHide, .hideStrip])
+        try equal(machine.phase, .desktopHidden, "auto-hide returns to desktopHidden, not fullscreenHidden")
+        let hotkey = machine.handle(.hotkeyPressed)
+        try equal(machine.phase, .expanded)
+        try equal(hotkey, [.cancelReveal, .showPanel(focusSearch: true)])
+        let dismiss = machine.handle(.dismiss)
+        try equal(machine.phase, .desktopHidden)
+        try equal(dismiss, [.cancelReveal, .cancelHide, .hidePanel, .hideStrip, .showTrigger])
+    }),
+
+    ("stateMachine.autoHideToggleAndFullscreenExitRespectRestingPhase", {
+        var machine = DockStateMachine(startsFullscreen: false, autoHide: false)
+        try equal(machine.phase, .desktopPinned)
+        try equal(machine.setAutoHide(true), [.cancelReveal, .cancelHide, .hideStrip, .showTrigger])
+        try equal(machine.phase, .desktopHidden)
+        try equal(machine.setAutoHide(true), [], "redundant toggle is a no-op")
+        try equal(machine.setAutoHide(false), [.cancelReveal, .cancelHide, .hideTrigger, .showStrip])
+        try equal(machine.phase, .desktopPinned)
+        _ = machine.setAutoHide(true)
+        _ = machine.handle(.edgeEntered)
+        _ = machine.handle(.revealTimeout)
+        try equal(machine.phase, .revealed)
+        try equal(machine.setAutoHide(false), [.cancelReveal, .cancelHide, .hideTrigger, .showStrip], "disabling while revealed pins the strip")
+        try equal(machine.phase, .desktopPinned)
+
+        var autoHidden = DockStateMachine(startsFullscreen: false, autoHide: true)
+        _ = autoHidden.handle(.fullscreenChanged(true))
+        try equal(autoHidden.phase, .fullscreenHidden)
+        let exit = autoHidden.handle(.fullscreenChanged(false))
+        try equal(autoHidden.phase, .desktopHidden, "exiting fullscreen with auto-hide returns to the hidden resting phase")
+        try equal(exit, [.cancelReveal, .cancelHide, .hideTrigger, .hideStrip, .showTrigger])
+    }),
 
     ("stateMachine.desktopPinnedHotkeyAndDismiss", {
         var machine = DockStateMachine(startsFullscreen: false)
@@ -886,6 +1010,15 @@ let tests: [(String, () throws -> Void)] = [
         try equal(filteredIn, ["primary"], "a regular app's full-screen window still matches even when not frontmost")
     }),
 
+    ("fullscreenHeuristic.candidateOwnerPIDsFiltersByFullDisplayGeometry", {
+        let primary = ScreenGeometry(uuid: "primary", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        let fullscreen = WindowSnapshot(ownerPID: 501, ownerName: "Safari", layer: 0, bounds: CGRect(x: 0, y: 39, width: 1800, height: 1130), isOnscreen: true)
+        let normal = WindowSnapshot(ownerPID: 502, ownerName: "Notes", layer: 0, bounds: CGRect(x: 100, y: 100, width: 800, height: 600), isOnscreen: true)
+        let own = WindowSnapshot(ownerPID: 100, ownerName: "LaunchDock", layer: 0, bounds: CGRect(x: 0, y: 0, width: 1800, height: 1169), isOnscreen: true)
+        let candidates = FullscreenHeuristic.candidateOwnerPIDs(windows: [fullscreen, normal, own], displays: [primary], ownPID: 100)
+        try equal(candidates, [501], "only the full-display window owner needs an activation-policy lookup")
+    }),
+
     ("fullscreenHeuristic.externalDisplayAndMultiDisplay", {
         let primary = ScreenGeometry(uuid: "primary", name: "Built-in", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
         let external = ScreenGeometry(uuid: "external", name: "HP", frame: CGRect(x: -437, y: 1169, width: 2560, height: 1440), visibleFrame: CGRect(x: -437, y: 1169, width: 2560, height: 1440), safeAreaTop: 0, isBuiltin: false, isPrimary: false, cgFrame: CGRect(x: -437, y: -1440, width: 2560, height: 1440))
@@ -921,6 +1054,43 @@ let tests: [(String, () throws -> Void)] = [
         try equal(apps.first { $0.bundleID == "com.example.alpha" }?.name, "Alpha")
         let withBackground = AppScanner(roots: [root], includeBackgroundApps: true).scan()
         try check(withBackground.contains { $0.bundleID == "com.example.helper" }, "includeBackgroundApps exposes LSUIElement bundles")
+    }),
+
+    ("scanner.backgroundAppsReachLibrarySearchAndLeaveWhenExcluded", {
+        let root = tempDirectory("scanner-background")
+        defer { try? FileManager.default.removeItem(at: root) }
+        makeAppBundle(in: root, name: "Alpha", bundleID: "com.example.alpha")
+        makeAppBundle(in: root, name: "LaunchDock", bundleID: "com.launchdock.app", background: true)
+
+        let normalOnly = AppScanner(roots: [root]).scan()
+        try equal(normalOnly.map(\.bundleID), ["com.example.alpha"], "default scan hides LSUIElement apps")
+        let launchDockPath = root.appendingPathComponent("LaunchDock.app").path
+        try check(AppScanner.isBackgroundApp(atPath: launchDockPath), "helper detects LSUIElement bundle")
+        try check(!AppScanner.isBackgroundApp(atPath: root.appendingPathComponent("Alpha.app").path), "helper ignores regular bundle")
+
+        let withBackground = AppScanner(roots: [root], includeBackgroundApps: true).scan()
+        var library = AppLibrary.empty
+        LibraryOps.merge(scanned: withBackground, into: &library)
+        let hits = LibrarySearch.search(library: library, query: "launch")
+        try equal(hits.map(\.appID), ["com.launchdock.app"], "search finds background app once included")
+        try equal(hits.first?.name, "LaunchDock")
+
+        // With the setting off, the rescan excludes background apps; the still-installed background
+        // app leaves the library instead of lingering as missing.
+        let removal = LibraryOps.merge(scanned: normalOnly, into: &library)
+        try equal(removal.newlyMissing, ["com.launchdock.app"])
+        let removed = LibraryOps.removeBackgroundAppsFromLibrary(&library)
+        try equal(removed, ["com.launchdock.app"])
+        try check(library.apps["com.launchdock.app"] == nil, "excluded background app removed from library")
+        try check(!library.pages.flatMap { $0 }.contains(.app("com.launchdock.app")), "page reference removed")
+        try check(LibrarySearch.search(library: library, query: "launch").isEmpty, "search no longer returns it")
+
+        // A bundle that is actually gone from disk stays behind as missing.
+        try FileManager.default.removeItem(at: root.appendingPathComponent("Alpha.app"))
+        let goneScan = AppScanner(roots: [root]).scan()
+        LibraryOps.merge(scanned: goneScan, into: &library)
+        try equal(LibraryOps.removeBackgroundAppsFromLibrary(&library), [], "truly missing app is not mistaken for background")
+        try check(library.apps["com.example.alpha"]?.isMissing == true, "deleted app still marked missing")
     }),
 
     // MARK: Launchpad importer
@@ -1344,6 +1514,29 @@ let tests: [(String, () throws -> Void)] = [
         doc.settings.windowAvoidanceEnabled = false
         try store.save(doc)
         try equal(store.load().settings.windowAvoidanceEnabled, false, "disabled flag persists")
+    }),
+
+    ("config.showBackgroundAppsDefaultsOnForLegacyConfigsAndPersistsFalse", {
+        let dir = tempDirectory("background-apps-config")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let store = ConfigStore(directory: dir)
+        let legacy = """
+        {
+          "schemaVersion": 1,
+          "settings": {"language": "en"},
+          "library": {"apps": {}, "folders": {}, "pages": [[]]},
+          "displays": {}
+        }
+        """
+        try legacy.write(to: store.configURL, atomically: true, encoding: .utf8)
+        let loaded = store.load()
+        try equal(loaded.settings.showBackgroundApps, true, "legacy config defaults background apps on")
+        var doc = loaded
+        doc.settings.showBackgroundApps = false
+        try store.save(doc)
+        try equal(store.load().settings.showBackgroundApps, false, "disabled flag persists")
+        try equal(GlobalSettings().showBackgroundApps, true, "fresh settings default background apps on")
     }),
 
     ("avoidance.bandBuilderUsesFarSideOfStripOnEveryEdge", {

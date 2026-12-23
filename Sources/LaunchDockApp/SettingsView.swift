@@ -453,7 +453,23 @@ final class SettingsWindowController: NSWindowController {
         }
         // Accessory apps are not automatically brought forward by makeKeyAndOrderFront alone.
         NSApp.activate(ignoringOtherApps: true)
+        let wasVisible = window.isVisible
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if !wasVisible && !reduceMotion {
+            window.alphaValue = 0
+        }
         window.makeKeyAndOrderFront(nil)
+        if !wasVisible {
+            if reduceMotion {
+                window.alphaValue = 1
+            } else {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.18
+                    context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    window.animator().alphaValue = 1
+                }
+            }
+        }
         // Start without keyboard focus on a control; Tab still reaches our custom focus ring.
         window.makeFirstResponder(nil)
     }
@@ -1438,6 +1454,18 @@ struct DockEditorView: View {
                     )
                 )
                 ToggleChip(
+                    title: L10n.t(.autoHide),
+                    systemImage: "arrow.down.to.line",
+                    isOn: Binding(
+                        get: { dock.behavior.autoHide },
+                        set: { newValue in
+                            model.updateDock(displayUUID: displayUUID, dockID: dockID) {
+                                $0.behavior.autoHide = newValue
+                            }
+                        }
+                    )
+                )
+                ToggleChip(
                     title: L10n.t(.runningIndicators),
                     systemImage: "circle.fill",
                     isOn: Binding(
@@ -1832,6 +1860,16 @@ struct LibrarySettingsTab: View {
 
             SettingsSection(index: "01", title: L10n.t(.sectionMaintenance)) {
                 SettingsCard {
+                    SwitchRow(
+                        title: L10n.t(.showBackgroundApps),
+                        systemImage: "menubar.rectangle",
+                        isOn: Binding(
+                            get: { model.config.settings.showBackgroundApps },
+                            set: { model.setShowBackgroundApps($0) }
+                        ),
+                        help: L10n.t(.showBackgroundAppsHelp)
+                    )
+                    RowDivider()
                     HStack(spacing: 10) {
                         Button {
                             model.scanApps()

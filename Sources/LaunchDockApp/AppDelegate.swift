@@ -87,6 +87,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         workspaceObservers.removeAll()
         logger?.log("app_terminating", ["role": "launcher"])
+        logger?.flush()
     }
 
     // MARK: Observers
