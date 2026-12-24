@@ -138,6 +138,21 @@ public enum L10nKey: String, CaseIterable, Sendable {
     case back
     case dissolveFolder
     case dragOutOfFolderHint
+    case renameFolder
+    case changeFolderIcon
+    case folderIconSymbols
+    case folderIconEmoji
+    case folderIconDefault
+    case colorRed
+    case colorOrange
+    case colorYellow
+    case colorGreen
+    case colorTeal
+    case colorBlue
+    case colorIndigo
+    case colorPurple
+    case colorPink
+    case colorGray
 
     // Settings window
     case toggleOn
@@ -424,6 +439,21 @@ public enum L10n {
         .back: ("Back", "返回"),
         .dissolveFolder: ("Dissolve Folder", "解散文件夹"),
         .dragOutOfFolderHint: ("Drag here to move out of the folder", "拖到此处移出文件夹"),
+        .renameFolder: ("Rename Folder", "重命名文件夹"),
+        .changeFolderIcon: ("Change Icon", "更换图标"),
+        .folderIconSymbols: ("Icons", "图标"),
+        .folderIconEmoji: ("Emoji", "表情"),
+        .folderIconDefault: ("Default", "默认"),
+        .colorRed: ("Red", "红色"),
+        .colorOrange: ("Orange", "橙色"),
+        .colorYellow: ("Yellow", "黄色"),
+        .colorGreen: ("Green", "绿色"),
+        .colorTeal: ("Teal", "青色"),
+        .colorBlue: ("Blue", "蓝色"),
+        .colorIndigo: ("Indigo", "靛蓝"),
+        .colorPurple: ("Purple", "紫色"),
+        .colorPink: ("Pink", "粉色"),
+        .colorGray: ("Gray", "灰色"),
 
         // Settings window
         .toggleOn: ("On", "开"),

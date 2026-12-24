@@ -666,7 +666,7 @@ struct SettingsView: View {
                         .font(.system(size: 10, weight: .bold, design: .rounded))
                         .foregroundStyle(model.accessibilityTrusted ? LC.green : LC.amber)
                 }
-                Text("v0.2.1 · MIT")
+                Text("v0.3.0 · MIT")
                     .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(LC.inkSoft.opacity(0.85))
             }
@@ -1806,10 +1806,14 @@ struct PinnedEditorView: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(LC.inkSoft)
             }
-        case .folder:
-            Image(systemName: "folder.fill")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(LC.accentInk)
+        case .folder(let folderID):
+            if model.config.library.folders[folderID] != nil {
+                FolderIconView(model: model, folderID: folderID, size: 20)
+            } else {
+                Image(systemName: "folder.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(LC.accentInk)
+            }
         case .trash:
             Image(nsImage: model.trashIcon())
                 .resizable()
@@ -2139,10 +2143,8 @@ struct LibrarySettingsTab: View {
 
     private func folderRow(_ folder: AppFolder) -> some View {
         HStack(spacing: 10) {
-            Image(systemName: "folder.fill")
-                .font(.system(size: 13, weight: .semibold))
-                .frame(width: 22)
-                .foregroundStyle(LC.accentInk)
+            FolderIconView(model: model, folderID: folder.id, size: 22)
+                .frame(width: 24, height: 24)
             TextField(L10n.t(.folderNamePlaceholder), text: Binding(
                 get: { model.config.library.folders[folder.id]?.name ?? folder.name },
                 set: { model.renameFolder(folder.id, to: $0) }
@@ -2227,7 +2229,7 @@ struct AboutSettingsTab: View {
                             .font(.system(size: 13.5, weight: .medium))
                             .foregroundStyle(LC.inkSoft)
                         HStack(spacing: 6) {
-                            TagChip(text: "v0.2.1", filled: true)
+                            TagChip(text: "v0.3.0", filled: true)
                             TagChip(text: "MIT", accent: true)
                             TagChip(text: "macOS 14+")
                         }

@@ -671,6 +671,11 @@ final class DockInstance {
         }
         escapeKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
             guard let self, event.keyCode == 53, self.phase == .expanded else { return event }
+            // Inline editors (folder rename, icon picker) claim Escape first; only an unclaimed
+            // Escape dismisses the whole panel.
+            if let interceptor = self.model.panelEscapeInterceptor, interceptor() {
+                return nil
+            }
             self.dispatch(.dismiss, sourceEvent: "escape")
             return nil
         }

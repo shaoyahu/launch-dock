@@ -322,7 +322,10 @@ final class FolderPulseState: ObservableObject {
 }
 
 struct FolderIconView: View {
-    let model: AppModel
+    // Observes the model directly: a folder icon lives inside tiles whose parent re-renders on
+    // unrelated grid changes, and SwiftUI otherwise skips this view when its `let` inputs are
+    // unchanged, leaving the header/shelf preview stale after a rename or icon change.
+    @ObservedObject var model: AppModel
     let folderID: UUID
     let size: CGFloat
     @StateObject private var pulse = FolderPulseState()
@@ -331,45 +334,13 @@ struct FolderIconView: View {
         let folder = model.config.library.folders[folderID]
         let appIDs = folder?.appIDs ?? []
         let previews = Array(appIDs.prefix(4))
+        let customIcon = folder?.icon.flatMap { FolderIconAvailability.resolve($0) }
         let radius = size * 0.225
         ZStack {
-            // Opaque gradient instead of `.ultraThinMaterial`: a live blur material inside every
-            // folder tile forces the compositor to re-blur during scroll and cuts frame rate.
-            RoundedRectangle(cornerRadius: radius, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [Color.white.opacity(0.84), Color.white.opacity(0.58)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
-            RoundedRectangle(cornerRadius: radius, style: .continuous)
-                .fill(Color.primary.opacity(0.05))
-            if previews.isEmpty {
-                Image(systemName: "folder.fill")
-                    .font(.system(size: size * 0.42, weight: .medium))
-                    .foregroundStyle(Color.accentColor)
+            if let customIcon {
+                customIconContent(customIcon, radius: radius)
             } else {
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 3), GridItem(.flexible(), spacing: 3)], spacing: 3) {
-                    ForEach(previews, id: \.self) { appID in
-                        Group {
-                            if let app = model.config.library.apps[appID] {
-                                Image(nsImage: model.icon(for: app))
-                                    .resizable()
-                                    .interpolation(.high)
-                                    .frame(width: size * 0.30, height: size * 0.30)
-                            } else {
-                                Image(systemName: "questionmark.square.dashed")
-                                    .font(.system(size: size * 0.22))
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: size * 0.30, height: size * 0.30)
-                            }
-                        }
-                        .transition(.scale(scale: 0.4).combined(with: .opacity))
-                    }
-                }
-                .padding(size * 0.12)
-                .animation(PanelMotion.contentSwap, value: previews)
+                defaultContent(previews: previews, radius: radius)
             }
         }
         .frame(width: size, height: size)
@@ -381,6 +352,85 @@ struct FolderIconView: View {
             RoundedRectangle(cornerRadius: radius, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
         )
+    }
+
+    /// Automatic icon: an opaque gradient (not `.ultraThinMaterial`, whose live blur forces the
+    /// compositor to re-blur inside every folder tile during scroll and cuts frame rate) holding
+    /// a 2 x 2 preview of the folder's first apps.
+    @ViewBuilder
+    private func defaultContent(previews: [String], radius: CGFloat) -> some View {
+        RoundedRectangle(cornerRadius: radius, style: .continuous)
+            .fill(
+                LinearGradient(
+                    colors: [Color.white.opacity(0.84), Color.white.opacity(0.58)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+        RoundedRectangle(cornerRadius: radius, style: .continuous)
+            .fill(Color.primary.opacity(0.05))
+        if previews.isEmpty {
+            Image(systemName: "folder.fill")
+                .font(.system(size: size * 0.42, weight: .medium))
+                .foregroundStyle(Color.accentColor)
+        } else {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 3), GridItem(.flexible(), spacing: 3)], spacing: 3) {
+                ForEach(previews, id: \.self) { appID in
+                    Group {
+                        if let app = model.config.library.apps[appID] {
+                            Image(nsImage: model.icon(for: app))
+                                .resizable()
+                                .interpolation(.high)
+                                .frame(width: size * 0.30, height: size * 0.30)
+                        } else {
+                            Image(systemName: "questionmark.square.dashed")
+                                .font(.system(size: size * 0.22))
+                                .foregroundStyle(.secondary)
+                                .frame(width: size * 0.30, height: size * 0.30)
+                        }
+                    }
+                    .transition(.scale(scale: 0.4).combined(with: .opacity))
+                }
+            }
+            .padding(size * 0.12)
+            .animation(PanelMotion.contentSwap, value: previews)
+        }
+    }
+
+    @ViewBuilder
+    private func customIconContent(_ icon: FolderIcon, radius: CGFloat) -> some View {
+        switch icon.kind {
+        case .symbol:
+            let color = Color(hex: FolderIconCatalog.colorHex(icon.color))
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .fill(color)
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.24), Color.clear],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+            Image(systemName: icon.value)
+                .font(.system(size: size * 0.46, weight: .semibold))
+                .foregroundStyle(.white)
+        case .emoji:
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.86), Color.white.opacity(0.60)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .fill(Color.primary.opacity(0.05))
+            Text(icon.value)
+                .font(.system(size: size * 0.52))
+                .lineLimit(1)
+                .minimumScaleFactor(0.5)
+        }
     }
 }
 
@@ -1413,6 +1463,9 @@ struct LaunchpadPanelView: View {
                             onClose: { withAnimation(PanelMotion.contentSwap) { state.openFolderID = nil } },
                             onDismiss: onDismiss
                         )
+                        // Fresh rename / icon-picker state per folder even when the open folder
+                        // changes without passing through the library grid.
+                        .id(folderID)
                         .transition(.asymmetric(
                             insertion: .opacity.combined(with: .scale(scale: 0.92)).combined(with: .offset(y: 8)),
                             removal: .opacity.combined(with: .scale(scale: 0.96))
@@ -2012,9 +2065,7 @@ struct LaunchpadPanelView: View {
                     .frame(width: 22, height: 22)
             }
         case .folder(let folderID):
-            Image(systemName: "folder.fill")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(Color.accentColor)
+            FolderIconView(model: model, folderID: folderID, size: 22)
                 .frame(width: 22, height: 22)
                 .help(library.folders[folderID]?.name ?? L10n.t(.folder))
         case .trash:
@@ -2299,6 +2350,11 @@ struct LibraryNodeTile: View {
 
 final class FolderOverlayState: ObservableObject {
     @Published var dropTargeted = false
+    @Published var isEditingName = false
+    @Published var nameDraft = ""
+    @Published var showIconPicker = false
+    @Published var iconTab: FolderIconPickerTab = .symbol
+    @Published var colorID: String = FolderIconCatalog.defaultColorID
 }
 
 struct FolderOverlayView: View {
@@ -2310,127 +2366,355 @@ struct FolderOverlayView: View {
     let onClose: () -> Void
     let onDismiss: () -> Void
     @StateObject private var state = FolderOverlayState()
+    @FocusState private var nameFocused: Bool
 
     var body: some View {
         let folder = model.config.library.folders[folderID]
         let appIDs = folder?.appIDs ?? []
         VStack(spacing: 12) {
-            HStack(spacing: 10) {
-                Button(action: onClose) {
-                    HStack(spacing: 4) {
+            header(folder: folder)
+
+            ZStack {
+                VStack(spacing: 12) {
+                    appGrid(appIDs: appIDs)
+                    dragOutHint
+                }
+
+                if state.showIconPicker {
+                    Color.black.opacity(0.07)
+                        .contentShape(Rectangle())
+                        .onTapGesture { closeIconPicker() }
+                        .transition(.opacity)
+                    FolderIconPickerCard(
+                        model: model,
+                        state: state,
+                        folderID: folderID,
+                        onClose: { closeIconPicker() }
+                    )
+                    .transition(.scale(scale: 0.94).combined(with: .opacity))
+                }
+            }
+            .animation(PanelMotion.quickSwap, value: state.showIconPicker)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onAppear {
+            syncEscapeInterceptor()
+        }
+        .onChange(of: state.isEditingName) { _, editing in
+            if !editing { nameFocused = false }
+            syncEscapeInterceptor()
+        }
+        .onChange(of: state.showIconPicker) { _, _ in
+            syncEscapeInterceptor()
+        }
+        .onDisappear {
+            dragCoordinator.end()
+            model.panelEscapeInterceptor = nil
+        }
+    }
+
+    // MARK: Header
+
+    /// Full header when it fits; otherwise a compact variant (chevron-only Back, no preview
+    /// tile) so narrow drawers and long folder names never collapse the controls.
+    private func header(folder: AppFolder?) -> some View {
+        ViewThatFits(in: .horizontal) {
+            headerRow(folder: folder, compact: false)
+            headerRow(folder: folder, compact: true)
+        }
+    }
+
+    private func headerRow(folder: AppFolder?, compact: Bool) -> some View {
+        HStack(spacing: compact ? 6 : 8) {
+            Button(action: onClose) {
+                Group {
+                    if compact {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 11, weight: .semibold))
-                        Text(L10n.t(.back))
-                            .font(.system(size: 13, weight: .medium))
+                            .frame(width: 26, height: 26)
+                            .background(Circle().fill(Color.primary.opacity(0.06)))
+                            .overlay(Circle().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+                    } else {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(L10n.t(.back))
+                                .font(.system(size: 13, weight: .medium))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(Color.primary.opacity(0.06)))
+                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
                     }
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Capsule().fill(Color.primary.opacity(0.06)))
-                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
                 }
-                .buttonStyle(DockPressStyle())
-                .accessibilityLabel(L10n.t(.back))
+                .foregroundStyle(.primary)
+            }
+            .buttonStyle(DockPressStyle())
+            .accessibilityLabel(L10n.t(.back))
 
+            if !compact {
+                FolderIconView(model: model, folderID: folderID, size: 28)
+            }
+
+            if state.isEditingName {
+                nameField
+            } else {
                 Text(folder?.name ?? L10n.t(.folder))
                     .font(.system(size: 20, weight: .bold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
-                Spacer(minLength: 6)
-                Button(L10n.t(.dissolveFolder)) {
-                    withAnimation(PanelMotion.libraryLayout) {
-                        model.dissolveFolder(folderID)
-                    }
-                    onClose()
+                    .truncationMode(.tail)
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) { beginNameEdit() }
+
+                Button(action: beginNameEdit) {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 26, height: 26)
+                        .background(Circle().fill(Color.primary.opacity(0.06)))
+                        .overlay(Circle().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
                 }
-                .buttonStyle(.plain)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(Color.red)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Capsule().fill(Color.red.opacity(0.08)))
+                .buttonStyle(DockPressStyle())
+                .help(L10n.t(.renameFolder))
+                .accessibilityLabel(L10n.t(.renameFolder))
             }
 
-            ScrollView {
-                LazyVGrid(columns: launchpadGridColumns(metrics), alignment: .center, spacing: metrics.rowSpacing) {
-                    ForEach(appIDs, id: \.self) { appID in
-                        AppTileView(
+            Button(action: toggleIconPicker) {
+                Image(systemName: "paintpalette")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(state.showIconPicker ? Color.white : Color.primary)
+                    .frame(width: 26, height: 26)
+                    .background(
+                        Circle().fill(
+                            state.showIconPicker
+                                ? Color.accentColor
+                                : Color.primary.opacity(0.06)
+                        )
+                    )
+                    .overlay(
+                        Circle().strokeBorder(
+                            state.showIconPicker
+                                ? Color.accentColor
+                                : Color.primary.opacity(0.08),
+                            lineWidth: 1
+                        )
+                    )
+            }
+            .buttonStyle(DockPressStyle())
+            .help(L10n.t(.changeFolderIcon))
+            .accessibilityLabel(L10n.t(.changeFolderIcon))
+
+            Spacer(minLength: compact ? 4 : 6)
+
+            Button(L10n.t(.dissolveFolder)) {
+                withAnimation(PanelMotion.libraryLayout) {
+                    model.dissolveFolder(folderID)
+                }
+                onClose()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 12.5, weight: .medium))
+            .foregroundStyle(Color.red)
+            .lineLimit(1)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Capsule().fill(Color.red.opacity(0.08)))
+            .fixedSize()
+        }
+    }
+
+    private var nameField: some View {
+        TextField(L10n.t(.folderNamePlaceholder), text: $state.nameDraft)
+            .textFieldStyle(.plain)
+            .font(.system(size: 18, weight: .bold))
+            .foregroundStyle(.primary)
+            .focused($nameFocused)
+            .onSubmit { commitNameEdit() }
+            .onExitCommand { cancelNameEdit() }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.primary.opacity(0.06))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color.accentColor.opacity(0.55), lineWidth: 1.5)
+            )
+            .frame(minWidth: 60, idealWidth: 170, maxWidth: 240)
+            .onChange(of: nameFocused) { _, focused in
+                if !focused && state.isEditingName {
+                    commitNameEdit()
+                }
+            }
+    }
+
+    // MARK: Apps
+
+    private func appGrid(appIDs: [String]) -> some View {
+        ScrollView {
+            LazyVGrid(columns: launchpadGridColumns(metrics), alignment: .center, spacing: metrics.rowSpacing) {
+                ForEach(appIDs, id: \.self) { appID in
+                    AppTileView(
+                        model: model,
+                        appID: appID,
+                        iconSize: metrics.iconSize,
+                        showLabel: true,
+                        showRunningIndicator: true,
+                        showBadge: showBadges,
+                        onTap: {
+                            let model = self.model
+                            let dismiss = onDismiss
+                            DispatchQueue.main.asyncAfter(deadline: .now() + PanelMotion.launchTapDelay) {
+                                model.launchApp(appID)
+                                dismiss()
+                            }
+                        }
+                    )
+                    .frame(width: metrics.tileWidth, height: metrics.tileHeight, alignment: .top)
+                    .onDrag {
+                        dragCoordinator.begin(payload: DragPayload.app(appID, sourceFolder: folderID))
+                        return LaunchDockDragPayload.provider(for: DragPayload.app(appID, sourceFolder: folderID))
+                    }
+                    .contextMenu {
+                        launchpadAppContextMenu(
                             model: model,
                             appID: appID,
-                            iconSize: metrics.iconSize,
-                            showLabel: true,
-                            showRunningIndicator: true,
-                            showBadge: showBadges,
-                            onTap: {
-                                let model = self.model
-                                let dismiss = onDismiss
-                                DispatchQueue.main.asyncAfter(deadline: .now() + PanelMotion.launchTapDelay) {
-                                    model.launchApp(appID)
-                                    dismiss()
-                                }
+                            onOpen: {
+                                model.launchApp(appID)
+                                onDismiss()
                             }
                         )
-                        .frame(width: metrics.tileWidth, height: metrics.tileHeight, alignment: .top)
-                        .onDrag {
-                            dragCoordinator.begin(payload: DragPayload.app(appID, sourceFolder: folderID))
-                            return LaunchDockDragPayload.provider(for: DragPayload.app(appID, sourceFolder: folderID))
-                        }
-                        .contextMenu {
-                            launchpadAppContextMenu(
-                                model: model,
-                                appID: appID,
-                                onOpen: {
-                                    model.launchApp(appID)
-                                    onDismiss()
-                                }
-                            )
-                        }
-                        .transition(
-                            .asymmetric(
-                                insertion: .scale(scale: 0.82).combined(with: .opacity),
-                                removal: .scale(scale: 0.72).combined(with: .opacity)
-                            )
+                    }
+                    .transition(
+                        .asymmetric(
+                            insertion: .scale(scale: 0.82).combined(with: .opacity),
+                            removal: .scale(scale: 0.72).combined(with: .opacity)
                         )
+                    )
+                }
+            }
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity)
+            .animation(PanelMotion.libraryLayout, value: appIDs)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var dragOutHint: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "arrow.down.to.line")
+                .font(.system(size: 11, weight: .semibold))
+            Text(L10n.t(.dragOutOfFolderHint))
+                .font(.system(size: 11.5, weight: .medium))
+        }
+        .foregroundStyle(state.dropTargeted ? Color.accentColor : Color.secondary)
+        .frame(maxWidth: .infinity)
+        .frame(height: 40)
+        .background(Capsule().fill(state.dropTargeted ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.05)))
+        .overlay(
+            Capsule().strokeBorder(
+                state.dropTargeted ? Color.accentColor.opacity(0.7) : Color.primary.opacity(0.18),
+                style: StrokeStyle(lineWidth: 1, dash: [4, 3])
+            )
+        )
+        .onDrop(of: [LaunchDockDragPayload.contentType], isTargeted: $state.dropTargeted) { providers in
+            LaunchDockDragPayload.load(from: providers) { payload in
+                dragCoordinator.end()
+                if let parsed = DragPayload.parseApp(payload) {
+                    withAnimation(PanelMotion.libraryLayout) {
+                        model.moveAppOutOfFolder(appID: parsed.appID, folderID: folderID)
                     }
                 }
-                .padding(.vertical, 4)
-                .frame(maxWidth: .infinity)
-                .animation(PanelMotion.libraryLayout, value: appIDs)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            return true
+        }
+        .animation(PanelMotion.dropHighlight, value: state.dropTargeted)
+    }
 
-            HStack(spacing: 6) {
-                Image(systemName: "arrow.down.to.line")
-                    .font(.system(size: 11, weight: .semibold))
-                Text(L10n.t(.dragOutOfFolderHint))
-                    .font(.system(size: 11.5, weight: .medium))
+    // MARK: Rename & icon actions
+
+    private func beginNameEdit() {
+        guard model.config.library.folders[folderID] != nil else { return }
+        if state.showIconPicker {
+            withAnimation(PanelMotion.quickSwap) { state.showIconPicker = false }
+        }
+        state.nameDraft = model.config.library.folders[folderID]?.name ?? ""
+        state.isEditingName = true
+        DispatchQueue.main.async {
+            nameFocused = true
+        }
+    }
+
+    private func cancelNameEdit() {
+        state.isEditingName = false
+        nameFocused = false
+    }
+
+    private func commitNameEdit() {
+        guard state.isEditingName else { return }
+        state.isEditingName = false
+        nameFocused = false
+        let trimmed = state.nameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        // An empty name never replaces the stored one: the field closes and the old name returns.
+        guard !trimmed.isEmpty else { return }
+        if trimmed != model.config.library.folders[folderID]?.name {
+            model.renameFolder(folderID, to: trimmed)
+        }
+    }
+
+    private func toggleIconPicker() {
+        if state.isEditingName {
+            commitNameEdit()
+        }
+        if state.showIconPicker {
+            closeIconPicker()
+            return
+        }
+        withAnimation(PanelMotion.quickSwap) {
+            if let icon = model.config.library.folders[folderID]?.icon.flatMap({ FolderIconAvailability.resolve($0) }) {
+                switch icon.kind {
+                case .symbol:
+                    state.colorID = icon.color
+                    state.iconTab = .symbol
+                case .emoji:
+                    state.iconTab = .emoji
+                }
+            } else {
+                state.iconTab = .symbol
             }
-            .foregroundStyle(state.dropTargeted ? Color.accentColor : Color.secondary)
-            .frame(maxWidth: .infinity)
-            .frame(height: 40)
-            .background(Capsule().fill(state.dropTargeted ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.05)))
-            .overlay(
-                Capsule().strokeBorder(
-                    state.dropTargeted ? Color.accentColor.opacity(0.7) : Color.primary.opacity(0.18),
-                    style: StrokeStyle(lineWidth: 1, dash: [4, 3])
-                )
-            )
-            .onDrop(of: [LaunchDockDragPayload.contentType], isTargeted: $state.dropTargeted) { providers in
-                LaunchDockDragPayload.load(from: providers) { payload in
-                    dragCoordinator.end()
-                    if let parsed = DragPayload.parseApp(payload) {
-                        withAnimation(PanelMotion.libraryLayout) {
-                            model.moveAppOutOfFolder(appID: parsed.appID, folderID: folderID)
-                        }
-                    }
+            state.showIconPicker = true
+        }
+    }
+
+    private func closeIconPicker() {
+        withAnimation(PanelMotion.quickSwap) {
+            state.showIconPicker = false
+        }
+    }
+
+    /// Lets Escape close the inline rename field or the icon picker before `DockInstance`
+    /// would otherwise treat Escape as "dismiss the whole Launchpad panel".
+    private func syncEscapeInterceptor() {
+        guard state.isEditingName || state.showIconPicker else {
+            model.panelEscapeInterceptor = nil
+            return
+        }
+        let stateRef = state
+        model.panelEscapeInterceptor = { [weak stateRef] in
+            guard let stateRef else { return false }
+            if stateRef.isEditingName {
+                stateRef.isEditingName = false
+                return true
+            }
+            if stateRef.showIconPicker {
+                withAnimation(PanelMotion.quickSwap) {
+                    stateRef.showIconPicker = false
                 }
                 return true
             }
-            .animation(PanelMotion.dropHighlight, value: state.dropTargeted)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .onDisappear {
-            dragCoordinator.end()
+            return false
         }
     }
 }

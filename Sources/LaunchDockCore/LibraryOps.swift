@@ -65,6 +65,9 @@ public enum LibraryOps {
                     }
                     guard !validApps.isEmpty else { continue }
                     library.folders[folderID]?.appIDs = validApps
+                    if let icon = library.folders[folderID]?.icon {
+                        library.folders[folderID]?.icon = icon.sanitized()
+                    }
                     keptFolders.insert(folderID)
                     nextPage.append(.folder(folderID))
                 }
@@ -423,8 +426,26 @@ public enum LibraryOps {
     @discardableResult
     public static func renameFolder(_ folderID: UUID, to name: String, in library: inout AppLibrary) -> Bool {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, library.folders[folderID] != nil else { return false }
+        guard !trimmed.isEmpty, let folder = library.folders[folderID] else { return false }
+        guard folder.name != trimmed else { return false }
         library.folders[folderID]?.name = trimmed
+        return true
+    }
+
+    /// Sets (or clears, with `nil`) a folder's custom icon. Returns true only when the stored
+    /// icon actually changed. Icons that cannot be rendered are rejected.
+    @discardableResult
+    public static func setFolderIcon(_ icon: FolderIcon?, for folderID: UUID, in library: inout AppLibrary) -> Bool {
+        guard let folder = library.folders[folderID] else { return false }
+        let next: FolderIcon?
+        if let icon {
+            guard let clean = icon.sanitized() else { return false }
+            next = clean
+        } else {
+            next = nil
+        }
+        guard folder.icon != next else { return false }
+        library.folders[folderID]?.icon = next
         return true
     }
 

@@ -81,6 +81,9 @@ final class AppModel: ObservableObject {
     var onMinimizedWindowsChanged: (() -> Void)?
     /// Set by AppDelegate so in-panel buttons can bring up the settings window.
     var onOpenSettings: (() -> Void)?
+    /// Installed by transient in-panel editors (folder rename field, folder icon picker) so the
+    /// Escape key is consumed by the editor before `DockInstance` dismisses the panel.
+    var panelEscapeInterceptor: (() -> Bool)?
 
     private var iconCache: [String: NSImage] = [:]
     private var trashIcons: [Bool: NSImage] = [:]
@@ -1341,8 +1344,29 @@ final class AppModel: ObservableObject {
     }
 
     func renameFolder(_ folderID: UUID, to name: String) {
-        mutateConfig { doc in
-            _ = LibraryOps.renameFolder(folderID, to: name, in: &doc.library)
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let changed = mutateConfigIfChanged { doc in
+            LibraryOps.renameFolder(folderID, to: trimmed, in: &doc.library)
+        }
+        if changed {
+            logger.log("folder_renamed", [
+                "role": "launcher",
+                "folder_id": folderID.uuidString,
+                "name_length": trimmed.count
+            ])
+        }
+    }
+
+    func setFolderIcon(_ icon: FolderIcon?, for folderID: UUID) {
+        let changed = mutateConfigIfChanged { doc in
+            LibraryOps.setFolderIcon(icon, for: folderID, in: &doc.library)
+        }
+        if changed {
+            logger.log("folder_icon_changed", [
+                "role": "launcher",
+                "folder_id": folderID.uuidString,
+                "kind": icon?.kind.rawValue ?? "default"
+            ])
         }
     }
 

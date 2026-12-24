@@ -3705,6 +3705,99 @@ let tests: [(String, () throws -> Void)] = [
         let englishEngine = DeepDockHiderEngine(dependencies: englishBackend.makeDependencies())
         let englishError = englishEngine.setEnabled(true)
         try check(englishError?.contains("enabling Deep Hide was cancelled") == true, "English engine error: \(englishError ?? "")")
+    }),
+    ("folderIcons.catalogAndSanitize", {
+        let colorIDs = FolderIconCatalog.colors.map(\.id)
+        try equal(Set(colorIDs).count, colorIDs.count, "color ids unique")
+        try check(colorIDs.contains(FolderIconCatalog.defaultColorID), "default color present")
+        for option in FolderIconCatalog.colors {
+            try equal(FolderIconCatalog.colorHex(option.id), option.hex, "hex lookup \(option.id)")
+            let englishName = L10n.template(option.nameKey, in: .english)
+            let chineseName = L10n.template(option.nameKey, in: .simplifiedChinese)
+            try check(!englishName.isEmpty && !chineseName.isEmpty && englishName != chineseName, "localized color name \(option.id)")
+        }
+        try equal(Set(FolderIconCatalog.symbols).count, FolderIconCatalog.symbols.count, "symbols unique")
+        try equal(Set(FolderIconCatalog.emojis).count, FolderIconCatalog.emojis.count, "emojis unique")
+        try check(FolderIconCatalog.symbols.contains("star.fill"), "curated symbol present")
+        try check(FolderIconCatalog.emojis.contains("⭐️"), "curated emoji present")
+        try equal(FolderIconCatalog.colorHex("missing-color"), FolderIconCatalog.colorHex(FolderIconCatalog.defaultColorID), "unknown color id falls back")
+
+        try equal(FolderIcon.symbol("star.fill", color: "purple").sanitized(), .symbol("star.fill", color: "purple"), "valid symbol kept")
+        try equal(FolderIcon.symbol(" star.fill ", color: " purple ").sanitized(), .symbol("star.fill", color: "purple"), "symbol and color trimmed")
+        try check(FolderIcon.symbol("definitely.not.a.symbol").sanitized() == nil, "unknown symbol rejected")
+        try equal(FolderIcon.symbol("star.fill", color: "chartreuse").sanitized(), .symbol("star.fill", color: FolderIconCatalog.defaultColorID), "unknown color falls back to default")
+        try equal(FolderIcon(kind: .symbol, value: "heart.fill", color: "").sanitized(), .symbol("heart.fill", color: FolderIconCatalog.defaultColorID), "empty color falls back")
+        try equal(FolderIcon.emoji("  ⭐️  ").sanitized(), .emoji("⭐️"), "emoji trimmed and kept")
+        try equal(FolderIcon.emoji("👨‍👩‍👧‍👦x").sanitized(), .emoji("👨‍👩‍👧‍👦"), "single grapheme cluster kept")
+        try check(FolderIcon.emoji("   ").sanitized() == nil, "blank emoji rejected")
+    }),
+    ("library.renameAndSetFolderIcon", {
+        var library = AppLibrary.empty
+        library.apps["a"] = makeApp("a")
+        library.apps["b"] = makeApp("b")
+        let folderID = UUID()
+        library.folders[folderID] = AppFolder(id: folderID, name: "Tools", appIDs: ["a", "b"])
+        library.pages = [[.folder(folderID)]]
+
+        try check(LibraryOps.renameFolder(folderID, to: "   Utilities  ", in: &library), "rename trims")
+        try equal(library.folders[folderID]?.name, "Utilities")
+        try check(!LibraryOps.renameFolder(folderID, to: "Utilities", in: &library), "same name is a no-op")
+        try check(!LibraryOps.renameFolder(folderID, to: "   \n", in: &library), "blank name rejected")
+        try equal(library.folders[folderID]?.name, "Utilities", "blank name keeps the old name")
+        try check(!LibraryOps.renameFolder(UUID(), to: "Ghost", in: &library), "missing folder rejected")
+
+        try check(LibraryOps.setFolderIcon(.symbol("star.fill", color: "purple"), for: folderID, in: &library), "icon set")
+        try equal(library.folders[folderID]?.icon, .symbol("star.fill", color: "purple"))
+        try check(!LibraryOps.setFolderIcon(.symbol("star.fill", color: "purple"), for: folderID, in: &library), "same icon is a no-op")
+        try check(!LibraryOps.setFolderIcon(.symbol("not.a.symbol", color: "blue"), for: folderID, in: &library), "unrenderable icon rejected")
+        try equal(library.folders[folderID]?.icon, .symbol("star.fill", color: "purple"), "rejected icon leaves the old icon")
+        try check(LibraryOps.setFolderIcon(.emoji("🚀"), for: folderID, in: &library), "emoji icon set")
+        try equal(library.folders[folderID]?.icon, .emoji("🚀"))
+        try check(LibraryOps.setFolderIcon(nil, for: folderID, in: &library), "reset to default")
+        try check(library.folders[folderID]?.icon == nil, "default icon is nil")
+        try check(!LibraryOps.setFolderIcon(nil, for: folderID, in: &library), "reset again is a no-op")
+        try check(!LibraryOps.setFolderIcon(.emoji("🚀"), for: UUID(), in: &library), "missing folder rejected")
+
+        library.folders[folderID]?.icon = FolderIcon(kind: .symbol, value: "not.a.symbol", color: "blue")
+        LibraryOps.normalize(&library)
+        try check(library.folders[folderID]?.icon == nil, "normalize drops unrenderable icon")
+        library.folders[folderID]?.icon = FolderIcon(kind: .symbol, value: "star.fill", color: "nope")
+        LibraryOps.normalize(&library)
+        try equal(library.folders[folderID]?.icon, .symbol("star.fill", color: FolderIconCatalog.defaultColorID), "normalize repairs unknown color")
+    }),
+    ("config.folderIconPersistsAndDecodesLegacy", {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        let symbolFolderID = UUID()
+        let emojiFolderID = UUID()
+        var library = AppLibrary.empty
+        library.apps["a"] = makeApp("a")
+        library.apps["b"] = makeApp("b")
+        library.folders[symbolFolderID] = AppFolder(
+            id: symbolFolderID,
+            name: "Tools",
+            appIDs: ["a"],
+            icon: .symbol("wrench.and.screwdriver.fill", color: "teal")
+        )
+        library.folders[emojiFolderID] = AppFolder(id: emojiFolderID, name: "Play", appIDs: ["b"], icon: .emoji("🎮"))
+        library.pages = [[.folder(symbolFolderID), .folder(emojiFolderID)]]
+        let data = try encoder.encode(ConfigDocument(library: library))
+        let decoded = try decoder.decode(ConfigDocument.self, from: data)
+        try equal(decoded.library.folders[symbolFolderID]?.icon, .symbol("wrench.and.screwdriver.fill", color: "teal"), "symbol icon round-trips")
+        try equal(decoded.library.folders[emojiFolderID]?.icon, .emoji("🎮"), "emoji icon round-trips")
+        try equal(decoded.library.folders[symbolFolderID]?.appIDs, ["a"], "membership preserved")
+
+        let legacy = "{\"id\":\"\(symbolFolderID.uuidString)\",\"name\":\"Legacy\",\"appIDs\":[\"a\"]}"
+        let legacyFolder = try decoder.decode(AppFolder.self, from: Data(legacy.utf8))
+        try equal(legacyFolder.name, "Legacy")
+        try check(legacyFolder.icon == nil, "legacy folder decodes without a custom icon")
+
+        let unknownSymbol = "{\"id\":\"\(emojiFolderID.uuidString)\",\"name\":\"Broken\",\"appIDs\":[\"b\"],\"icon\":{\"kind\":\"symbol\",\"value\":\"not.a.symbol\",\"color\":\"blue\"}}"
+        let brokenFolder = try decoder.decode(AppFolder.self, from: Data(unknownSymbol.utf8))
+        try check(brokenFolder.icon == nil, "unknown stored symbol falls back to the default preview")
+        let corrupt = "{\"id\":\"\(emojiFolderID.uuidString)\",\"name\":\"Corrupt\",\"appIDs\":[\"b\"],\"icon\":\"oops\"}"
+        let corruptFolder = try decoder.decode(AppFolder.self, from: Data(corrupt.utf8))
+        try check(corruptFolder.icon == nil, "malformed icon payload does not fail folder decode")
     })
 ]
 

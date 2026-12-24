@@ -40,11 +40,40 @@ public struct AppFolder: Codable, Equatable, Identifiable, Sendable {
     public var id: UUID
     public var name: String
     public var appIDs: [String]
+    /// Optional custom icon; `nil` keeps the automatic preview of the folder's apps.
+    public var icon: FolderIcon?
 
-    public init(id: UUID = UUID(), name: String, appIDs: [String]) {
+    public init(id: UUID = UUID(), name: String, appIDs: [String], icon: FolderIcon? = nil) {
         self.id = id
         self.name = name
         self.appIDs = appIDs
+        self.icon = icon
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, appIDs, icon
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        appIDs = try c.decodeIfPresent([String].self, forKey: .appIDs) ?? []
+        // Legacy documents have no `icon` key; a malformed icon falls back to the default preview
+        // instead of failing the whole configuration load.
+        if let decoded = try? c.decodeIfPresent(FolderIcon.self, forKey: .icon) {
+            icon = decoded.sanitized()
+        } else {
+            icon = nil
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(appIDs, forKey: .appIDs)
+        try c.encodeIfPresent(icon, forKey: .icon)
     }
 }
 
