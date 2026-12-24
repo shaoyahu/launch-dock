@@ -14,6 +14,15 @@ public enum SystemApps {
         bundleID == finderBundleID
     }
 
+    /// macOS 26's system launcher app ("Apps", the Launchpad successor). LaunchDock is a
+    /// launcher itself, so this app is kept out of the app library and native-Dock imports.
+    public static let nativeLauncherBundleID = "com.apple.apps.launcher"
+    public static let excludedLibraryBundleIDs: Set<String> = [nativeLauncherBundleID]
+
+    public static func isNativeLauncher(_ bundleID: String) -> Bool {
+        bundleID == nativeLauncherBundleID
+    }
+
     /// Finder is always running and ignores plain activation when it has no open window.
     /// Routing clicks through LaunchServices' reopen event (`openApplication`) brings existing
     /// windows forward and opens a window when none is visible.

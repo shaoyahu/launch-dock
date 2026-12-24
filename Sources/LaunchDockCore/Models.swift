@@ -539,6 +539,9 @@ public enum ConfigValidator {
     public static func normalized(_ document: ConfigDocument) -> ConfigDocument {
         var doc = document
         doc.schemaVersion = ConfigDocument.currentSchemaVersion
+        for bundleID in SystemApps.excludedLibraryBundleIDs {
+            LibraryOps.removeApp(bundleID, from: &doc.library)
+        }
         LibraryOps.normalize(&doc.library)
 
         for (key, var profile) in doc.displays {

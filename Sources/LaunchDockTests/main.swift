@@ -371,6 +371,35 @@ let tests: [(String, () throws -> Void)] = [
         try equal(HoverLabelPlacement.frame(labelSize: label, iconFrame: lowIcon, screenFrame: screen, edge: .right).minY, 8)
     }),
 
+    ("config.normalizationRemovesNativeSystemLauncherFromExistingConfigs", {
+        let launcher = SystemApps.nativeLauncherBundleID
+        let folderID = UUID()
+        var doc = ConfigDocument()
+        doc.library.apps[launcher] = makeApp(launcher, name: "App")
+        doc.library.apps["com.example.a"] = makeApp("com.example.a")
+        doc.library.apps["com.example.b"] = makeApp("com.example.b")
+        doc.library.pages = [[.app(launcher), .app("com.example.a"), .folder(folderID)]]
+        doc.library.folders[folderID] = AppFolder(id: folderID, name: "F", appIDs: [launcher, "com.example.b"])
+        doc.library.pinnedTopApps = [launcher, "com.example.a"]
+        doc.library.hidden = [launcher]
+        doc.displays["d"] = DisplayProfile(displayUUID: "d", docks: [
+            DockConfig(edge: .bottom, pinned: [.launcher, .app(launcher), .app("com.example.a")])
+        ])
+
+        let normalized = ConfigValidator.normalized(doc)
+        try equal(normalized.library.apps[launcher], nil, "the native launcher leaves the app library")
+        try check(normalized.library.apps["com.example.a"] != nil, "other library apps stay")
+        let pageApps = normalized.library.pages.flatMap { $0 }.compactMap { node -> String? in
+            if case .app(let id) = node { return id }
+            return nil
+        }
+        try check(!pageApps.contains(launcher), "pages no longer reference the native launcher")
+        try equal(normalized.library.pinnedTopApps, ["com.example.a"], "top pins drop the native launcher")
+        try check(!normalized.library.hidden.contains(launcher), "hidden set drops the native launcher")
+        try equal(normalized.library.folders[folderID]?.appIDs, ["com.example.b"], "folders drop the native launcher")
+        try equal(normalized.displays["d"]?.docks.first?.pinned, [.launcher, .app("com.example.a")], "dock pins drop the native launcher")
+    }),
+
     ("config.normalizationPreservesDockOrderWhenAnEdgeChanges", {
         let firstID = UUID()
         let secondID = UUID()
@@ -1813,6 +1842,16 @@ let tests: [(String, () throws -> Void)] = [
         try check(withBackground.contains { $0.bundleID == "com.example.helper" }, "includeBackgroundApps exposes LSUIElement bundles")
     }),
 
+    ("scanner.excludesNativeSystemLauncherApp", {
+        let root = tempDirectory("scanner-native-launcher")
+        defer { try? FileManager.default.removeItem(at: root) }
+        makeAppBundle(in: root, name: "Apps", bundleID: SystemApps.nativeLauncherBundleID)
+        makeAppBundle(in: root, name: "Alpha", bundleID: "com.example.alpha")
+        try equal(SystemApps.nativeLauncherBundleID, "com.apple.apps.launcher")
+        let apps = AppScanner(roots: [root], systemBundles: []).scan()
+        try equal(apps.map(\.bundleID), ["com.example.alpha"], "Apple's system launcher is not scanned into the library")
+    }),
+
     ("scanner.backgroundAppsReachLibrarySearchAndLeaveWhenExcluded", {
         let root = tempDirectory("scanner-background")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2565,6 +2604,53 @@ let tests: [(String, () throws -> Void)] = [
         let numeric = NativeDockImporter.snapshot(fromDomain: ["orientation": "right", "autohide": NSNumber(value: 0)])
         try equal(numeric.edge, .right)
         try equal(numeric.autoHide, false, "NSNumber autohide parses")
+    }),
+
+    ("nativeDock.snapshotAndMigrationSkipNativeSystemLauncher", {
+        let domain: [String: Any] = [
+            "orientation": "bottom",
+            "persistent-apps": [
+                [
+                    "tile-type": "file-tile",
+                    "tile-data": [
+                        "bundle-identifier": SystemApps.nativeLauncherBundleID,
+                        "file-label": "App",
+                        "file-data": ["_CFURLString": "file:///System/Applications/Apps.app/"]
+                    ]
+                ],
+                [
+                    "tile-type": "file-tile",
+                    "tile-data": [
+                        "bundle-identifier": "com.tencent.qq",
+                        "file-label": "QQ",
+                        "file-data": ["_CFURLString": "file:///Applications/QQ.app/"]
+                    ]
+                ]
+            ]
+        ]
+        let snapshot = NativeDockImporter.snapshot(fromDomain: domain)
+        try equal(snapshot.appCount, 1, "the native launcher is not counted as an importable app")
+        try equal(snapshot.pinned, [.app(NativeDockPinnedApp(
+            bundleID: "com.tencent.qq",
+            name: "QQ",
+            path: "/Applications/QQ.app"
+        ))], "the native launcher is skipped while other pinned apps remain")
+
+        // Migration also skips it when handed a manually built snapshot.
+        let dockID = UUID()
+        var doc = ConfigDocument()
+        doc.displays["d"] = DisplayProfile(displayUUID: "d", docks: [
+            DockConfig(id: dockID, edge: .left, pinned: [.launcher])
+        ])
+        let manual = NativeDockSnapshot(pinned: [
+            .app(NativeDockPinnedApp(bundleID: SystemApps.nativeLauncherBundleID, name: "App", path: "/System/Applications/Apps.app")),
+            .app(NativeDockPinnedApp(bundleID: "com.example.a", name: "A", path: "/Applications/A.app"))
+        ])
+        let result = NativeDockMigration.apply(manual, to: &doc, displayUUID: "d", dockID: dockID, language: .english)
+        try equal(result?.importedAppIDs, ["com.example.a"])
+        try equal(result?.addedLibraryAppIDs, ["com.example.a"])
+        try check(doc.library.apps[SystemApps.nativeLauncherBundleID] == nil, "the native launcher is not added to the library")
+        try equal(doc.displays["d"]?.docks.first?.pinned, [.launcher, .app("com.example.a")])
     }),
 
     ("nativeDock.migrationAddsAppsKeepsExistingPinsAndSyncsLayout", {

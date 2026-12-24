@@ -55,6 +55,7 @@ public struct AppScanner {
             guard let bundleID = (info["CFBundleIdentifier"] as? String) ?? bundle.bundleIdentifier,
                   !bundleID.isEmpty,
                   !seenBundleIDs.contains(bundleID) else { return }
+            guard !SystemApps.excludedLibraryBundleIDs.contains(bundleID) else { return }
 
             if !includeBackgroundApps && Self.isBackground(info) { return }
 

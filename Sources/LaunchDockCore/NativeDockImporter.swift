@@ -74,6 +74,8 @@ public enum NativeDockImporter {
                     bundleID = resolved
                 }
                 guard !bundleID.isEmpty, !seenBundleIDs.contains(bundleID) else { continue }
+                // Apple's system launcher ("Apps") is not imported: LaunchDock is its own launcher.
+                guard !SystemApps.isNativeLauncher(bundleID) else { continue }
                 seenBundleIDs.insert(bundleID)
 
                 let label = (tile["file-label"] as? String)?
@@ -166,6 +168,7 @@ public enum NativeDockMigration {
                 dock.pinned.append(.separator)
                 result.separatorCount += 1
             case .app(let app):
+                guard !SystemApps.isNativeLauncher(app.bundleID) else { continue }
                 if document.library.apps[app.bundleID] == nil {
                     let path = app.path
                     let exists = !path.isEmpty && FileManager.default.fileExists(atPath: path)
