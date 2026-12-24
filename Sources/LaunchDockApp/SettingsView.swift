@@ -666,7 +666,7 @@ struct SettingsView: View {
                         .font(.system(size: 10, weight: .bold, design: .rounded))
                         .foregroundStyle(model.accessibilityTrusted ? LC.green : LC.amber)
                 }
-                Text("v0.1.0 · MIT")
+                Text("v0.2.0 · MIT")
                     .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(LC.inkSoft.opacity(0.85))
             }
@@ -2227,7 +2227,7 @@ struct AboutSettingsTab: View {
                             .font(.system(size: 13.5, weight: .medium))
                             .foregroundStyle(LC.inkSoft)
                         HStack(spacing: 6) {
-                            TagChip(text: "v0.1.0", filled: true)
+                            TagChip(text: "v0.2.0", filled: true)
                             TagChip(text: "MIT", accent: true)
                             TagChip(text: "macOS 26+")
                         }
