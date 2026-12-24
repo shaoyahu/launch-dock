@@ -1,0 +1,28 @@
+import Foundation
+
+/// System applications whose Dock behavior differs from ordinary third-party apps.
+public enum SystemApps {
+    /// Finder is the one macOS app that lives outside the regular application folders.
+    public static let finderBundleID = "com.apple.finder"
+    public static let finderPath = "/System/Library/CoreServices/Finder.app"
+
+    public static var finderBundleURL: URL {
+        URL(fileURLWithPath: finderPath, isDirectory: true)
+    }
+
+    public static func isFinder(_ bundleID: String) -> Bool {
+        bundleID == finderBundleID
+    }
+
+    /// Finder is always running and ignores plain activation when it has no open window.
+    /// Routing clicks through LaunchServices' reopen event (`openApplication`) brings existing
+    /// windows forward and opens a window when none is visible.
+    public static func requiresReopen(_ bundleID: String) -> Bool {
+        isFinder(bundleID)
+    }
+
+    /// Finder cannot be hidden or quit like a regular app; menus must not offer the actions.
+    public static func supportsHideQuit(_ bundleID: String) -> Bool {
+        !isFinder(bundleID)
+    }
+}

@@ -299,6 +299,55 @@ struct ToggleChip: View {
     }
 }
 
+/// Wraps toggle chips onto as many rows as the card needs (English labels overflow one row).
+struct ChipFlowLayout: Layout {
+    var spacing: CGFloat = 8
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth: CGFloat
+        if let width = proposal.width, width.isFinite {
+            maxWidth = width
+        } else {
+            maxWidth = .greatestFiniteMagnitude
+        }
+        return arrangement(subviews: subviews, maxWidth: maxWidth).size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let maxWidth = bounds.width > 0 ? bounds.width : .greatestFiniteMagnitude
+        let result = arrangement(subviews: subviews, maxWidth: maxWidth)
+        for (subview, origin) in zip(subviews, result.origins) {
+            let size = subview.sizeThatFits(.unspecified)
+            subview.place(
+                at: CGPoint(x: bounds.minX + origin.x, y: bounds.minY + origin.y),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(size)
+            )
+        }
+    }
+
+    private func arrangement(subviews: Subviews, maxWidth: CGFloat) -> (size: CGSize, origins: [CGPoint]) {
+        var origins: [CGPoint] = []
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var widestRow: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0, x + size.width > maxWidth {
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            origins.append(CGPoint(x: x, y: y))
+            x += size.width + spacing
+            widestRow = max(widestRow, x - spacing)
+            rowHeight = max(rowHeight, size.height)
+        }
+        return (CGSize(width: widestRow, height: y + rowHeight), origins)
+    }
+}
+
 struct DockButtonStyle: ButtonStyle {
     enum Kind {
         case primary
@@ -1374,6 +1423,23 @@ struct DockEditorView: View {
                     tickCount: 9
                 )
                 RowDivider()
+                appearanceSection(L10n.t(.stripSection), systemImage: "dock.rectangle")
+                DockSliderRow(
+                    title: L10n.t(.stripHeight),
+                    systemImage: "rectangle.compress.vertical",
+                    value: Binding(
+                        get: { dock.appearance.stripHeight },
+                        set: { newValue in
+                            model.updateDock(displayUUID: displayUUID, dockID: dockID) {
+                                $0.appearance.stripHeight = DockAppearance.clampStripHeight(newValue)
+                            }
+                        }
+                    ),
+                    range: 64...160,
+                    step: 4,
+                    unit: "pt",
+                    tickCount: 9
+                )
                 DockSliderRow(
                     title: L10n.t(.iconSize),
                     systemImage: "square.resize",
@@ -1390,12 +1456,98 @@ struct DockEditorView: View {
                     unit: "pt",
                     tickCount: 9
                 )
+                DockSliderRow(
+                    title: L10n.t(.iconSpacing),
+                    systemImage: "rectangle.split.3x1",
+                    value: Binding(
+                        get: { dock.appearance.spacing },
+                        set: { newValue in
+                            model.updateDock(displayUUID: displayUUID, dockID: dockID) {
+                                $0.appearance.spacing = DockAppearance.clampSpacing(newValue)
+                            }
+                        }
+                    ),
+                    range: 0...32,
+                    step: 2,
+                    unit: "pt",
+                    tickCount: 9
+                )
+                RowDivider()
+                appearanceSection(L10n.t(.panelSection), systemImage: "macwindow")
+                panelSizeSlider(dock)
+                DockSliderRow(
+                    title: L10n.t(.iconSize),
+                    systemImage: "square.resize",
+                    value: Binding(
+                        get: { dock.appearance.panelIconSize },
+                        set: { newValue in
+                            model.updateDock(displayUUID: displayUUID, dockID: dockID) {
+                                $0.appearance.panelIconSize = DockAppearance.clampPanelIconSize(newValue)
+                            }
+                        }
+                    ),
+                    range: 36...80,
+                    step: 2,
+                    unit: "pt",
+                    tickCount: 9
+                )
+                DockSliderRow(
+                    title: L10n.t(.iconSpacing),
+                    systemImage: "square.grid.2x2",
+                    value: Binding(
+                        get: { dock.appearance.panelSpacing },
+                        set: { newValue in
+                            model.updateDock(displayUUID: displayUUID, dockID: dockID) {
+                                $0.appearance.panelSpacing = DockAppearance.clampPanelSpacing(newValue)
+                            }
+                        }
+                    ),
+                    range: 2...28,
+                    step: 2,
+                    unit: "pt",
+                    tickCount: 9
+                )
                 RowDivider()
                 behaviorRow(dock)
                 RowDivider()
                 PinnedEditorView(model: model, displayUUID: displayUUID, dockID: dockID, dock: dock)
             }
         }
+    }
+
+    private func appearanceSection(_ title: String, systemImage: String) -> some View {
+        HStack(spacing: 0) {
+            FieldLabel(title: title, systemImage: systemImage)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 12)
+        .padding(.bottom, 1)
+    }
+
+    private func panelSizeSlider(_ dock: DockConfig) -> some View {
+        let isVertical = dock.edge.isVertical
+        let range: ClosedRange<Double> = isVertical ? 360...760 : 240...720
+        return DockSliderRow(
+            title: L10n.t(isVertical ? .panelWidth : .panelHeight),
+            systemImage: isVertical ? "arrow.left.and.right" : "arrow.up.and.down",
+            value: Binding(
+                get: { isVertical ? dock.appearance.panelWidth : dock.appearance.panelHeight },
+                set: { newValue in
+                    model.updateDock(displayUUID: displayUUID, dockID: dockID) {
+                        if isVertical {
+                            $0.appearance.panelWidth = DockAppearance.clampPanelWidth(newValue)
+                        } else {
+                            $0.appearance.panelHeight = DockAppearance.clampPanelHeight(newValue)
+                        }
+                    }
+                }
+            ),
+            range: range,
+            step: 20,
+            unit: "pt",
+            tickCount: 9
+        )
     }
 
     private func header(_ dock: DockConfig) -> some View {
@@ -1428,7 +1580,7 @@ struct DockEditorView: View {
     private func behaviorRow(_ dock: DockConfig) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             FieldLabel(title: L10n.t(.behavior), systemImage: "switch.2")
-            HStack(spacing: 8) {
+            ChipFlowLayout(spacing: 8) {
                 ToggleChip(
                     title: L10n.t(.showLabels),
                     systemImage: "tag",
@@ -1490,6 +1642,22 @@ struct DockEditorView: View {
                     ),
                     isEnabled: badgesAvailable,
                     help: badgesAvailable ? L10n.t(.notificationBadges) : L10n.t(.badgesUnavailableHelp)
+                )
+                ToggleChip(
+                    title: L10n.t(.minimizedWindows),
+                    systemImage: "minus.rectangle",
+                    isOn: Binding(
+                        get: { dock.behavior.showMinimizedWindows },
+                        set: { newValue in
+                            model.updateDock(displayUUID: displayUUID, dockID: dockID) {
+                                $0.behavior.showMinimizedWindows = newValue
+                            }
+                        }
+                    ),
+                    isEnabled: model.accessibilityTrusted,
+                    help: model.accessibilityTrusted
+                        ? L10n.t(.minimizedWindows)
+                        : L10n.t(.minimizedWindowsUnavailableHelp)
                 )
             }
         }

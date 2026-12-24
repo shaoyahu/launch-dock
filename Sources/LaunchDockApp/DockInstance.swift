@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import QuartzCore
 import SwiftUI
 import LaunchDockCore
 
@@ -112,6 +113,7 @@ final class DockInstance {
     private var triggerPanel: DockHostPanel!
     private var stripPanel: DockHostPanel!
     private var expandedPanel: DockHostPanel!
+    private var hoverLabelPanel: HoverLabelPanel!
     private var triggerView: TriggerTrackingView!
     private var stripContainer: HoverTrackingContainer?
 
@@ -238,7 +240,9 @@ final class DockInstance {
             onLauncher: { [weak self] in self?.launcherClicked() },
             onAppTap: { [weak self] appID in self?.model.handleDockIconTap(appID) },
             onFolderTap: { [weak self] folderID in self?.folderClicked(folderID) },
-            onStripInteraction: { [weak self] active in self?.setStripInteraction(active) }
+            onMinimizedWindowTap: { [weak self] entry in self?.model.restoreMinimizedWindow(entry) },
+            onStripInteraction: { [weak self] active in self?.setStripInteraction(active) },
+            onHoverName: { [weak self] info in self?.updateHoverLabel(info) }
         )
         let stripHosting = NSHostingView(rootView: stripRoot)
         stripHosting.frame = NSRect(origin: .zero, size: layout.stripFrame.size)
@@ -270,6 +274,39 @@ final class DockInstance {
         panelHosting.wantsLayer = true
         panelHosting.layer?.backgroundColor = NSColor.clear.cgColor
         expandedPanel.contentView = panelHosting
+
+        // Hover name bubble (system-Dock style tooltip) above every other dock surface.
+        hoverLabelPanel = HoverLabelPanel(level: NSWindow.Level(rawValue: panelLevel.rawValue + 1))
+    }
+
+    /// Shows, moves, or hides the hovered strip icon's name bubble. The anchor arrives in the
+    /// strip's SwiftUI coordinates (top-left origin, y down) and is converted to screen
+    /// AppKit coordinates (bottom-left origin) before placement.
+    private func updateHoverLabel(_ info: StripHoverInfo?) {
+        guard !destroyed, let hoverLabelPanel else { return }
+        guard let info, stripPanel.isVisible, phase != .expanded else {
+            hoverLabelPanel.orderOut(nil)
+            return
+        }
+        let stripFrame = stripPanel.frame
+        let iconFrame = CGRect(
+            x: stripFrame.minX + info.anchor.minX,
+            y: stripFrame.minY + (stripFrame.height - info.anchor.maxY),
+            width: info.anchor.width,
+            height: info.anchor.height
+        )
+        let size = HoverLabelPanel.size(for: info.name)
+        let bubbleFrame = HoverLabelPlacement.frame(
+            labelSize: size,
+            iconFrame: iconFrame,
+            screenFrame: screen.frame,
+            edge: edge
+        )
+        hoverLabelPanel.present(info.name, frame: bubbleFrame)
+    }
+
+    private func hideHoverLabel() {
+        hoverLabelPanel?.orderOut(nil)
     }
 
     private func applyInitialPhase() {
@@ -309,12 +346,14 @@ final class DockInstance {
     func update(layout newLayout: DockLayout, behavior newBehavior: DockBehavior) {
         guard !destroyed else { return }
         let layoutChanged = newLayout != layout
+        let oldStripFrame = layout.stripFrame
         let autoHideChanged = newBehavior.autoHide != behavior.autoHide
         layout = newLayout
         behavior = newBehavior
         if layoutChanged {
+            hideHoverLabel()
             triggerPanel.setFrame(newLayout.triggerFrame, display: true)
-            stripPanel.setFrame(newLayout.stripFrame, display: true)
+            animateStripFrameIfNeeded(from: oldStripFrame, to: newLayout.stripFrame)
             expandedPanel.setFrame(newLayout.panelFrame, display: true)
             logger.log("layout_updated", baseLogFields.merging([
                 "state": phase.rawValue,
@@ -339,6 +378,25 @@ final class DockInstance {
             }
             apply(effects)
         }
+    }
+
+    /// When pinned items change, the strip's content size changes; animate the panel frame so the
+    /// glass pill grows/shrinks instead of snapping to the new length. Hidden strips and Reduce
+    /// Motion keep the immediate frame assignment.
+    private func animateStripFrameIfNeeded(from oldFrame: CGRect, to newFrame: CGRect) {
+        guard oldFrame != newFrame,
+              !phase.isHidden,
+              stripPanel.isVisible,
+              !reduceMotion else {
+            stripPanel.setFrame(newFrame, display: true)
+            return
+        }
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = PanelMotion.stripResizeDuration
+            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            context.allowsImplicitAnimation = true
+            stripPanel.animator().setFrame(newFrame, display: true)
+        }, completionHandler: nil)
     }
 
     func setFullscreen(_ isFullscreen: Bool) {
@@ -388,6 +446,7 @@ final class DockInstance {
         triggerPanel.orderOut(nil)
         stripPanel.orderOut(nil)
         expandedPanel.orderOut(nil)
+        hoverLabelPanel?.orderOut(nil)
         logger.log("dock_destroyed", baseLogFields.merging(["state": phase.rawValue]) { _, new in new })
     }
 
@@ -450,10 +509,12 @@ final class DockInstance {
                 ]) { _, new in new })
 
             case .hideStrip:
+                hideHoverLabel()
                 let wasVisible = stripPanel.isVisible
                 dismissStripContent(wasVisible: wasVisible)
 
             case .showPanel(let focusSearch):
+                hideHoverLabel()
                 expandedPanel.setFrame(layout.panelFrame, display: true)
                 expandedPanel.orderFrontRegardless()
                 presentPanelContent()
@@ -601,9 +662,11 @@ final class DockInstance {
         }
         localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
             guard let self else { return event }
-            if event.window !== self.expandedPanel {
-                self.dispatch(.dismiss, sourceEvent: "outside_click_local")
-            }
+            if event.window === self.expandedPanel { return event }
+            // A right-click context menu is a separate AppKit window; clicking one of its
+            // items must not be mistaken for an outside click that dismisses the panel.
+            if self.menuTrackingActive || self.isMenuWindow(event.window) { return event }
+            self.dispatch(.dismiss, sourceEvent: "outside_click_local")
             return event
         }
         escapeKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
@@ -621,6 +684,12 @@ final class DockInstance {
                 self.dispatch(.dismiss, sourceEvent: "app_activated")
             }
         }
+    }
+
+    /// AppKit menu windows (context menus, popup menus) sit above the expanded panel's level.
+    private func isMenuWindow(_ window: NSWindow?) -> Bool {
+        guard let window else { return false }
+        return window.level.rawValue >= NSWindow.Level.popUpMenu.rawValue
     }
 
     private func removePanelMonitors() {

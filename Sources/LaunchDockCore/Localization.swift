@@ -65,6 +65,8 @@ public enum L10nKey: String, CaseIterable, Sendable {
     case contextOpenLaunchpad
     case contextHide
     case contextQuit
+    case contextPinToTop
+    case contextUnpinTop
 
     // Launchpad panel
     case removedAppLabel
@@ -121,7 +123,13 @@ public enum L10nKey: String, CaseIterable, Sendable {
     case primaryDisplay
     case dockEdge
     case edgeDistance
+    case stripSection
+    case stripHeight
     case iconSize
+    case iconSpacing
+    case panelSection
+    case panelWidth
+    case panelHeight
     case copyTo
     case deleteThisDock
     case behavior
@@ -129,7 +137,9 @@ public enum L10nKey: String, CaseIterable, Sendable {
     case hideInFullscreen
     case autoHide
     case runningIndicators
+    case minimizedWindows
     case badgesUnavailableHelp
+    case minimizedWindowsUnavailableHelp
     case pinnedItems
     case launcherEntry
     case appsMenu
@@ -324,6 +334,8 @@ public enum L10n {
         .contextOpenLaunchpad: ("Open Launchpad", "打开启动台"),
         .contextHide: ("Hide", "隐藏"),
         .contextQuit: ("Quit", "退出"),
+        .contextPinToTop: ("Pin to Top", "置顶"),
+        .contextUnpinTop: ("Unpin from Top", "取消置顶"),
 
         // Launchpad panel
         .removedAppLabel: ("Removed", "已移除"),
@@ -389,7 +401,13 @@ public enum L10n {
         .primaryDisplay: ("Primary", "主屏"),
         .dockEdge: ("Edge", "所在边"),
         .edgeDistance: ("Edge Distance", "离边距离"),
+        .stripSection: ("Dock Strip", "收起条"),
+        .stripHeight: ("Height", "高度"),
         .iconSize: ("Icon Size", "图标大小"),
+        .iconSpacing: ("Icon Spacing", "图标间距"),
+        .panelSection: ("Launchpad Panel", "启动台面板"),
+        .panelWidth: ("Panel Width", "面板宽度"),
+        .panelHeight: ("Panel Height", "面板高度"),
         .copyTo: ("Copy to…", "复制到…"),
         .deleteThisDock: ("Delete This Dock", "删除此 Dock"),
         .behavior: ("Behavior", "行为"),
@@ -397,9 +415,14 @@ public enum L10n {
         .hideInFullscreen: ("Hide in Full Screen", "全屏隐藏"),
         .autoHide: ("Auto-hide", "自动隐藏"),
         .runningIndicators: ("Running Indicators", "运行指示"),
+        .minimizedWindows: ("Minimized Windows", "最小化窗口"),
         .badgesUnavailableHelp: (
             "Turn on Notification Badges and grant Accessibility first",
             "需要开启通知角标并授权辅助功能"
+        ),
+        .minimizedWindowsUnavailableHelp: (
+            "Grant Accessibility permission to mirror minimized windows",
+            "授权辅助功能后可镜像最小化窗口"
         ),
         .pinnedItems: ("Pinned Items", "常驻项"),
         .launcherEntry: ("Launchpad Button", "启动台入口"),

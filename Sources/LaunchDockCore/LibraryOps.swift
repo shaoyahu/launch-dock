@@ -33,6 +33,14 @@ public enum LibraryOps {
 
     public static func normalize(_ library: inout AppLibrary) {
         library.hidden = library.hidden.filter { library.apps[$0] != nil }
+        var seenTopPins = Set<String>()
+        library.pinnedTopApps = library.pinnedTopApps.filter { appID in
+            guard library.apps[appID] != nil, !library.hidden.contains(appID), !seenTopPins.contains(appID) else {
+                return false
+            }
+            seenTopPins.insert(appID)
+            return true
+        }
 
         var seenApps = Set<String>()
         var keptFolders = Set<UUID>()
@@ -141,6 +149,7 @@ public enum LibraryOps {
             library.pages[pageIndex].removeAll { $0 == .app(appID) }
         }
         library.hidden.remove(appID)
+        library.pinnedTopApps.removeAll { $0 == appID }
     }
 
     /// Removes library entries whose bundle still exists on disk as an `LSUIElement` background app.
@@ -412,6 +421,73 @@ public enum LibraryOps {
         return true
     }
 
+    /// Moves a top-level node (or an app out of a folder) to a flattened reading-order insertion
+    /// boundary. Boundary `k` means "before flattenedNodes[k]"; `k >= count` appends to the end.
+    /// Returns false for no-op moves (dropping right before or after the item itself).
+    @discardableResult
+    public static func moveNodeToFlatIndex(
+        _ node: LibraryNode,
+        flatIndex: Int,
+        in library: inout AppLibrary
+    ) -> Bool {
+        let flat = flattenedNodes(in: library)
+        let boundary = min(max(flatIndex, 0), flat.count)
+
+        let sourceIndex: Int?
+        switch node {
+        case .app(let appID):
+            guard library.apps[appID] != nil else { return false }
+            sourceIndex = flat.firstIndex { $0.node == .app(appID) }
+        case .folder(let folderID):
+            guard library.folders[folderID] != nil else { return false }
+            sourceIndex = flat.firstIndex { $0.node == .folder(folderID) }
+        }
+        if let sourceIndex {
+            if boundary == sourceIndex || boundary == sourceIndex + 1 { return false }
+        }
+
+        // Detach from the current location without removing empty folders/pages yet, so the
+        // reading-order boundary still maps to a stable top-level anchor while inserting.
+        switch node {
+        case .app(let appID):
+            for pageIndex in library.pages.indices {
+                library.pages[pageIndex].removeAll { $0 == .app(appID) }
+            }
+            for folderID in Array(library.folders.keys) {
+                library.folders[folderID]?.appIDs.removeAll { $0 == appID }
+            }
+        case .folder(let folderID):
+            removeFolderNodes(folderID, in: &library)
+        }
+
+        let remaining = flattenedNodes(in: library)
+        let adjusted: Int
+        if let sourceIndex, sourceIndex < boundary {
+            adjusted = boundary - 1
+        } else {
+            adjusted = boundary
+        }
+        let clamped = min(max(adjusted, 0), remaining.count)
+
+        let targetPage: Int
+        let targetIndex: Int
+        if clamped < remaining.count {
+            guard case .page(let page, let index) = locateNode(remaining[clamped].node, in: library) else {
+                return false
+            }
+            targetPage = page
+            targetIndex = index
+        } else {
+            if library.pages.isEmpty { library.pages = [[]] }
+            targetPage = library.pages.count - 1
+            targetIndex = library.pages[targetPage].count
+        }
+        library.pages[targetPage].insert(node, at: targetIndex)
+        cleanupEmptyFolders(&library)
+        dropEmptyPages(&library)
+        return true
+    }
+
     /// Moves an app (from anywhere) to a specific page/index as a top-level node.
     @discardableResult
     public static func moveApp(_ appID: String, toPage page: Int, index: Int? = nil, in library: inout AppLibrary) -> Bool {
@@ -439,6 +515,58 @@ public enum LibraryOps {
         let insertIndex = min(max(index ?? library.pages[targetPage].count, 0), library.pages[targetPage].count)
         library.pages[targetPage].insert(node, at: insertIndex)
         dropEmptyPages(&library)
+        return true
+    }
+
+    // MARK: Launchpad top pinned apps
+
+    /// Pins an app to the fixed top area of the Launchpad panel. Returns false when the app is
+    /// missing/hidden or already pinned.
+    @discardableResult
+    public static func pinTopApp(_ appID: String, in library: inout AppLibrary) -> Bool {
+        guard library.apps[appID] != nil, !library.hidden.contains(appID) else { return false }
+        guard !library.pinnedTopApps.contains(appID) else { return false }
+        library.pinnedTopApps.append(appID)
+        return true
+    }
+
+    @discardableResult
+    public static func unpinTopApp(_ appID: String, in library: inout AppLibrary) -> Bool {
+        guard let index = library.pinnedTopApps.firstIndex(of: appID) else { return false }
+        library.pinnedTopApps.remove(at: index)
+        return true
+    }
+
+    /// Inserts (or moves) an app at an insertion boundary in the top pinned list. Boundary
+    /// `index` inserts before the item currently at `index`; `index >= count` appends.
+    @discardableResult
+    public static func insertTopApp(_ appID: String, at index: Int, in library: inout AppLibrary) -> Bool {
+        guard library.apps[appID] != nil, !library.hidden.contains(appID) else { return false }
+        let before = library.pinnedTopApps
+        var list = before
+        let existing = list.firstIndex(of: appID)
+        if let existing {
+            list.remove(at: existing)
+        }
+        var target = index
+        if let existing, existing < index {
+            target -= 1
+        }
+        target = min(max(target, 0), list.count)
+        list.insert(appID, at: target)
+        guard list != before else { return false }
+        library.pinnedTopApps = list
+        return true
+    }
+
+    /// Moves a pinned top app so it occupies `target`'s old slot (same rules as pinned strip drag).
+    @discardableResult
+    public static func moveTopApp(from source: Int, to target: Int, in library: inout AppLibrary) -> Bool {
+        guard library.pinnedTopApps.indices.contains(source),
+              library.pinnedTopApps.indices.contains(target),
+              source != target else { return false }
+        let appID = library.pinnedTopApps.remove(at: source)
+        library.pinnedTopApps.insert(appID, at: target)
         return true
     }
 

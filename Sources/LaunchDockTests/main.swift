@@ -25,7 +25,15 @@ func tempDirectory(_ label: String) -> URL {
     return url
 }
 
-func makeAppBundle(in root: URL, vendor: String? = nil, name: String, bundleID: String, background: Bool = false) {
+func makeAppBundle(
+    in root: URL,
+    vendor: String? = nil,
+    name: String,
+    bundleID: String,
+    background: Bool = false,
+    localizations: [String: [String: String]] = [:],
+    loctable: [String: [String: String]] = [:]
+) {
     var parent = root
     if let vendor {
         parent = root.appendingPathComponent(vendor, isDirectory: true)
@@ -48,6 +56,22 @@ func makeAppBundle(in root: URL, vendor: String? = nil, name: String, bundleID: 
     </plist>
     """
     try? plist.write(to: contents.appendingPathComponent("Info.plist"), atomically: true, encoding: .utf8)
+
+    let resources = contents.appendingPathComponent("Resources", isDirectory: true)
+    if !localizations.isEmpty || !loctable.isEmpty {
+        try? FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
+    }
+    for (tag, strings) in localizations {
+        let dir = resources.appendingPathComponent("\(tag).lproj", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if let data = try? PropertyListSerialization.data(fromPropertyList: strings, format: .binary, options: 0) {
+            try? data.write(to: dir.appendingPathComponent("InfoPlist.strings"))
+        }
+    }
+    if !loctable.isEmpty,
+       let data = try? PropertyListSerialization.data(fromPropertyList: loctable, format: .binary, options: 0) {
+        try? data.write(to: resources.appendingPathComponent("InfoPlist.loctable"))
+    }
 }
 
 func makeSQLite(at url: URL, sql: String) throws {
@@ -202,6 +226,189 @@ let tests: [(String, () throws -> Void)] = [
         try equal(roundTrip.autoHide, false, "explicitly disabled auto-hide persists")
     }),
 
+    ("config.dockAppearanceSizeDefaultsClampAndDecodeLegacy", {
+        let defaults = DockAppearance()
+        try equal(defaults.iconSize, 48)
+        try equal(defaults.spacing, 10)
+        try equal(defaults.stripHeight, 76)
+        try equal(defaults.panelWidth, 580)
+        try equal(defaults.panelHeight, 440)
+        try equal(defaults.panelIconSize, 58)
+        try equal(defaults.panelSpacing, 12)
+
+        // Legacy config documents only stored the strip's icon size, spacing, labels and margin.
+        let legacy = "{\"iconSize\": 56, \"spacing\": 14, \"showLabels\": true, \"edgeMargin\": 12}"
+        let decoded = try JSONDecoder().decode(DockAppearance.self, from: Data(legacy.utf8))
+        try equal(decoded.iconSize, 56)
+        try equal(decoded.spacing, 14)
+        try equal(decoded.showLabels, true)
+        try equal(decoded.edgeMargin, 12)
+        try equal(decoded.stripHeight, 76, "legacy appearance falls back to the default strip height")
+        try equal(decoded.panelWidth, 580, "legacy appearance falls back to the default panel width")
+        try equal(decoded.panelHeight, 440, "legacy appearance keeps the default panel height")
+        try equal(decoded.panelIconSize, 58, "legacy appearance keeps the default grid icon size")
+        try equal(decoded.panelSpacing, 12, "legacy appearance keeps the default grid spacing")
+
+        let clamped = DockAppearance(
+            iconSize: 999,
+            spacing: -5,
+            stripHeight: 999,
+            panelWidth: 10,
+            panelHeight: 5000,
+            panelIconSize: 1,
+            panelSpacing: 100
+        )
+        try equal(clamped.iconSize, 96)
+        try equal(clamped.spacing, 0)
+        try equal(clamped.stripHeight, 160)
+        try equal(clamped.panelWidth, 280)
+        try equal(clamped.panelHeight, 900)
+        try equal(clamped.panelIconSize, 28)
+        try equal(clamped.panelSpacing, 40)
+        let tiny = DockAppearance(stripHeight: 1, panelHeight: 1)
+        try equal(tiny.stripHeight, 64, "strip height keeps a 64pt floor")
+        try equal(tiny.panelHeight, 180, "panel height keeps a floor")
+
+        let custom = DockAppearance(
+            iconSize: 52,
+            spacing: 16,
+            stripHeight: 104,
+            panelWidth: 680,
+            panelHeight: 520,
+            panelIconSize: 70,
+            panelSpacing: 20
+        )
+        let roundTrip = try JSONDecoder().decode(DockAppearance.self, from: try JSONEncoder().encode(custom))
+        try equal(roundTrip, custom, "custom appearance sizes round-trip through JSON")
+    }),
+
+    ("config.minimizedWindowMirroringDefaultsOffAndPersistsPerDock", {
+        let legacy = "{\"hideInFullscreen\": false, \"revealDelay\": 0.1, \"hideDelay\": 0.5, \"showRunningIndicators\": true, \"showBadges\": false}"
+        let decoded = try JSONDecoder().decode(DockBehavior.self, from: Data(legacy.utf8))
+        try equal(decoded.showMinimizedWindows, false, "legacy behavior without showMinimizedWindows defaults off")
+        try equal(DockBehavior().showMinimizedWindows, false, "new docks default mirroring off")
+
+        let mirrored = DockConfig(edge: .left, behavior: DockBehavior(showMinimizedWindows: true))
+        let plain = DockConfig(edge: .right, behavior: DockBehavior(showMinimizedWindows: false))
+        var doc = ConfigDocument()
+        doc.displays["d"] = DisplayProfile(displayUUID: "d", docks: [mirrored, plain])
+        let data = try JSONEncoder().encode(doc)
+        let reloaded = ConfigValidator.normalized(try JSONDecoder().decode(ConfigDocument.self, from: data))
+        try equal(reloaded.displays["d"]?.docks.map(\.behavior.showMinimizedWindows), [true, false], "mirroring is stored per dock")
+    }),
+
+    ("config.badgeMasterToggleTurnsOnEveryDockAndKeepsPerDockOptOut", {
+        var doc = ConfigDocument()
+        doc.library.apps["a"] = makeApp("a")
+        doc.displays["d1"] = DisplayProfile(displayUUID: "d1", docks: [
+            DockConfig(edge: .left, pinned: [.launcher, .app("a")]),
+            DockConfig(edge: .right, pinned: [.launcher])
+        ])
+        doc.displays["d2"] = DisplayProfile(displayUUID: "d2", docks: [
+            DockConfig(edge: .bottom, pinned: [.launcher])
+        ])
+        try equal(doc.displays["d1"]?.docks.map(\.behavior.showBadges), [false, false])
+
+        // Turning the experimental master switch on makes every existing dock show badges.
+        BadgePolicy.applyMasterToggle(true, to: &doc)
+        try equal(doc.settings.experimentalBadgesEnabled, true)
+        try equal(doc.displays["d1"]?.docks.map(\.behavior.showBadges), [true, true], "master toggle turns every dock on")
+        try equal(doc.displays["d2"]?.docks.map(\.behavior.showBadges), [true], "other displays are included too")
+
+        // A single dock can still opt out while the master switch is on. Turning the master
+        // off (or a new dock being added) must not erase that per-dock choice, and turning
+        // the master back on restores the all-on state.
+        doc.displays["d1"]?.docks[1].behavior.showBadges = false
+        BadgePolicy.applyMasterToggle(false, to: &doc)
+        try equal(doc.settings.experimentalBadgesEnabled, false)
+        try equal(doc.displays["d1"]?.docks.map(\.behavior.showBadges), [true, false], "master off keeps per-dock switches")
+        BadgePolicy.applyMasterToggle(true, to: &doc)
+        try equal(doc.displays["d1"]?.docks.map(\.behavior.showBadges), [true, true], "master back on turns every dock on again")
+
+        try equal(BadgePolicy.defaultShowBadges(masterEnabled: false), false, "new docks start off when the master is off")
+        try equal(BadgePolicy.defaultShowBadges(masterEnabled: true), true, "new docks inherit an enabled master switch")
+    }),
+
+    ("hoverPlacement.anchorsBubbleLikeSystemDockAndClamps", {
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let icon = CGRect(x: 100, y: 100, width: 48, height: 48)
+        let label = CGSize(width: 60, height: 26)
+        let bottom = HoverLabelPlacement.frame(labelSize: label, iconFrame: icon, screenFrame: screen, edge: .bottom)
+        try equal(bottom, CGRect(x: 94, y: 154, width: 60, height: 26), "bottom dock shows the name above the icon")
+        let top = HoverLabelPlacement.frame(labelSize: label, iconFrame: icon, screenFrame: screen, edge: .top)
+        try equal(top, CGRect(x: 94, y: 68, width: 60, height: 26), "top dock shows the name below the icon")
+        let left = HoverLabelPlacement.frame(labelSize: label, iconFrame: icon, screenFrame: screen, edge: .left)
+        try equal(left, CGRect(x: 154, y: 111, width: 60, height: 26), "left dock shows the name beside the icon")
+        let right = HoverLabelPlacement.frame(labelSize: label, iconFrame: icon, screenFrame: screen, edge: .right)
+        try equal(right, CGRect(x: 34, y: 111, width: 60, height: 26), "right dock shows the name on the other side")
+        // Screen-edge clamping keeps the bubble fully on screen on its free axis.
+        let edgeIcon = CGRect(x: 2, y: 40, width: 48, height: 48)
+        try equal(HoverLabelPlacement.frame(labelSize: label, iconFrame: edgeIcon, screenFrame: screen, edge: .bottom).minX, 8)
+        try equal(HoverLabelPlacement.frame(labelSize: label, iconFrame: edgeIcon, screenFrame: screen, edge: .top).minX, 8)
+        let lowIcon = CGRect(x: 40, y: -10, width: 48, height: 48)
+        try equal(HoverLabelPlacement.frame(labelSize: label, iconFrame: lowIcon, screenFrame: screen, edge: .left).minY, 8)
+        try equal(HoverLabelPlacement.frame(labelSize: label, iconFrame: lowIcon, screenFrame: screen, edge: .right).minY, 8)
+    }),
+
+    ("config.normalizationPreservesDockOrderWhenAnEdgeChanges", {
+        let firstID = UUID()
+        let secondID = UUID()
+        var doc = ConfigDocument()
+        doc.library.apps["a"] = makeApp("a")
+        doc.displays["d"] = DisplayProfile(displayUUID: "d", docks: [
+            DockConfig(id: firstID, edge: .left, pinned: [.launcher, .app("a")], behavior: DockBehavior(showMinimizedWindows: true)),
+            DockConfig(id: secondID, edge: .right, pinned: [.launcher])
+        ])
+        // Settings: the first (upper) dock card changes its edge from left to bottom.
+        // Edge order sorts right before bottom; the dock array must keep its stored order anyway.
+        var edited = doc
+        edited.displays["d"]?.docks[0].edge = .bottom
+        let normalized = ConfigValidator.normalized(edited)
+        try equal(normalized.displays["d"]?.docks.map(\.id), [firstID, secondID], "changing an edge must not move dock cards")
+        try equal(normalized.displays["d"]?.docks.map(\.edge), [.bottom, .right], "edited dock stays first despite edge ordering")
+        try equal(normalized.displays["d"]?.docks.map(\.behavior.showMinimizedWindows), [true, false])
+
+        let data = try JSONEncoder().encode(normalized)
+        let reloaded = ConfigValidator.normalized(try JSONDecoder().decode(ConfigDocument.self, from: data))
+        try equal(reloaded.displays["d"]?.docks.map(\.id), [firstID, secondID], "saved order survives a reload")
+        try equal(reloaded.displays["d"]?.docks.map(\.edge), [.bottom, .right])
+    }),
+
+    ("minimizedWindows.trackerKeepsWindowIdentityAcrossTitleCollisions", {
+        var tracker = MinimizedWindowTracker<Int>()
+        let reportA = MinimizedWindowCandidate(element: 11, pid: 100, bundleID: "com.example.editor", appName: "Editor", title: "Report")
+        let reportB = MinimizedWindowCandidate(element: 12, pid: 100, bundleID: "com.example.editor", appName: "Editor", title: "Report")
+        let first = tracker.update([reportA, reportB], sameElement: ==)
+        try equal(first.count, 2)
+        try check(first[0].id != first[1].id, "identically titled windows get distinct ids")
+        try equal(first.map(\.title), ["Report", "Report"])
+
+        // Reordering the scan (same titles, different positions) keeps each window's own id.
+        let reordered = tracker.update([reportB, reportA], sameElement: ==)
+        try equal(reordered.map(\.id), [first[1].id, first[0].id], "ids follow window elements, not positions or titles")
+        try equal(tracker.element(for: first[0].id), 11)
+        try equal(tracker.pid(for: first[0].id), 100, "restore lookup resolves the owning process")
+        try equal(tracker.element(for: first[1].id), 12)
+
+        // Close the first window: the survivor keeps its id and the closed window's element is gone.
+        let afterClose = tracker.update([reportB], sameElement: ==)
+        try equal(afterClose.map(\.id), [first[1].id], "surviving window keeps its id after a same-titled peer closes")
+        try equal(tracker.element(for: first[1].id), 12)
+        try equal(tracker.element(for: first[0].id), nil)
+
+        let title = tracker.update([
+            MinimizedWindowCandidate(element: 21, pid: 200, bundleID: "com.example.a", appName: "Alpha", title: "  Plan\nQ3\tReview  ")
+        ], sameElement: ==)
+        try equal(title.first?.title, "Plan Q3 Review", "window titles collapse newlines/tabs")
+        try equal(title.first?.displayTitle, "Plan Q3 Review")
+
+        let untitled = tracker.update([
+            MinimizedWindowCandidate(element: 22, pid: 201, bundleID: "com.example.b", appName: "Beta", title: "   ")
+        ], sameElement: ==)
+        try equal(untitled.first?.title, "", "blank titles normalize to empty")
+        try equal(untitled.first?.displayTitle, "Beta", "untitled windows fall back to the app name")
+    }),
+
     ("config.corruptFileQuarantinedAndDefaultsReturned", {
         let dir = tempDirectory("config-corrupt")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -258,7 +465,7 @@ let tests: [(String, () throws -> Void)] = [
         let profile = loaded.displays["d1"]
         try equal(profile?.displayUUID, "d1", "profile key normalized to displayUUID")
         try equal(profile?.docks.count, 2, "duplicate edge removed")
-        try equal(profile?.docks.map(\.edge), [.left, .right], "docks sorted by edge order")
+        try equal(profile?.docks.map(\.edge), [.left, .right], "surviving docks keep input order")
         try equal(profile?.docks.first?.pinned, [.launcher, .app("a")], "dangling pins and duplicate launcher removed")
         try equal(profile?.docks.last?.pinned, [.launcher, .app("a"), .separator, .separator], "multiple spacers are preserved in one dock")
     }),
@@ -350,6 +557,42 @@ let tests: [(String, () throws -> Void)] = [
         try check(tiny.capacity >= 1, "tiny grid still has one slot")
         try check(side.gridHeight > 0, "grid has positive height")
         try check(LaunchpadGridMetrics.metrics(for: .zero).capacity >= 1, "zero size stays safe")
+    }),
+
+    ("launchpad.gridMetricsHonorCustomIconSizeAndSpacing", {
+        let defaultMetrics = LaunchpadGridMetrics.metrics(for: CGSize(width: 580, height: 1062))
+        try equal(defaultMetrics.iconSize, 58)
+        try equal(defaultMetrics.tileWidth, 96)
+        try equal(defaultMetrics.tileHeight, 82)
+        try equal(defaultMetrics.columnSpacing, 12)
+        try equal(defaultMetrics.rowSpacing, 14)
+        try equal(defaultMetrics.columns, 5)
+        try equal(defaultMetrics.rows, 9)
+
+        let large = LaunchpadGridMetrics.metrics(for: CGSize(width: 580, height: 1062), iconSize: 80, spacing: 20)
+        try equal(large.iconSize, 80)
+        try equal(large.tileWidth, 118, "tile width follows the icon size")
+        try equal(large.tileHeight, 104, "tile height follows the icon size")
+        try equal(large.columnSpacing, 20)
+        try equal(large.rowSpacing, 22, "row gaps stay 2pt larger than column gaps")
+        try equal(large.columns, 4, "larger tiles and gaps reduce the column count")
+        try equal(large.rows, 7, "larger tiles and gaps reduce the row count")
+
+        let small = LaunchpadGridMetrics.metrics(for: CGSize(width: 580, height: 1062), iconSize: 40, spacing: 4)
+        try equal(small.tileWidth, 96, "tile width never drops below the legible 96pt floor")
+        try equal(small.tileHeight, 64)
+        try equal(small.columns, 5)
+        try equal(small.rows, 13, "smaller tiles fit more rows")
+
+        // Drag-and-drop geometry must follow the custom metrics too.
+        let geometry = LibraryGridGeometry(metrics: large, containerWidth: 500, verticalInset: 4)
+        let first = geometry.tileRect(at: 0)
+        let second = geometry.tileRect(at: 1)
+        try equal(second.minX - first.maxX, 20, "column spacing follows the custom grid spacing")
+        let below = geometry.tileRect(at: large.columns)
+        try equal(below.minY - first.maxY, 22, "row spacing follows the custom grid spacing")
+        try equal(first.width, large.tileWidth)
+        try equal(first.height, large.tileHeight)
     }),
 
     ("library.combineCreatesFolderAndDropsIntoExistingFolder", {
@@ -449,6 +692,174 @@ let tests: [(String, () throws -> Void)] = [
         try equal(library.pages, [[.app("b"), .app("d"), .app("c"), .app("a")]])
 
         try check(!LibraryOps.moveTopLevelNode(.app("a"), beforeOrAfter: .app("a"), after: true, in: &library), "self move rejected")
+    }),
+
+    ("library.moveToFlatIndexReordersAcrossPagesAndFolders", {
+        var library = AppLibrary.empty
+        for id in ["a", "b", "c", "d", "e"] { library.apps[id] = makeApp(id) }
+        library.pages = [[.app("a"), .app("b")], [.app("c"), .app("d")]]
+
+        // Moving the first item across pages inserts before the target node, not at a stale index.
+        try check(LibraryOps.moveNodeToFlatIndex(.app("a"), flatIndex: 3, in: &library), "move a before d")
+        try equal(library.pages, [[.app("b")], [.app("c"), .app("a"), .app("d")]], "a inserted before d across pages")
+        try equal(LibraryOps.flattenedNodes(in: library).map(\.node), [.app("b"), .app("c"), .app("a"), .app("d")])
+
+        // Moving backwards to the front.
+        try check(LibraryOps.moveNodeToFlatIndex(.app("d"), flatIndex: 0, in: &library), "move d to front")
+        try equal(LibraryOps.flattenedNodes(in: library).map(\.node), [.app("d"), .app("b"), .app("c"), .app("a")])
+
+        // Dropping on the boundary directly before/after itself is a no-op.
+        try check(!LibraryOps.moveNodeToFlatIndex(.app("d"), flatIndex: 0, in: &library), "before self rejected")
+        try check(!LibraryOps.moveNodeToFlatIndex(.app("d"), flatIndex: 1, in: &library), "after self rejected")
+        try check(!LibraryOps.moveNodeToFlatIndex(.app("a"), flatIndex: 4, in: &library), "end boundary after last item rejected")
+
+        // Appending to the end.
+        try check(LibraryOps.moveNodeToFlatIndex(.app("b"), flatIndex: 99, in: &library), "out-of-range boundary clamps to end")
+        try equal(LibraryOps.flattenedNodes(in: library).map(\.node), [.app("d"), .app("c"), .app("a"), .app("b")])
+
+        // Moving an app out of a folder by flattened boundary.
+        let folderID = UUID()
+        library.folders[folderID] = AppFolder(id: folderID, name: "Tools", appIDs: ["b", "e"])
+        library.pages = [[.app("c"), .folder(folderID), .app("d")]]
+        library.apps["e"] = library.apps["e"] ?? makeApp("e")
+        try check(LibraryOps.moveNodeToFlatIndex(.app("e"), flatIndex: 0, in: &library), "move e out of folder to front")
+        try equal(LibraryOps.flattenedNodes(in: library).map(\.node), [.app("e"), .app("c"), .folder(folderID), .app("d")], "e placed before c, folder kept")
+        try equal(library.folders[folderID]?.appIDs, ["b"])
+
+        // Moving the sole app out of a folder removes the now-empty folder in place.
+        let singleFolder = UUID()
+        library.folders[singleFolder] = AppFolder(id: singleFolder, name: "Solo", appIDs: ["b"])
+        library.pages = [[.app("c"), .folder(singleFolder), .app("d")]]
+        try check(LibraryOps.moveNodeToFlatIndex(.app("b"), flatIndex: 0, in: &library), "move sole app out")
+        try equal(LibraryOps.flattenedNodes(in: library).map(\.node), [.app("b"), .app("c"), .app("d")], "empty folder removed, app at front")
+        try check(library.folders[singleFolder] == nil, "empty folder cleaned up")
+
+        // Reordering a folder node itself.
+        let moveFolder = UUID()
+        library.folders[moveFolder] = AppFolder(id: moveFolder, name: "Move", appIDs: ["b"])
+        library.pages = [[.folder(moveFolder), .app("c"), .app("d")]]
+        try check(LibraryOps.moveNodeToFlatIndex(.folder(moveFolder), flatIndex: 3, in: &library), "move folder to end")
+        try equal(LibraryOps.flattenedNodes(in: library).map(\.node), [.app("c"), .app("d"), .folder(moveFolder)])
+        try check(!LibraryOps.moveNodeToFlatIndex(.app("missing"), flatIndex: 0, in: &library), "unknown app rejected")
+    }),
+
+    ("library.gridDropResolvesInsertFolderAndEndByPointer", {
+        let metrics = LaunchpadGridMetrics.metrics(for: CGSize(width: 468, height: 400))
+        try equal(metrics.columns, 4)
+        let width = CGFloat(4 * LaunchpadGridMetrics.tileWidth + 3 * LaunchpadGridMetrics.columnSpacing)
+        let geometry = LibraryGridGeometry(metrics: metrics, containerWidth: width, verticalInset: 4)
+        try equal(geometry.leadingX, 0)
+        try equal(geometry.tileRect(at: 1).minX, LaunchpadGridMetrics.tileWidth + LaunchpadGridMetrics.columnSpacing)
+
+        var library = AppLibrary.empty
+        for id in ["a", "b", "c", "d", "e"] { library.apps[id] = makeApp(id) }
+        let folderID = UUID()
+        library.folders[folderID] = AppFolder(id: folderID, name: "Tools", appIDs: ["f"])
+        library.apps["f"] = makeApp("f")
+        library.pages = [[.app("a"), .app("b"), .app("c"), .folder(folderID), .app("d"), .app("e")]]
+        let nodes = LibraryOps.flattenedNodes(in: library)
+        // Columns 4, tileWidth 96, spacing 12, row pitch 96, vertical inset 4.
+        let row0MidY = CGFloat(4) + LaunchpadGridMetrics.tileHeight / 2
+        let row1MidY = row0MidY + LaunchpadGridMetrics.tileHeight + LaunchpadGridMetrics.rowSpacing
+        let col1MidX = LaunchpadGridMetrics.tileWidth + LaunchpadGridMetrics.columnSpacing + LaunchpadGridMetrics.tileWidth / 2
+
+        try equal(geometry.insertionIndex(at: CGPoint(x: 102, y: row0MidY), itemCount: nodes.count), 1, "gap between first two tiles inserts at 1")
+        try equal(geometry.insertionIndex(at: CGPoint(x: 5, y: row0MidY), itemCount: nodes.count), 0, "left margin inserts at 0")
+        try equal(geometry.insertionIndex(at: CGPoint(x: 10, y: row1MidY), itemCount: nodes.count), 4, "left side of row 1 inserts at the start of the second row")
+        try equal(geometry.insertionIndex(at: CGPoint(x: col1MidX, y: 300), itemCount: nodes.count), nodes.count, "empty space below the grid appends")
+
+        // Center of an app tile combines into a folder; edges insert before/after.
+        try equal(
+            geometry.resolve(location: CGPoint(x: col1MidX, y: row0MidY), nodes: nodes, dragged: .app(appID: "e", sourceFolder: nil)),
+            .combineWithApp(appID: "b")
+        )
+        let tile1Left = CGFloat(LaunchpadGridMetrics.tileWidth + LaunchpadGridMetrics.columnSpacing) + 4
+        try equal(
+            geometry.resolve(location: CGPoint(x: tile1Left, y: row0MidY), nodes: nodes, dragged: .app(appID: "e", sourceFolder: nil)),
+            .insert(flatIndex: 1),
+            "left edge of b inserts before b"
+        )
+        let tile1Right = CGFloat(LaunchpadGridMetrics.tileWidth + LaunchpadGridMetrics.columnSpacing) + LaunchpadGridMetrics.tileWidth - 4
+        try equal(
+            geometry.resolve(location: CGPoint(x: tile1Right, y: row0MidY), nodes: nodes, dragged: .app(appID: "e", sourceFolder: nil)),
+            .insert(flatIndex: 2),
+            "right edge of b inserts after b"
+        )
+
+        // Folder tile: center adds to the folder; edge reorders; dropping into its own folder is a no-op.
+        let folderMidX = 3 * (LaunchpadGridMetrics.tileWidth + LaunchpadGridMetrics.columnSpacing) + LaunchpadGridMetrics.tileWidth / 2
+        try equal(
+            geometry.resolve(location: CGPoint(x: folderMidX, y: row0MidY), nodes: nodes, dragged: .app(appID: "e", sourceFolder: nil)),
+            .addToFolder(folderID: folderID)
+        )
+        let folderLeft = 3 * (LaunchpadGridMetrics.tileWidth + LaunchpadGridMetrics.columnSpacing) + 4
+        try equal(
+            geometry.resolve(location: CGPoint(x: folderLeft, y: row0MidY), nodes: nodes, dragged: .app(appID: "e", sourceFolder: nil)),
+            .insert(flatIndex: 3)
+        )
+        try equal(
+            geometry.resolve(location: CGPoint(x: folderMidX, y: row0MidY), nodes: nodes, dragged: .app(appID: "f", sourceFolder: folderID)),
+            .none
+        )
+        try equal(
+            geometry.resolve(location: CGPoint(x: col1MidX, y: row0MidY), nodes: nodes, dragged: .app(appID: "b", sourceFolder: nil)),
+            .none,
+            "dropping an app on itself is ignored"
+        )
+
+        // Dragging a folder over an app reorders instead of creating a folder.
+        try equal(
+            geometry.resolve(location: CGPoint(x: col1MidX, y: row0MidY), nodes: nodes, dragged: .folder(folderID: folderID)),
+            .insert(flatIndex: 1)
+        )
+        // Dropping below the last row appends.
+        try equal(
+            geometry.resolve(location: CGPoint(x: col1MidX, y: 300), nodes: nodes, dragged: .app(appID: "e", sourceFolder: nil)),
+            .insert(flatIndex: nodes.count)
+        )
+    }),
+
+    ("library.topPinnedAppsReorderPersistAndNormalize", {
+        var library = AppLibrary.empty
+        for id in ["a", "b", "c", "hidden"] { library.apps[id] = makeApp(id) }
+        library.hidden = ["hidden"]
+        library.pages = [[.app("a"), .app("b"), .app("c")]]
+
+        try check(LibraryOps.pinTopApp("a", in: &library), "pin a")
+        try check(!LibraryOps.pinTopApp("a", in: &library), "duplicate top pin ignored")
+        try check(LibraryOps.pinTopApp("b", in: &library), "pin b")
+        try check(!LibraryOps.pinTopApp("hidden", in: &library), "hidden app rejected from top pins")
+        try check(!LibraryOps.pinTopApp("missing", in: &library), "missing app rejected from top pins")
+        try equal(library.pinnedTopApps, ["a", "b"])
+
+        try check(LibraryOps.insertTopApp("c", at: 0, in: &library), "insert c at front")
+        try equal(library.pinnedTopApps, ["c", "a", "b"])
+        try check(LibraryOps.insertTopApp("b", at: 0, in: &library), "move already-pinned b to front")
+        try equal(library.pinnedTopApps, ["b", "c", "a"])
+        try check(LibraryOps.insertTopApp("c", at: 99, in: &library), "out-of-range insertion appends")
+        try equal(library.pinnedTopApps, ["b", "a", "c"])
+        try check(LibraryOps.moveTopApp(from: 2, to: 0, in: &library), "move top pin to front slot")
+        try equal(library.pinnedTopApps, ["c", "b", "a"])
+        try check(!LibraryOps.moveTopApp(from: 1, to: 1, in: &library), "self move rejected")
+        try check(!LibraryOps.moveTopApp(from: 0, to: 9, in: &library), "out-of-range move rejected")
+        try check(LibraryOps.unpinTopApp("b", in: &library), "unpin b")
+        try equal(library.pinnedTopApps, ["c", "a"])
+        try check(!LibraryOps.unpinTopApp("b", in: &library), "unpinning absent app is a no-op")
+
+        // normalize removes duplicates/missing/hidden entries while preserving order.
+        library.pinnedTopApps = ["a", "missing", "c", "a", "hidden"]
+        LibraryOps.normalize(&library)
+        try equal(library.pinnedTopApps, ["a", "c"])
+        LibraryOps.removeApp("c", from: &library)
+        try equal(library.pinnedTopApps, ["a"], "removing an app clears its top pin")
+
+        library.pinnedTopApps = ["a", "b"]
+        let encoded = try JSONEncoder().encode(library)
+        let decoded = try JSONDecoder().decode(AppLibrary.self, from: encoded)
+        try equal(decoded.pinnedTopApps, ["a", "b"], "top pins persist in library JSON")
+        let legacy = "{\"apps\":{},\"folders\":{},\"pages\":[[]],\"hidden\":[]}"
+        let legacyDecoded = try JSONDecoder().decode(AppLibrary.self, from: Data(legacy.utf8))
+        try equal(legacyDecoded.pinnedTopApps, [], "legacy config defaults to no top pins")
     }),
 
     ("library.normalizeDropsDuplicatesEmptyFoldersAndAppendsOrphans", {
@@ -572,6 +983,40 @@ let tests: [(String, () throws -> Void)] = [
 
         let off = NativeDockPrefs(autohide: false, orientation: .bottom, tilesize: 47, magnification: false, largesize: 80)
         try check(!NativeDockReveal.shouldReveal(pointer: CGPoint(x: 900, y: 1), screen: primary, prefs: off), "non-auto-hide Dock has no reveal state")
+    }),
+
+    ("geometry.nativeDockRevealPolicyWaitsForRealObservation", {
+        // Pointer at the edge while the real Dock is still hidden must not move LaunchDock up.
+        try equal(NativeDockRevealPolicy.resolve(observed: false, currentRevealed: false, atEdge: true, pointerInBand: true), false)
+        try equal(NativeDockRevealPolicy.resolve(observed: false, currentRevealed: false, atEdge: true, pointerInBand: false), false)
+        // The real Dock appearing is what starts the reservation.
+        try equal(NativeDockRevealPolicy.resolve(observed: true, currentRevealed: false, atEdge: true, pointerInBand: false), true)
+        // The real Dock hiding releases it immediately.
+        try equal(NativeDockRevealPolicy.resolve(observed: false, currentRevealed: true, atEdge: false, pointerInBand: false), false)
+        // No observation available: never reveal from pointer contact alone.
+        try equal(NativeDockRevealPolicy.resolve(observed: nil, currentRevealed: false, atEdge: true, pointerInBand: true), false)
+        // Already confirmed revealed + observation lost: hold inside the band, release after leaving.
+        try equal(NativeDockRevealPolicy.resolve(observed: nil, currentRevealed: true, atEdge: false, pointerInBand: true), true)
+        try equal(NativeDockRevealPolicy.resolve(observed: nil, currentRevealed: true, atEdge: false, pointerInBand: false), nil)
+    }),
+
+    ("geometry.nativeDockWindowProbeUsesRealOnscreenState", {
+        let primary = ScreenGeometry(uuid: "p", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 0, width: 1800, height: 1129), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        let dockPID: Int32 = 418
+        let rect = CGRect(x: 0, y: 0, width: 1800, height: 1169)
+        let hidden = WindowSnapshot(ownerPID: dockPID, ownerName: "Dock", layer: 20, bounds: rect, isOnscreen: false)
+        let shown = WindowSnapshot(ownerPID: dockPID, ownerName: "Dock", layer: 20, bounds: rect, isOnscreen: true)
+        try equal(NativeDockWindowProbe.revealed(windows: [hidden], dockPID: dockPID, screen: primary), false, "hidden auto-hide Dock window is off-screen")
+        try equal(NativeDockWindowProbe.revealed(windows: [shown], dockPID: dockPID, screen: primary), true, "revealed Dock window is on-screen")
+        try equal(NativeDockWindowProbe.revealed(windows: [hidden, shown], dockPID: dockPID, screen: primary), true, "any on-screen Dock bar counts")
+
+        let wrongLayer = WindowSnapshot(ownerPID: dockPID, ownerName: "Dock", layer: 3, bounds: rect, isOnscreen: true)
+        try equal(NativeDockWindowProbe.revealed(windows: [wrongLayer], dockPID: dockPID, screen: primary), nil, "non-Dock-window layer is ignored")
+        let otherApp = WindowSnapshot(ownerPID: 123, ownerName: "LaunchDock", layer: 20, bounds: rect, isOnscreen: true)
+        try equal(NativeDockWindowProbe.revealed(windows: [otherApp], dockPID: dockPID, screen: primary), nil, "other processes are ignored")
+        let externalDock = WindowSnapshot(ownerPID: dockPID, ownerName: "Dock", layer: 20, bounds: CGRect(x: -437, y: -1440, width: 2560, height: 1440), isOnscreen: true)
+        try equal(NativeDockWindowProbe.revealed(windows: [externalDock], dockPID: dockPID, screen: primary), nil, "Dock window on another display is not evidence for this screen")
+        try equal(NativeDockWindowProbe.revealed(windows: [shown], dockPID: nil, screen: primary), nil, "missing Dock PID yields unknown")
     }),
 
     ("geometry.layoutLeftEdgeAndNativeDockOffset", {
@@ -832,6 +1277,74 @@ let tests: [(String, () throws -> Void)] = [
         try equal(sepMetrics.length, 64, "empty/small dock never collapses below 64pt")
     }),
 
+    ("geometry.customStripHeightAndPanelSizeApplyPerDock", {
+        let primary = ScreenGeometry(uuid: "p", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        let tall = DockConfig(edge: .left, appearance: DockAppearance(iconSize: 48, stripHeight: 112, panelWidth: 680))
+        let tallLayout = DockLayoutCalculator.layout(screen: primary, dock: tall, nativeFootprint: nil)
+        try equal(tallLayout.stripThickness, 112, "custom strip height drives the collapsed strip thickness")
+        try equal(tallLayout.stripFrame.width, 112, "left/right strip height is its width")
+        try equal(tallLayout.stripFrame.height, 72, "strip length still hugs pinned content")
+        try equal(tallLayout.panelFrame, CGRect(x: 0, y: 67, width: 680, height: 1062), "custom panel width applies on vertical edges")
+        let band = SpaceReservationBuilder.band(edge: .left, layout: tallLayout)
+        try equal(band.boundary, 112, "reserved edge band follows a taller strip")
+
+        let bottomDock = DockConfig(edge: .bottom, appearance: DockAppearance(iconSize: 48, stripHeight: 112, panelHeight: 520))
+        let bottomLayout = DockLayoutCalculator.layout(screen: primary, dock: bottomDock, nativeFootprint: nil)
+        try equal(bottomLayout.stripFrame, CGRect(x: 864, y: 67, width: 72, height: 112), "bottom/top strip height is its height")
+        try equal(bottomLayout.panelFrame, CGRect(x: 0, y: 67, width: 1800, height: 520), "custom panel height applies on horizontal edges")
+
+        // Content still wins over a request that is too short for the icons or labels.
+        let cramped = DockConfig(edge: .left, appearance: DockAppearance(iconSize: 72, stripHeight: 64))
+        try equal(DockStripCalculator.metrics(for: cramped).thickness, 100, "icon size 72 + 28 padding grows a too-short strip")
+        let labeled = DockConfig(edge: .left, pinned: [.app("a")], appearance: DockAppearance(iconSize: 48, showLabels: true, stripHeight: 64))
+        try equal(DockStripCalculator.metrics(for: labeled).thickness, 116, "label width keeps its required strip thickness")
+
+        // Explicit panel sizes are honored (no hard 55% cap) but clamped to the usable work area.
+        let wideOpen = DockConfig(edge: .bottom, appearance: DockAppearance(panelHeight: 900))
+        let bottomOpen = DockLayoutCalculator.layout(screen: primary, dock: wideOpen, nativeFootprint: nil)
+        try equal(bottomOpen.panelFrame.height, 900, "explicit panel height above the old 440/55% cap applies when it fits")
+        let narrowScreen = ScreenGeometry(uuid: "n", name: "N", frame: CGRect(x: 0, y: 0, width: 500, height: 800), visibleFrame: CGRect(x: 0, y: 0, width: 500, height: 800), safeAreaTop: 0, isBuiltin: false, isPrimary: false, cgFrame: CGRect(x: 0, y: 0, width: 500, height: 800))
+        let hugePanel = DockConfig(edge: .left, appearance: DockAppearance(panelWidth: 900))
+        let narrowLayout = DockLayoutCalculator.layout(screen: narrowScreen, dock: hugePanel, nativeFootprint: nil)
+        try equal(narrowLayout.panelFrame.width, 480, "panel width never exceeds work width minus the 20pt margin")
+    }),
+
+    ("geometry.mirroredMinimizedWindowsExtendStripOnEveryEdge", {
+        let primary = ScreenGeometry(uuid: "p", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        let base = DockStripCalculator.metrics(edge: .left, iconSize: 48, spacing: 10, showLabels: false, pinned: [.launcher])
+        let none = DockStripCalculator.metrics(edge: .left, iconSize: 48, spacing: 10, showLabels: false, pinned: [.launcher], mirroredWindowCount: 0)
+        try equal(none, base, "zero mirrored windows leaves metrics unchanged")
+
+        // Vertical: launcher 48 + divider 16 + title tile (48 + 4 + 13 = 65) + 2 gaps 20 + padding 24 = 173pt;
+        // thickness: icon + 18pt label width = 66 + 24 padding + 4 breathing = 94pt.
+        let one = DockStripCalculator.metrics(edge: .left, iconSize: 48, spacing: 10, showLabels: false, pinned: [.launcher], mirroredWindowCount: 1)
+        try equal(one.length, 173, "one mirrored window adds a divider and a titled tile along a vertical strip")
+        try equal(one.thickness, 94, "titled tile widens a vertical strip like a folder label")
+
+        // Two windows: 4 segments (launcher, divider, 2 tiles) -> 3 gaps = 30; 48+16+65+65+30+24 = 248.
+        let two = DockStripCalculator.metrics(edge: .left, iconSize: 48, spacing: 10, showLabels: false, pinned: [.launcher], mirroredWindowCount: 2)
+        try equal(two.length, 248)
+
+        // No divider without pinned items: 65 + 24 = 89pt.
+        let mirrorsOnly = DockStripCalculator.metrics(edge: .left, iconSize: 48, spacing: 10, showLabels: false, pinned: [], mirroredWindowCount: 1)
+        try equal(mirrorsOnly.length, 89, "no divider when there are no pinned items")
+
+        // Horizontal bottom: 48 + 16 + tile width 66 + 2 gaps 20 + 24 = 174pt; thickness 65 + 24 + 4 = 93pt.
+        let bottom = DockStripCalculator.metrics(edge: .bottom, iconSize: 48, spacing: 10, showLabels: false, pinned: [.launcher], mirroredWindowCount: 1)
+        try equal(bottom.length, 174)
+        try equal(bottom.thickness, 93)
+
+        let dock = DockConfig(
+            edge: .left,
+            pinned: [.launcher],
+            appearance: DockAppearance(iconSize: 48, spacing: 10, showLabels: false, edgeMargin: 0),
+            behavior: DockBehavior(showMinimizedWindows: true)
+        )
+        let layout = DockLayoutCalculator.layout(screen: primary, dock: dock, nativeFootprint: nil, mirroredWindowCount: 1)
+        try equal(layout.stripFrame.height, 173, "DockCoordinator path carries mirrored windows into the strip frame")
+        try equal(layout.stripFrame.width, 94)
+    }),
+
     ("geometry.dockConfigOverloadMatchesPinnedContent", {
         let primary = ScreenGeometry(uuid: "p", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
         let pins: [PinnedItem] = [.launcher] + (0..<8).map { .app("app.\($0)") }
@@ -982,6 +1495,47 @@ let tests: [(String, () throws -> Void)] = [
         try equal(FullscreenHeuristic.fullscreenDisplayUUIDs(windows: [maximized], displays: [primary], ownPID: 100), [], "maximized window stops above Dock")
     }),
 
+    ("fullscreenHeuristic.zoomedFillWindowIsVetoedByGreenButtonSignal", {
+        let primary = ScreenGeometry(uuid: "primary", name: "Built-in", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 0, width: 1800, height: 1129), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        // With the native Dock auto-hidden, a double-click fill/zoom window reaches the bottom edge
+        // and geometry alone matches full screen (the reported bug).
+        let zoomed = WindowSnapshot(ownerPID: 901, ownerName: "Dia", layer: 0, bounds: CGRect(x: 0, y: 40, width: 1800, height: 1129), isOnscreen: true)
+        try equal(FullscreenHeuristic.fullscreenDisplayUUIDs(windows: [zoomed], displays: [primary], ownPID: 100), ["primary"], "geometry alone cannot tell fill from fullscreen")
+
+        // AX says the green button is still in its normal (non-fullscreen) state -> veto.
+        let zoomVerdict = FullscreenWindowVerdict(ownerPID: 901, bounds: CGRect(x: 0, y: 40, width: 1800, height: 1129), nativeFullscreen: false)
+        let vetoed = FullscreenHeuristic.verifyingNativeFullscreen(windows: [zoomed], verdicts: [zoomVerdict])
+        try check(vetoed.isEmpty, "zoomed/filled window is dropped")
+        try equal(FullscreenHeuristic.fullscreenDisplayUUIDs(windows: vetoed, displays: [primary], ownPID: 100), [], "zoomed/filled window no longer hides LaunchDock")
+
+        // Native full-screen Space: AX says true -> retained and still marks fullscreen.
+        let native = WindowSnapshot(ownerPID: 901, ownerName: "Dia", layer: 0, bounds: CGRect(x: 0, y: 39, width: 1800, height: 1130), isOnscreen: true)
+        let nativeVerdict = FullscreenWindowVerdict(ownerPID: 901, bounds: CGRect(x: 0, y: 39, width: 1800, height: 1130), nativeFullscreen: true)
+        let keptNative = FullscreenHeuristic.verifyingNativeFullscreen(windows: [native], verdicts: [nativeVerdict])
+        try equal(keptNative, [native], "native fullscreen window stays")
+        try equal(FullscreenHeuristic.fullscreenDisplayUUIDs(windows: keptNative, displays: [primary], ownPID: 100), ["primary"])
+
+        // Unknown verdict, mismatched frame, or other PID never vetoes (geometry fallback remains).
+        let unknownVerdict = FullscreenWindowVerdict(ownerPID: 901, bounds: zoomed.bounds, nativeFullscreen: nil)
+        try equal(FullscreenHeuristic.verifyingNativeFullscreen(windows: [zoomed], verdicts: [unknownVerdict]), [zoomed], "unknown verdict keeps geometry fallback")
+        let otherFrameVerdict = FullscreenWindowVerdict(ownerPID: 901, bounds: CGRect(x: 0, y: 0, width: 600, height: 400), nativeFullscreen: false)
+        try equal(FullscreenHeuristic.verifyingNativeFullscreen(windows: [zoomed], verdicts: [otherFrameVerdict]), [zoomed], "frame mismatch does not veto")
+        let otherPidVerdict = FullscreenWindowVerdict(ownerPID: 902, bounds: zoomed.bounds, nativeFullscreen: false)
+        try equal(FullscreenHeuristic.verifyingNativeFullscreen(windows: [zoomed], verdicts: [otherPidVerdict]), [zoomed], "other process does not veto")
+        let mixed = FullscreenHeuristic.verifyingNativeFullscreen(windows: [zoomed], verdicts: [
+            zoomVerdict,
+            FullscreenWindowVerdict(ownerPID: 901, bounds: zoomed.bounds, nativeFullscreen: true)
+        ])
+        try equal(mixed, [zoomed], "mixed evidence keeps the window conservatively")
+    }),
+
+    ("fullscreenHeuristic.greenButtonSubroleSignal", {
+        try check(FullscreenButtonSignal.isNativeFullscreen(subrole: "AXZoomButton") == true, "AXZoomButton subrole means native full screen")
+        try check(FullscreenButtonSignal.isNativeFullscreen(subrole: "AXFullScreenButton") == false, "AXFullScreenButton subrole means not full screen (normal or zoomed/filled)")
+        try check(FullscreenButtonSignal.isNativeFullscreen(subrole: nil) == nil, "missing subrole stays undetermined")
+        try check(FullscreenButtonSignal.isNativeFullscreen(subrole: "AXMinimizeButton") == nil, "unexpected subrole stays undetermined")
+    }),
+
     ("fullscreenHeuristic.filtersOwnDockAndPartialWindows", {
         let primary = ScreenGeometry(uuid: "primary", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
         let cases: [(String, WindowSnapshot)] = [
@@ -1049,10 +1603,10 @@ let tests: [(String, () throws -> Void)] = [
         makeAppBundle(in: root, name: "Hidden Helper", bundleID: "com.example.helper", background: true)
         makeAppBundle(in: root, vendor: "Vendor", name: "Beta", bundleID: "com.example.beta")
         makeAppBundle(in: root, vendor: "Vendor", name: "Nested", bundleID: "com.example.alpha") // duplicate bundle id
-        let apps = AppScanner(roots: [root]).scan()
+        let apps = AppScanner(roots: [root], systemBundles: []).scan()
         try equal(apps.map(\.bundleID), ["com.example.alpha", "com.example.beta"])
         try equal(apps.first { $0.bundleID == "com.example.alpha" }?.name, "Alpha")
-        let withBackground = AppScanner(roots: [root], includeBackgroundApps: true).scan()
+        let withBackground = AppScanner(roots: [root], systemBundles: [], includeBackgroundApps: true).scan()
         try check(withBackground.contains { $0.bundleID == "com.example.helper" }, "includeBackgroundApps exposes LSUIElement bundles")
     }),
 
@@ -1062,13 +1616,13 @@ let tests: [(String, () throws -> Void)] = [
         makeAppBundle(in: root, name: "Alpha", bundleID: "com.example.alpha")
         makeAppBundle(in: root, name: "LaunchDock", bundleID: "com.launchdock.app", background: true)
 
-        let normalOnly = AppScanner(roots: [root]).scan()
+        let normalOnly = AppScanner(roots: [root], systemBundles: []).scan()
         try equal(normalOnly.map(\.bundleID), ["com.example.alpha"], "default scan hides LSUIElement apps")
         let launchDockPath = root.appendingPathComponent("LaunchDock.app").path
         try check(AppScanner.isBackgroundApp(atPath: launchDockPath), "helper detects LSUIElement bundle")
         try check(!AppScanner.isBackgroundApp(atPath: root.appendingPathComponent("Alpha.app").path), "helper ignores regular bundle")
 
-        let withBackground = AppScanner(roots: [root], includeBackgroundApps: true).scan()
+        let withBackground = AppScanner(roots: [root], systemBundles: [], includeBackgroundApps: true).scan()
         var library = AppLibrary.empty
         LibraryOps.merge(scanned: withBackground, into: &library)
         let hits = LibrarySearch.search(library: library, query: "launch")
@@ -1087,10 +1641,127 @@ let tests: [(String, () throws -> Void)] = [
 
         // A bundle that is actually gone from disk stays behind as missing.
         try FileManager.default.removeItem(at: root.appendingPathComponent("Alpha.app"))
-        let goneScan = AppScanner(roots: [root]).scan()
+        let goneScan = AppScanner(roots: [root], systemBundles: []).scan()
         LibraryOps.merge(scanned: goneScan, into: &library)
         try equal(LibraryOps.removeBackgroundAppsFromLibrary(&library), [], "truly missing app is not mistaken for background")
         try check(library.apps["com.example.alpha"]?.isMissing == true, "deleted app still marked missing")
+    }),
+
+    ("scanner.appNamesFollowSelectedLanguage", {
+        let root = tempDirectory("scanner-localized")
+        defer { try? FileManager.default.removeItem(at: root) }
+        makeAppBundle(in: root, name: "Books", bundleID: "com.example.books", localizations: [
+            "zh-Hans": ["CFBundleDisplayName": "图书", "CFBundleName": "图书"],
+            "zh-Hant": ["CFBundleDisplayName": "書籍", "CFBundleName": "書籍"]
+        ])
+        makeAppBundle(in: root, name: "Calendar", bundleID: "com.example.calendar", loctable: [
+            "zh_CN": ["CFBundleDisplayName": "日历", "CFBundleName": "日历"],
+            "en": ["CFBundleDisplayName": "Calendar", "CFBundleName": "Calendar"]
+        ])
+        makeAppBundle(in: root, name: "Doubao", bundleID: "com.example.doubao", localizations: [
+            "zh_CN": ["CFBundleDisplayName": "豆包", "CFBundleName": "豆包"]
+        ])
+        makeAppBundle(in: root, name: "Plain", bundleID: "com.example.plain")
+
+        let english = AppScanner(roots: [root], systemBundles: [], language: .english).scan()
+        let englishNames = Dictionary(uniqueKeysWithValues: english.map { ($0.bundleID, $0.name) })
+        try equal(englishNames["com.example.books"], "Books")
+        try equal(englishNames["com.example.calendar"], "Calendar")
+        try equal(englishNames["com.example.doubao"], "Doubao", "app without English localization keeps base name")
+        try equal(englishNames["com.example.plain"], "Plain")
+
+        let chinese = AppScanner(roots: [root], systemBundles: [], language: .simplifiedChinese).scan()
+        let chineseNames = Dictionary(uniqueKeysWithValues: chinese.map { ($0.bundleID, $0.name) })
+        try equal(chineseNames["com.example.books"], "图书", "zh-Hans InfoPlist.strings wins over zh-Hant")
+        try equal(chineseNames["com.example.calendar"], "日历", "InfoPlist.loctable zh_CN entry is used")
+        try equal(chineseNames["com.example.doubao"], "豆包", "zh_CN InfoPlist.strings alias is used")
+        try equal(chineseNames["com.example.plain"], "Plain", "unlocalized app keeps base name")
+
+        var library = AppLibrary.empty
+        LibraryOps.merge(scanned: english, into: &library)
+        try equal(AppDisplayName.updateLibraryNames(&library, language: .simplifiedChinese), 3)
+        try equal(library.apps["com.example.books"]?.name, "图书")
+        try equal(LibrarySearch.search(library: library, query: "图书").map(\.appID), ["com.example.books"], "search matches localized name")
+        try equal(AppDisplayName.updateLibraryNames(&library, language: .english), 3, "switching back restores base names")
+        try equal(library.apps["com.example.doubao"]?.name, "Doubao")
+        try equal(library.apps["com.example.calendar"]?.name, "Calendar")
+    }),
+
+    ("scanner.systemBundlesCoverFinderOutsideRoots", {
+        let root = tempDirectory("scanner-system-root")
+        let coreServices = tempDirectory("scanner-system-coreservices")
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: coreServices)
+        }
+        makeAppBundle(in: root, name: "Alpha", bundleID: "com.example.alpha")
+        makeAppBundle(in: coreServices, name: "Finder", bundleID: "com.apple.finder", loctable: [
+            "zh_CN": ["CFBundleDisplayName": "访达", "CFBundleName": "访达"],
+            "en": ["CFBundleDisplayName": "Finder", "CFBundleName": "Finder"]
+        ])
+        let finderURL = coreServices.appendingPathComponent("Finder.app", isDirectory: true)
+
+        // Regular roots alone never see Finder: it lives in CoreServices, outside every scanned root.
+        let rootsOnly = AppScanner(roots: [root], systemBundles: [], language: .simplifiedChinese).scan()
+        try check(!rootsOnly.contains { $0.bundleID == SystemApps.finderBundleID }, "Finder is not under a regular scan root")
+
+        let chinese = AppScanner(roots: [root], systemBundles: [finderURL], language: .simplifiedChinese).scan()
+        try equal(Set(chinese.map(\.bundleID)), Set([SystemApps.finderBundleID, "com.example.alpha"]))
+        try check(
+            chinese.contains { $0.bundleID == SystemApps.finderBundleID && $0.name == "访达" && $0.path == finderURL.path },
+            "system bundle is scanned with its localized display name"
+        )
+
+        let english = AppScanner(roots: [root], systemBundles: [finderURL], language: .english).scan()
+        try equal(english.first { $0.bundleID == SystemApps.finderBundleID }?.name, "Finder")
+
+        // A copy inside a scanned root must not duplicate the explicit system entry.
+        makeAppBundle(in: root, name: "Finder Copy", bundleID: SystemApps.finderBundleID)
+        let deduped = AppScanner(roots: [root], systemBundles: [finderURL], language: .english).scan()
+        try equal(deduped.filter { $0.bundleID == SystemApps.finderBundleID }.count, 1)
+
+        // Production wiring points at Finder's real CoreServices bundle.
+        try equal(AppScanner.defaultSystemBundles, [SystemApps.finderBundleURL])
+        try equal(SystemApps.finderBundleURL.path, "/System/Library/CoreServices/Finder.app")
+    }),
+
+    ("library.finderJoinsPagesSearchAndDockAsOrdinaryApp", {
+        let scanned = [
+            ScannedApp(bundleID: SystemApps.finderBundleID, name: "访达", path: SystemApps.finderPath, isSystem: true),
+            ScannedApp(bundleID: "com.example.alpha", name: "Alpha", path: "/Applications/Alpha.app", isSystem: false)
+        ]
+        var library = AppLibrary.empty
+        LibraryOps.merge(scanned: scanned, into: &library)
+        try equal(library.apps[SystemApps.finderBundleID]?.name, "访达")
+        try check(library.pages.flatMap { $0 }.contains(.app(SystemApps.finderBundleID)), "Finder is a regular page tile")
+        try equal(LibrarySearch.search(library: library, query: "访达").map(\.appID), [SystemApps.finderBundleID])
+        try equal(LibrarySearch.search(library: library, query: "finder").map(\.appID), [SystemApps.finderBundleID], "bundle ID stays searchable in English")
+
+        // Pinned Finder is normalized, reordered, and unpinned like any other app (no fixed prefix).
+        var doc = ConfigDocument(library: library)
+        doc.displays["d"] = DisplayProfile(displayUUID: "d", docks: [
+            DockConfig(edge: .bottom, pinned: [.app(SystemApps.finderBundleID), .app("com.example.alpha")])
+        ])
+        let normalized = ConfigValidator.normalized(doc)
+        try equal(normalized.displays["d"]?.docks.first?.pinned, [.app(SystemApps.finderBundleID), .app("com.example.alpha")])
+        var pins = normalized.displays["d"]?.docks.first?.pinned ?? []
+        try check(PinnedReorder.move(&pins, from: 0, to: 1), "Finder reorders like an ordinary pinned app")
+        try equal(pins, [.app("com.example.alpha"), .app(SystemApps.finderBundleID)])
+
+        var unpinned = ConfigDocument(library: library)
+        unpinned.displays["d"] = DisplayProfile(displayUUID: "d", docks: [DockConfig(edge: .bottom, pinned: [.launcher])])
+        let normalizedUnpinned = ConfigValidator.normalized(unpinned)
+        try check(!(normalizedUnpinned.displays["d"]?.docks.first?.pinned.contains(.app(SystemApps.finderBundleID)) ?? true), "Finder is not forced back into the dock")
+        try check(normalizedUnpinned.library.pages.flatMap { $0 }.contains(.app(SystemApps.finderBundleID)), "unpinned Finder stays in the library")
+    }),
+
+    ("systemApps.finderActivationAndMenuRules", {
+        try check(SystemApps.isFinder("com.apple.finder"), "Finder bundle ID recognized")
+        try check(!SystemApps.isFinder("com.example.alpha"), "other bundle IDs are not Finder")
+        try check(SystemApps.requiresReopen("com.apple.finder"), "Finder clicks route through LaunchServices reopen")
+        try check(!SystemApps.requiresReopen("com.example.alpha"), "ordinary apps keep plain activation")
+        try check(!SystemApps.supportsHideQuit("com.apple.finder"), "Finder cannot be hidden or quit")
+        try check(SystemApps.supportsHideQuit("com.example.alpha"), "ordinary apps keep hide and quit")
     }),
 
     // MARK: Launchpad importer
@@ -1931,6 +2602,8 @@ let tests: [(String, () throws -> Void)] = [
         try equal(ConfigStoreError.replaceFailed("x").errorDescription, "Failed to save configuration: x")
         try equal(LaunchpadImportError.emptyLayout.errorDescription, "The legacy Launchpad database contains no importable pages")
         try equal(LaunchpadImportError.unreadable("bad").errorDescription, "Could not read the legacy Launchpad database: bad")
+        try equal(L10n.t(.contextPinToTop), "Pin to Top")
+        try equal(L10n.t(.contextUnpinTop), "Unpin from Top")
 
         var englishLibrary = AppLibrary.empty
         englishLibrary.apps["a"] = makeApp("a")
@@ -1948,6 +2621,8 @@ let tests: [(String, () throws -> Void)] = [
         try equal(ConfigStoreError.replaceFailed("x").errorDescription, "配置写入失败：x")
         try equal(LaunchpadImportError.emptyLayout.errorDescription, "旧 Launchpad 数据库里没有可导入的页面")
         try equal(LaunchpadImportError.unreadable("bad").errorDescription, "无法读取旧 Launchpad 数据库：bad")
+        try equal(L10n.t(.contextPinToTop), "置顶")
+        try equal(L10n.t(.contextUnpinTop), "取消置顶")
 
         var chineseLibrary = AppLibrary.empty
         chineseLibrary.apps["a"] = makeApp("a")

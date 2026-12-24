@@ -60,7 +60,7 @@
 
 ### 1.2 v1 做
 
-全局应用库（扫描 + 文件夹/分页）、旧 Launchpad 布局导入、每屏固定不同 App/文件夹、每屏多个 Dock（每边最多一个）、从所在边展开贴边面板、拖拽整理、搜索过滤、运行中指示、最小化/恢复（辅助功能）、角标（辅助功能，实验开关）、全屏隐藏 + 边缘浮现、与原生 Dock 共存并避让 Dock 带（任何边不侵入；同边时 LaunchDock 在原生 Dock 靠屏幕中心一侧，间距 8pt；1 秒内跟随 Dock 尺寸/位置变化整体退开；全屏 Space 恢复整屏高度）、窗口避让（辅助功能，可选：在桌面 Space 为每个 Dock 预留整条边带，其他应用的常规窗口缩放/拖动/最大化进入边带时被推回带外）、可选深度隐藏原生 Dock、全局热键、开机启动、菜单栏与设置。
+全局应用库（扫描 + 文件夹/分页）、旧 Launchpad 布局导入、每屏固定不同 App/文件夹、每屏多个 Dock（每边最多一个）、从所在边展开贴边面板、拖拽整理、搜索过滤、运行中指示、最小化/恢复（辅助功能）、镜像原生最小化窗口（辅助功能，逐 Dock 开关）、角标（辅助功能，实验开关）、全屏隐藏 + 边缘浮现、与原生 Dock 共存并避让 Dock 带（任何边不侵入；同边时 LaunchDock 在原生 Dock 靠屏幕中心一侧，间距 8pt；1 秒内跟随 Dock 尺寸/位置变化整体退开；全屏 Space 恢复整屏高度）、窗口避让（辅助功能，可选：在桌面 Space 为每个 Dock 预留整条边带，其他应用的常规窗口缩放/拖动/最大化进入边带时被推回带外）、可选深度隐藏原生 Dock、全局热键、开机启动、菜单栏与设置。
 
 ### 1.3 v1 不做
 
@@ -73,8 +73,9 @@
 | 窗口预览 | 不做，永不请求录屏权限 |
 | 辅助功能权限 | 按需申请；启动器核心零权限；拒绝时优雅降级 |
 | 原生 Dock 同边 | 允许同时出现；LaunchDock 位于原生 Dock 靠屏幕中心一侧，间距 8pt；底边在上、顶边在下、左边在右、右边在左 |
-| 原生 Dock 自动隐藏且同边 | 始终预留估算厚度，不依赖能否检测到弹出时机；另在设置中提供"离边距离"可调 |
+| 原生 Dock 自动隐藏且同边 | 隐藏时不预留（贴边）；观测到原生 Dock 真正显示（Dock 条窗口 `isOnscreen=true`）后才上移并预留估算厚度；观测不可用时保持上次确认状态、不凭指针接触预判；另在设置中提供"离边距离"可调 |
 | 运行中 App 点击行为 | 采用系统 Dock 行为：点击前台 App 最小化其窗口，再点恢复 |
+| 镜像最小化窗口 | 只做镜像，不改最小化落点（公开 API 无法改别人的黄键去向）：窗口仍最小化到原生 Dock；`showMinimizedWindows` 按 Dock 独立开关（默认关闭，需辅助功能），开启的 Dock 在常驻项后显示「App 图标 + 窗口标题」镜像项，点击恢复该窗口并激活其应用；无实时缩略图（不请求录屏） |
 | 角标 | 保留在 v1，作为默认关闭的实验开关 |
 | 数据 | 全局唯一应用库；每屏可固定不同 App 与文件夹；复制 Dock 只复制配置 |
 | 形态 | 每屏允许多个 Dock，每边最多一个（每屏最多 4 个） |
@@ -313,27 +314,32 @@ stateDiagram-v2
 - 判定方法（仅公开 API）：
   1. `NSScreen.visibleFrame` 与 `frame` 的差值 → 该屏被系统 Dock / 菜单栏占用的边距（原生 Dock **常显**时精确）。
   2. `UserDefaults.standard.persistentDomain(forName: "com.apple.dock")` 读取 `autohide`、`orientation`、`tilesize` → 估算自动隐藏时的厚度与所在边。
-- 策略【已定】：同屏同边时**始终预留**原生 Dock 厚度，不依赖能否检测到弹出时机。
+- 策略【已定，2026-12-24 更新】：同屏同边时按「观测到的原生 Dock 真实显隐」预留厚度，不凭指针接触预判。
   - 常显：厚度取 `visibleFrame` 精确值。
-  - 自动隐藏：厚度取估算值（由 `tilesize` 等偏好推算）；原生 Dock 隐藏期间，LaunchDock 与屏幕边缘之间会留出这段空隙。
-  - 实际偏移 = 原生 Dock 厚度 + 8pt 间距 + 该 Dock 的"离边距离"设置（【提议】默认 0pt，范围 0–40pt）。
+  - 自动隐藏：`NativeDockMonitor` 用公开窗口列表 `CGWindowListCopyWindowInfo([.optionAll])` 查找 Dock 进程（`com.apple.dock`）的 layer-20 全屏条窗口，以 `kCGWindowIsOnscreen` 为准：隐藏时该标志为 `false`（Dock 条窗口仍在列表中），原生 Dock 真正开始弹出（指针触底边后约 300ms）才翻 `true`。只有翻 `true` 后 LaunchDock 才上移并预留估算厚度（`tilesize + 20`，开启放大时再加一半放大增量）；原生 Dock 滑出隐藏后标志回 `false`，LaunchDock 收回。
+  - 纯逻辑：`NativeDockWindowProbe.revealed(windows:dockPID:screen:)` 判定真实可见；`NativeDockRevealPolicy.resolve(observed:currentRevealed:atEdge:pointerInBand:)` 规定：观测可用时以观测为准；观测不可用时**不凭指针触边触发上移**（保持隐藏），已确认显示的状态仅在指针停留边带内维持、离开后经 0.35s 宽限释放。
+  - 实测（macOS 27.2.1，Dock pid 51812 探针）：隐藏时 `onscreen=false`；指针移到内置屏底边后 150ms 仍为 `false`，300ms 变 `true`（Dock AXList y 1169→1121→1098），指针离开约 400ms 后回 `false`。Dock 进程重启后隐藏/显示时 `isOnscreen` 仍随真实显隐翻转。
+  - 实际偏移 = 原生 Dock 厚度 + 8pt 间距 + 该 Dock 的"离边距离"设置（默认 0pt，范围 0–40pt）。
 - 限制（必须写进 UI 与文档）：
-  - 自动隐藏时 `visibleFrame` 不反映 Dock 何时弹出，公开 API 无法得知原生 Dock 此刻是否可见，因此只能预留。
+  - 只对主屏（现有单 Dock 让位范围）做观测；跨屏自动隐藏 Dock 仍按既有几何处理。
+  - 指针靠近/触到边缘但原生 Dock 没有真正弹出时（Dock 进程短暂异常、只是掠过边缘、用户没打算触发）LaunchDock 不上移——这正是「等待原生 dock 出现再让位」的语义。
   - 放大效果会改变实际厚度，估算偏小；【待验】。
   - 原生 Dock 在另一块屏时本屏 `visibleFrame` 不受影响，判定自然正确。
-- 回退：检测失败 → 不预留、贴边，并在设置中提示"无法检测系统 Dock 位置"。
+- 回退：观测拿不到 Dock 条窗口（无匹配窗口/查询失败）→ 保持上次确认的显隐；未确认过则维持贴边不预留。
 
 ### 7.4 全屏检测（启发式，spike 先行）
 
 - 需求：该屏有全屏应用时隐藏收起条（只留触发条）；桌面时常驻。
-- 方法：`CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements])` 中，layer 为 0、owner 不是 Dock / WindowServer / 本 App、bounds 覆盖该屏 `frame`（宽高差 < 2pt）的窗口 → 视为该屏被全屏占用；`activeSpaceDidChangeNotification` 触发重算。
-- 限制：**窗口铺满屏幕 ≠ 原生全屏**（最大化窗口、无边框全屏游戏、演示模式都会命中）；菜单栏是否隐藏可作辅助信号；多窗口平铺会误判。不承诺 100% 准确。
+- 方法：`CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements])` 中，layer 为 0、owner 不是 Dock / WindowServer / 本 App、bounds 覆盖该屏 `frame`（宽高差 < 2pt）的窗口 → 几何候选；`activeSpaceDidChangeNotification` 触发重算。
+- AX 核验（2026-12-24 追加，需辅助功能授权）：对几何候选窗口所属 regular 应用读 AX 窗口，用公开 `kAXFullScreenButtonAttribute` 按钮的 `kAXSubroleAttribute` 判定：`AXFullScreenButton` = 普通或铺满缩放状态（false，剔除该窗口），`AXZoomButton` = 原生全屏 Space（true，保留）；读取按钮子角色前先用窗口 AX position/size 与 CG bounds 逐窗口匹配（容差 6pt），只剔除所有匹配 verdict 均为 false 的窗口。纯逻辑为 `FullscreenButtonSignal.isNativeFullscreen(subrole:)`、`FullscreenWindowVerdict`、`FullscreenHeuristic.verifyingNativeFullscreen(windows:verdicts:)`。实测（macOS 27.2.1）：自建 AppKit 测试窗口与系统 TextEdit 在普通/铺满（CG `[0,40,1800,1129]`）时绿色按钮子角色为 `AXFullScreenButton`，进入原生全屏（CG `[0,39,1800,1130]`）后变为 `AXZoomButton`，退出恢复；用户正在铺满的 Dia 窗口同为 `AXFullScreenButton`。因此在原生 Dock 自动隐藏时，双击窗口边缘铺满不再被误判为全屏——LaunchDock 保持显示，窗口避让继续把窗口压回边带外、留出收起条位置。
+- 限制：未授权辅助功能或窗口读不到绿色按钮子角色时仍退回纯几何——自动隐藏 Dock 时铺满窗口仍会被误判（已知限制）；无边框全屏游戏等没有标准绿色按钮的窗口走几何回退（仍能隐藏 LaunchDock）；多窗口平铺仍可能误判。不承诺 100% 准确。
 - 回退：设置提供三档 `fullscreenMode`：`auto`（启发式）/ `alwaysPinned`（始终常驻）/ `edgeOnly`（始终只留触发条，最安全）；判定异常时默认 `edgeOnly`。
 
 ### 7.5 完整 Dock 模式（辅助功能按需）
 
 - 权限检测 `AXIsProcessTrusted()`；引导 `AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt: true])`；一键打开"隐私与安全性 → 辅助功能"设置面板。
 - **最小化 / 恢复**【已定】：采用系统 Dock 行为。目标 App 的 `kAXWindowsAttribute` → 窗口元素 → 读/写 `kAXMinimizedAttribute`；单击前台 App 时最小化其窗口，再次单击时激活并取消最小化。未授权时该单击退化为无操作；不支持 AX 的窗口（部分非 Cocoa 应用）跳过。
+- **镜像最小化窗口**【已定】：针对「点应用黄键最小化后，能不能缩到 LaunchDock」——结论是公开 API 不能把别人的最小化落点改到第三方进程（窗口服务器把最小化状态交给系统 Dock 托管，私有 CGS/SLS 在禁列且注入不可行）。可落地的方案是**镜像**：`MinimizedWindowMonitor` 观察可最小化应用（regular 应用 + 持有 layer-0 窗口的 accessory `.app` 包；helper/XPC 进程排除），在应用级 AXObserver 上监听 `AXWindowMiniaturized` / `AXWindowDeminiaturized`，读 `kAXWindowsAttribute` + `kAXMinimizedAttribute` + `kAXTitleAttribute`，发布 `MinimizedWindowEntry`（稳定 ID 由 `MinimizedWindowTracker` 按 AX 元素 `CFEqual` 匹配，不按标题/序号，避免同名窗口关闭或重排后错位恢复；标题把换行/制表符归一化为空格，空标题回退应用名）。AX 每次读取约 30–50ms，故稳态不做每秒全量扫描：1.5s 轻量发现定时器只用 `CGWindowListCopyWindowInfo`（layer 0、≥40pt、含最小化后的离屏窗口）找新窗口归属，10 个 tick（15s）才做一次全量安全重读；AX 读取和恢复都在私有串行队列上并设 0.4s/1.5s 超时。镜像项按 Dock 独立开关 `DockBehavior.showMinimizedWindows`（默认 false；`accessibilityTrusted == false` 时设置页芯片置灰并提示授权），显示在该 Dock 收起条常驻项之后的细分隔线后（`DockStripCalculator` 用与文件夹标签相同的 4pt 间距 / 13pt 行高 / +18pt 宽度计入长度；无实时窗口缩略图，因为不申请录屏）；点击镜像项把 `kAXMinimizedAttribute` 置 false 并 `activate` 对应 `NSRunningApplication`（乐观移除磁贴、25ms 后重读确认），恢复 `minimized_window_restore_requested` / `minimized_window_restored` / `minimized_window_restore_failed`，列表变化记录 `minimized_windows_changed(count)`。原生 Dock 自己的最小化条目仍在（除非系统设置开「最小化窗口到应用图标」或深度隐藏开启）。
 - **角标镜像**【已定保留】：读取系统 Dock 进程的 AX 树（`AXUIElementCreateApplication(dockPID)` → `kAXChildrenAttribute` → 子角色 `AXApplicationDockItem` → 属性 `AXStatusLabel`）。
   - **风险**：`AXStatusLabel` 不在本机 SDK 的公开常量中，属未文档化属性名（AX 框架本身公开）；系统升级可能改变 Dock 的 AX 树而静默失效；第三方资料称 Apple 系 App 角标读不到（【待验】）。
   - 处置：默认**关闭**的实验开关；读不到就不显示；不影响其他功能；覆盖度实测见 §12-4。
@@ -460,6 +466,10 @@ stateDiagram-v2
 | Q1 | 角标是否留在 v1（依赖未文档化属性名 `AXStatusLabel`） | 保留为默认关闭的实验开关；读不到不显示，不影响其他功能 | 2026-12-23 |
 | Q2 | 原生 Dock 自动隐藏且与 LaunchDock 同边 | 始终预留估算厚度；另在设置中提供"离边距离"可调 | 2026-12-23 |
 | Q3 | 运行中 App 的点击行为 | 采用系统 Dock 行为：点击前台 App 最小化其窗口，再点恢复 | 2026-12-23 |
+| Q4 | 能否把应用黄键的最小化落点改到 LaunchDock | 公开 API 做不到；只做镜像：每 Dock 独立开关（默认关），镜像原生最小化窗口到收起条并点击恢复，无实时缩略图 | 2026-12-24 |
+| Q5 | 设置中修改一个 Dock 的所在边是否重排 Dock 卡片 | 否：`ConfigValidator.normalized` 不再按边排序，保留存储顺序（即 Dock 卡片顺序），改边只更新该 Dock 的 `edge` | 2026-12-24 |
+| Q6 | 原生 Dock 自动隐藏时 LaunchDock 何时上移让位 | 观测到 Dock 条窗口 `isOnscreen=true`（原生 Dock 真正显示）后才上移；观测不可用时保持上次确认状态，绝不凭指针触边预判 | 2026-12-24 |
+| Q7 | 双击窗口边缘铺满是否算全屏隐藏 | 不算：辅助功能可用时用公开绿色按钮 AX 子角色核验——`AXFullScreenButton` 剔除、仅 `AXZoomButton` 视为原生全屏 Space；未授权辅助功能时保留几何回退 | 2026-12-24 |
 
 后续新增决策追加到本表，不改写历史行。
 
@@ -512,11 +522,12 @@ caffeinate -d -u -t 90 bash prototype/run_validation.sh
 - 工程：SwiftPM（`LaunchDockCore`、`LaunchDockApp/LaunchDock`、`LaunchDockTests`）；`scripts/build_app.sh` 产出通用二进制（arm64 + x86_64）的 `dist/LaunchDock.app`；`scripts/audit.sh`、`scripts/verify.sh`、`scripts/ui_harness/`。
 - 数据层：`ConfigDocument`（含自定义 Codable，解决 `[UUID: AppFolder]` 被编码为数组的问题）、`ConfigStore`（原子替换、10 份备份轮转、损坏隔离、未来 schema 保护、schema 0→1 迁移）、`ConfigValidator`。
 - 应用库：`AppScanner`、`LibraryOps`（合并/缺失应用保留引用/文件夹创建移出解散/顶层排序/跨页移动/归一化）、`LibrarySearch`、`LaunchpadImporter`（按真实 schema：ROOTPAGE → page(type3) → app(type4/5) 或 folder(type2)+groups+容器页(type3)）。
-- 几何与状态机：`DockLayoutCalculator`（四边、菜单栏避让、以 `visibleFrame` 为可用区；原生 Dock 带无论在底/左/右还是与 LaunchDock 同边/跨边一律不侵入，自动隐藏时按估算带预留；同边 8pt 间距、每 Dock 离边距离；真正的全屏 Space 忽略已隐藏的 Dock 带、恢复整屏可用高度；输出 `workFrame` 便于日志与验收）、`DockStateMachine`（desktopPinned / fullscreenHidden / revealed / expanded 及取消后超时边界）、`NativeDockCalculator`、`FullscreenHeuristic`（regular 激活策略应用白名单 + 几何阈值；排除 accessory 后台 helper）。
+- 几何与状态机：`DockLayoutCalculator`（四边、菜单栏避让、以 `visibleFrame` 为可用区；原生 Dock 带无论在底/左/右还是与 LaunchDock 同边/跨边一律不侵入，自动隐藏时按估算带预留；同边 8pt 间距、每 Dock 离边距离；真正的全屏 Space 忽略已隐藏的 Dock 带、恢复整屏可用高度；输出 `workFrame` 便于日志与验收）、`DockStateMachine`（desktopPinned / fullscreenHidden / revealed / expanded 及取消后超时边界）、`NativeDockCalculator`、`NativeDockReveal` / `NativeDockRevealPolicy` / `NativeDockWindowProbe`（自动隐藏 Dock 的真实显隐观测与决策：Dock layer-20 条窗口 `isOnscreen` 为准；观测不可用不凭指针预判）、`FullscreenButtonSignal` / `FullscreenWindowVerdict`、`FullscreenHeuristic`（regular 激活策略应用白名单 + 几何阈值；`verifyingNativeFullscreen` 按公开 AX 绿色按钮子角色剔除铺满缩放窗口；排除 accessory 后台 helper）。
 - 窗口避让：`WindowSpaceReservation.swift`（`ReservedBand`、`SpaceReservationBuilder`、`WindowAvoidancePlanner` 纯几何、`WindowAvoidanceEngine` 状态机/退避/读回确认）；App 层 `WindowAvoidanceService.swift`（AXObserver、窗口资格过滤、坐标转换、写入与读回、兜底扫描），由 `DockCoordinator` 在每次布局重排后推送边带；`GlobalSettings.windowAvoidanceEnabled` 默认开启；设置页「完整 Dock 模式」增加开关。
 - 桌面交互补全：`LibraryNodeTile` 拖拽悬停高亮（应用→应用显示 `＋`、→文件夹显示 `↓`，放大 1.06 与背景高亮）；`AppModel.handleLibraryDrop` 合并区扩大到横向 15%–85%（两端 15% 仍为重排），并记录 `library_folder_created` / `library_folder_app_added`；`AppModel.addPin` 允许重复 `.separator`，新增 `addSeparator`、`pinFolderToDock` 与 `pin_added(kind=separator|folder|app)`；`LaunchpadPanelView` 底部改为 `dockShelf`（左：`显示器名 · 边`；中：本 dock 常驻图标/间隔；右：`＋间隔`；货架是应用/文件夹投放目标，只影响当前 dock）；`LaunchpadGridMetrics.footerHeight` 改为 70（页码 16 + 间距 8 + 货架 46）；设置页「添加固定项 → 间隔」同步改名。
 - 桌面界面与分页（本轮重设计）：`PanelViews.swift` 改为 Liquid Glass 风格（`glassEffect(.regular, in:)`，旧系统 `.regularMaterial`）：玻璃药丸收起条 + 彩色九宫格 Launchpad 图标；面板为半透明玻璃（`panelShape` 贴边圆角），标题「启动台」+ 胶囊搜索框 + 齿轮设置入口（`⌘,`，回调 `AppModel.onOpenSettings`）+ 紧凑页码点 + 底部固定胶囊；`LaunchpadGridMetrics` 与 `LibraryOps.reflowPages` 按实际网格容量重排分页（`AppLibrary.pageCapacity` 24→45；`ConfigValidator.normalized` 不再按固定容量硬切页）。
 - 深度隐藏引擎：`DeepDockHiderEngine`（Core，依赖注入命令与备份读写）——备份失败/损坏阻止启用且不覆盖原备份、偏好写入失败回滚、恢复失败保留备份并保持待重试、`defaults delete` 仅容忍键不存在的非零退出（按本机 CLI 实测同时识别 `Could not find key` 与旧版 `does not exist` 文案）、重启 Dock 失败回滚；App 层 `DeepDockHider` 仅封装真实 `defaults`/`killall` 与日志。
+- 最小化窗口镜像：`MinimizedWindows.swift`（Core：`MinimizedWindowCandidate<Element>` / `MinimizedWindowEntry` / `MinimizedWindowTracker<Element>` 稳定 ID 追踪与标题归一化）；`MinimizedWindowMonitor.swift`（App：AXObserver 应用级最小化/恢复通知、`CGWindowListCopyWindowInfo` 发现、15s 安全重扫、私有串行队列、恢复写 `kAXMinimizedAttribute=false`）；`AppModel.minimizedWindows` 发布后经 `onMinimizedWindowsChanged` 通知 `DockCoordinator` 重算含 `mirroredWindowCount` 的布局；`DockStripView` 在常驻项后渲染细分隔线 + `MinimizedWindowTileView`（应用图标 + 小窗口角标 + 单行标题，无实时缩略图）；设置页每个 Dock 的 Behavior 增加 `Minimized Windows` 芯片（`ChipFlowLayout` 自动换行），`DockBehavior.showMinimizedWindows` 默认 false；Dock 卡片顺序改为保留配置数组顺序（`ConfigValidator.normalized` 移除按边排序），改边不再重排其它 Dock 设置卡片。
 - App 层：`AppDelegate`（菜单栏、显示器/唤醒观察、热键、登录项、深度隐藏失败状态提示与重试）、`AppModel`（状态与配置变更、扫描、导入、启动/激活/最小化意图、FSEvents 目录监听、`pin_added` 日志）、`DockCoordinator`（1 秒轮询原生 Dock 偏好与 `NSScreen.visibleFrame` 并重排，Dock 尺寸/位置/放大选项变化后整体退开；重复显示 UUID 去重；热键优先鼠标所在屏且含启动台的 Dock）、`DockInstance`（三面板 NSPanel、全局/本地点击与 Esc 监听、展开时成为 key 的非激活面板、日志）、`DockStripView` / `LaunchpadPanelView`（底部固定投放区「把应用拖到这里，固定到收起条」）/ `FolderOverlayView`（SwiftUI，`@StateObject` 本地状态；角标按各 Dock `showBadges` 开关）、`SettingsView`（通用 / 显示器与 Dock / 应用库 / 关于；热键预设 `⌃⌥Space`、`⌘⌥Space`、`⌃⌥L`、`⌘⌥L`；已改版为自绘侧边栏 + 卡片布局：暖纸 `#F6F2E9` / 墨色 `#171A1F` / 朱红 `#B93A20`（AA 5.1:1）、衬线标题与超大页码、点阵纸纹、硬偏移阴影、自绘开关/分段/快捷键芯片/滑块刻度尺，隐藏式标题栏，移除解释性说明）、`AccessibilityService`（最小化/恢复、实验性 `AXStatusLabel` 角标）。
 - 权限口径：不请求录屏、输入监控、自动化、完全磁盘访问；辅助功能仅在开启完整 Dock 模式功能时按需提示；应用不自签/不公证/不上架，README 提供移除隔离命令与固定自签证书的升级建议。
 
@@ -524,7 +535,17 @@ caffeinate -d -u -t 90 bash prototype/run_validation.sh
 
 > 注：下文引用的 `artifacts/...` 截图与日志均为本机实测产物，已由 `.gitignore` 排除、不随仓库分发。
 
-- `swift run LaunchDockTests`：61 项测试全部通过（新增 14 项深度隐藏引擎/开关决策故障注入测试、1 项热键预设测试、4 项 Dock 带避让几何测试、10 项窗口避让规划/引擎测试与 2 项分页重排/网格度量测试）；包含本机真实旧 Launchpad 库只读导入（98 应用 / 1 页 / 4 文件夹）。
+- `swift run LaunchDockTests`：88 项测试全部通过（含本轮新增 4 项：`config.minimizedWindowMirroringDefaultsOffAndPersistsPerDock`、`config.normalizationPreservesDockOrderWhenAnEdgeChanges`、`minimizedWindows.trackerKeepsWindowIdentityAcrossTitleCollisions`、`geometry.mirroredMinimizedWindowsExtendStripOnEveryEdge`），`scripts/verify.sh` 全 7 步通过，本地化门禁 180 个词条、33 个 Swift 文件 0 越界中文。
+- 本轮变异测试（全部 exit 1，随后还原全绿）：把 `ConfigValidator` 的按边排序加回去（`normalizationPreservesDockOrder…` 失败）、把 `showMinimizedWindows` 旧配置默认值改成 true（默认关闭测试失败）、`DockStripCalculator` 忽略 `mirroredWindowCount`（度量测试期望 173 得 72）、`MinimizedWindowTracker` 改按标题匹配替代元素身份（同名窗口重排后 ID 错位）、跳过标题归一化（`Plan\nQ3\tReview` 未折叠）。
+- 镜像最小化窗口端到端实测（macOS 27.2.1，调试构建直接启动继承辅助功能信任，隔离配置 `left` Dock `showMinimizedWindows=true`、`right` Dock `false`）：启动后 0.86s 发布首个镜像列表（拾取系统里已有的最小化窗口，`minimized_window_mirror_started` → `minimized_windows_changed count=1`）；用独立目标进程最小化 `Mirror Test Window`，AXObserver 约 10ms 内刷新为 `count=2`，左侧收起条从 `[0,511.5,94,173]` 扩为 `[0,474,94,248]`，右侧未开启镜像的 Dock 保持 `[1724,562,76,72]` 不变；悬停左边缘浮现后 AX 树含「启动台 / 微信开发者工具 corridor-minigame / target_bin Mirror Test Window」三个按钮，截图 `artifacts/mirrored_minimized/02_strip_mirrored.png`；对镜像按钮 `AXPress` 后目标窗口 `kAXMinimizedAttribute` 从 true 变 false、日志 `minimized_window_restore_requested` → `minimized_windows_changed count=1` → `minimized_window_restored`。
+- 设置页实测（`--show-settings`，隔离英文配置，截图 `artifacts/mirrored_minimized/01_settings_docks.png`）：DOCK 01 / DOCK 02 各有一套 Behavior 芯片，新增 `Minimized Windows` 在 6 个芯片时自动换到第二行（不溢出卡片），DOCK 01 为开启态（深色）、无障碍树可读；在设置窗口按 `Bottom` 把 DOCK 01 的 Edge 从 Left 改为 Bottom 后，AX 树仍为 `DOCK 01 Bottom Dock` / `DOCK 02 Right Dock`，持久化配置顺序 `[bottom, right]` 与 ID 顺序不变。
+- 本轮（原生 Dock 真值 + 全屏误判修复）`swift run LaunchDockTests`：92 项测试全部通过（新增 4 项：`geometry.nativeDockRevealPolicyWaitsForRealObservation`、`geometry.nativeDockWindowProbeUsesRealOnscreenState`、`fullscreenHeuristic.zoomedFillWindowIsVetoedByGreenButtonSignal`、`fullscreenHeuristic.greenButtonSubroleSignal`）；`scripts/verify.sh` 全 7 步通过。
+- 本轮变异测试（全部 exit 1，随后还原全绿）：策略改成指针触边即 revealed（`expected Optional(false), got Optional(true)`）、窗口探针忽略 `isOnscreen`（隐藏仍返回 true）、跳过 AX verdict 过滤（铺满窗口未剔除）、绿色按钮子角色恒返回 nil（`AXZoomButton` 未判为全屏）。
+- 原生 Dock 真实显隐探针：见 §7.3 实测；另在隔离调试实例中验证「快速掠过边缘 120ms 后停在边带内」不会触发 `native_dock_visibility_changed`，收起条保持在物理底边（`strip_frame_appkit` y=0）。
+- 铺满窗口 vs 原生全屏端到端（macOS 27.2.1 调试构建直接启动继承辅助功能信任，隔离配置 bottom Dock）：
+  - 禁用窗口避让：测试窗口设为 `[0,40,1800,1129]`（AX 绿色按钮 `AXFullScreenButton`），等待 >1.5s 无内置屏 `fullscreen_state_changed`，状态保持 `desktopPinned`（修复前纯几何必然命中全屏）。
+  - 开启窗口避让：同样设为铺满 → `window_avoidance_adjusted` 把窗口压回 `[0,40,1800,1053]`（底边止于 CG y=1093，留出底部 76pt 收起条位置），内置屏仍未被判全屏。
+  - 点击绿色按钮进入原生全屏（AX 子角色变 `AXZoomButton`，CG `[0,39,1800,1130]`）→ `fullscreen_state_changed` 含内置屏、状态切至 `fullscreenHidden`；再次点击退出后内置屏从全屏集合移除并回到 `desktopPinned`。
 - 深度隐藏引擎变异测试：忽略损坏备份、恢复失败仍删备份、容忍任意 `delete` 失败、只认旧版 `does not exist` 文案、决策忽略待恢复备份五类变异均被测试捕获（exit 1）。Dock 带避让变异测试：忽略 `visibleFrame`、只预留同边 Dock 带、忽略自动隐藏估算三类变异均被测试捕获（exit 1）。窗口避让变异测试：去掉纯移动语义、忽略最小尺寸回退、边带取近侧、去掉拒绝退避四类变异均被测试捕获（exit 1），还原后全绿。
 - `scripts/audit.sh`：真实应用通过；注入私有框架引用、注入 `NSScreenCaptureUsageDescription` 均被拦截（退出码 1）。
 - 生产 App UI harness（`scripts/ui_harness/run.sh`，重设计后重跑通过）：桌面态（原生 Dock 常显；启动时若已有其他全屏 Space 自动跳过桌面阶段）点击默认收起条展开玻璃面板 → 收起条与面板均在 `visibleFrame` 可用区内，面板底部精确停在 Dock 带顶边（`y=67`、`work=[0,67,1800,1062]`）→ Esc 回 `desktopPinned`（截图 `00_desktop_expanded_above_dock.png`）；随后全屏 Space 下左边缘浮现 → `work` 扩为 `[0,0,1800,1129]` → 点击展开玻璃面板，按 5×10 网格重排为 50/50/11 三页 → 真实鼠标把首个应用（微信读书）拖到面板底部固定区（`pin_added`、`config.json` 持久化）→ 键盘输入 `safari`（1 个结果）→ Esc 收起 → 再次唤出收起条；全屏测试 App 未退出全屏、前台不被抢。随后 AXPress 两次「添加间隔」（`pin_added` kind=separator ×2）持久化 `[启动台, 微信读书, 间隔, 间隔]`；再真实拖拽「活动监视器」到「AirPort 实用工具」创建文件夹（`library_folder_created`，配置 `folders` 含两应用，页面计数 `[49,50,11]`、总应用仍 111）；校验器断言这些状态与 `library_pages_reflowed` 事件（截图 `03c_folder_created.png`、`04b_separators_added.png`）。
@@ -534,15 +555,20 @@ caffeinate -d -u -t 90 bash prototype/run_validation.sh
 - 设置窗口改版：`--show-settings` 冒烟通过并逐页查看窗口级截图——整屏首次打开 `artifacts/settings_redesign/00_opening_fullscreen.png`、通用 `01_general.png`、显示器与 Dock `02_docks.png`、应用库 `03_library.png`、关于 `04_about.png`、复制 Dock 弹层 `05_copy_sheet.png`；四个页签渲染、侧边栏高亮/悬浮/自定义焦点环、卡片对齐、按钮等高、滑块刻度尺、窗口圆角与交通灯位置均正常。辅助功能 `AXPress` 实测：显示全部 LaunchDock 开关写入 false→true、热键芯片 `⌘⌥Space` 写入 modifiers 2304 再切回 6144、离边距离滑块 AXIncrement/Decrement 写入 0→1→0、复制 Dock 弹层打开并按「取消」关闭、AX 树含「复制到…/删除此 Dock/上移/下移/移除」无障碍名称；设置窗口用 `screencapture -l` 单独抓取（并在启动时另抓一张整屏），验证期间不移动用户鼠标。
 - 底边 Dock + 离边距离 12pt：`edge_offset=87 = 67 + 8 + 12`，截图中位于原生 Dock 上方（`artifacts/native_dock_offset/desktop_bottom_dock.png`）。
 - 通用二进制：`lipo -archs` 显示 `x86_64 arm64`。
+- 外观尺寸设置（本轮）：`DockAppearance` 新增 `stripHeight`（收起条厚度/高度，默认 76，范围 64...160）、`panelWidth`（左/右面板宽，默认 580，范围 280...900）、`panelHeight`（上/下面板高，默认 440，范围 180...900）、`panelIconSize`（面板网格图标，默认 58，范围 28...96）、`panelSpacing`（面板网格间距，默认 12，范围 0...40）；收起条 `spacing` 首次接入设置页（范围 0...32）。旧配置缺字段时回退默认值，默认视觉与原 76pt 条厚、580pt 面板宽、440pt 面板高、5×9 网格完全一致。`DockStripCalculator` 的厚度取 `max(内容所需厚度, stripHeight)`，图标/标签需要更多空间时仍会自动撑开；`DockLayoutCalculator` 直接采用配置的面板宽/高（取消原 55% 屏占比上限），但仍夹在 `workFrame` 内并保留 20pt 边距。`LaunchpadGridMetrics.metrics(for:iconSize:spacing:)` 生成实例级 `tileWidth/tileHeight/columnSpacing/rowSpacing`（`tileWidth=max(96, icon+38)`、`tileHeight=icon+24`、`rowSpacing=columnSpacing+2`），`LibraryGridGeometry`、搜索/文件夹/主网格与拖拽覆盖层全部改用实例度量；设置页「显示器与 Dock」每个 Dock 卡片新增「收起条」（高度、图标大小、图标间距）和「启动台面板」（随所在边显示面板宽度或高度、图标大小、图标间距）两组滑块。
+- 本轮 `swift run LaunchDockTests`：97 项全部通过（新增 3 项：`config.dockAppearanceSizeDefaultsClampAndDecodeLegacy`、`geometry.customStripHeightAndPanelSizeApplyPerDock`、`launchpad.gridMetricsHonorCustomIconSizeAndSpacing`）；`scripts/verify.sh` 全 7 步通过；本地化门禁 186 个词条、36 个 Swift 文件 0 越界中文。变异测试（全部 exit 1，随后还原全绿）：收起条忽略 `stripHeight`（期望 112 得 76）、布局忽略 per-dock 面板宽高（期望 680 得 580）、网格忽略自定义图标大小（期望 80 得 58）、`LibraryGridGeometry` 回退静态间距（期望 20 得 12）、`DockAppearance` 去掉高度夹紧（期望 160 得 999）。
+- 外观尺寸设置实机验证（隔离配置 `--show-settings`，英文与中文界面均查看）：Dock 卡片渲染「收起条 / 启动台面板」两组滑块（英文 Dock Strip / Launchpad Panel；高度 76pt、图标 48pt、间距 10pt；面板宽 580pt、图标 58pt、间距 12pt），AX 树 7 个滑块范围/默认值正确；AXIncrement 把高度调到 96、图标间距 20、面板宽 680、面板图标 70、面板间距 20 后 `config.json` 落盘且 `layout_updated` 的 `strip_frame_appkit` 宽由 76→96、`panel_frame_appkit` 宽由 580→680；展开面板截图确认 5 列、更大图标与间距生效。
 
 ### D.3 未验证 / 已知缺口
 
-- 辅助功能相关运行时：最小化/恢复与实验性角标读取未获授权实测（仅点击意图纯逻辑有测试）；窗口避让已通过直接启动继承信任完成真实 AX 实测（拖拽 + 缩放），但通过 `open`/Finder 启动的 ad-hoc 构建需用户在系统设置中手动授予辅助功能权限后才生效。
+- 辅助功能相关运行时：镜像最小化窗口已通过直接启动继承信任完成真实 AX 实测（最小化 → 镜像 → AXPress 恢复）；收起条点击最小化/恢复与实验性角标读取仍未逐一实测（仅点击意图纯逻辑有测试）；窗口避让已通过直接启动继承信任完成真实 AX 实测（拖拽 + 缩放）；通过 `open`/Finder 启动的 ad-hoc 构建仍需用户在系统设置中手动授予辅助功能权限后才生效。
+- 镜像最小化窗口未覆盖：非 `.app` 包形式的 accessory 进程（如裸二进制、XPC helper）不镜像；启动时已隐藏且没有 layer-0 CGWindow 的 accessory 应用，要等它再次持有 layer-0 窗口后的下一次 1.5s 发现周期才纳入（15s 安全重扫只重读已跟踪的 `appOrder`，不发现新应用）；拒绝 AX 通知注册的应用只能依赖 15s 安全重扫，状态最多延迟约 15s；被关闭但未触发应用级通知的最小化窗口同样最多延迟到 15s 安全重扫或点击失败后清理；窗口自身的实时缩略图永不提供（不请求录屏）。
 - 深度隐藏原生 Dock 未实际触发（会改真实偏好并重启 Dock）；核心引擎由注入故障的单元测试覆盖，真实 `defaults`/`killall` 调用路径未运行。
 - 固定自签证书跨版本保留 TCC 授权未验证；当前发布默认为 ad-hoc 签名。
 - 真实拖动原生 Dock 分隔线改变 Dock 大小后的 1 秒内动态跟随未在真实系统 Dock 上实测（不改动用户 `com.apple.dock` 偏好）；由几何单测（Dock 带 67→100pt 时同边收起条/面板整体上移 33pt、跨边面板底边上移 33pt、自动隐藏/放大估算变化）与全屏切换触发的实时 `layout_updated` 覆盖同一重排链路。
 - 窗口避让未在以下场景逐一实测：右/上/左边缘的实时拖拽与缩放、多显示器/外接屏上的边带、有最小尺寸或拒绝 AX 改尺寸的真实第三方应用、全屏 Space 进出时边带启停（单测覆盖但未真机全屏切换验证窗口边缘）、面板/弹窗等非标准窗口的排除（只做了逻辑过滤）、辅助功能权限在拖拽中途被撤销（每个 AX 写入口前有 `ensureTrusted` 二次检查，但未做真机撤销测试）；全屏启发式为既有近似判定，无边框铺满的普通窗口可能被误判为全屏使该屏避让暂时失效。
 - 其余边缘（右/上）、外接屏 UI、macOS 26、x86_64 运行、跨屏拖拽、设置里的复制 Dock 对话框、文件夹拖拽与设置内常驻项拖拽排序未逐一自动化验证。
-- 全屏检测仍为启发式（本轮已修复 accessory helper 误判与「前台切换但 Space 未切」导致的漏判，改为 regular 应用白名单；无边框铺满窗口仍可能误判）。
+- 全屏检测：已加入公开绿色按钮 AX 子角色核验，但依赖辅助功能授权且窗口需暴露标准绿色按钮；未授权或读不到子角色时，自动隐藏原生 Dock 下铺满的缩放窗口仍会被几何误判为全屏（已写入 README 已知限制）。绿色按钮子角色已用自建 AppKit 窗口与系统 TextEdit 验证；Electron/自定义标题栏应用仅抽查了铺满态（Dia 为 `AXFullScreenButton`），未逐一实测其原生全屏态。
+- 原生 Dock 真实显隐观测：窗口列表探针字段已用本机 Dock（pid 51812）实测翻转，纯策略/探针由单测覆盖；完整 App 级「触边—原生 Dock 出现—LaunchDock 上移」连续 E2E 受本机指针被用户输入打断影响未完整采到日志，仅验证了快速触边不上移与真值字段。
 - FSEvents 自动重扫已接入但未做真实安装/卸载应用的端到端验证。
 - 开发环境限制：CLT 缺少 XCTest、Swift Testing 宏插件与 SwiftUIMacros，故测试为可执行运行器，界面层用 `@StateObject` 替代 `@State`。

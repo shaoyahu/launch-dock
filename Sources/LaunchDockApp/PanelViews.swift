@@ -13,6 +13,31 @@ func loadFirstString(from providers: [NSItemProvider], completion: @escaping (St
     }
 }
 
+/// Context menu shared by Launchpad app tiles (grid, search results, folder overlay, shelf).
+/// Hiding/Quitting are only offered for apps that are currently running.
+@ViewBuilder
+func launchpadAppContextMenu(model: AppModel, appID: String, onOpen: @escaping () -> Void) -> some View {
+    let running = model.isRunning(appID)
+    let manageable = running && SystemApps.supportsHideQuit(appID)
+    let pinnedTop = model.config.library.pinnedTopApps.contains(appID)
+    Button(L10n.t(.contextOpen)) { onOpen() }
+    Divider()
+    Button(L10n.t(.contextHide)) { _ = model.hideApp(appID) }
+        .disabled(!manageable)
+    Button(L10n.t(.contextQuit)) { _ = model.quitApp(appID) }
+        .disabled(!manageable)
+    Divider()
+    if pinnedTop {
+        Button(L10n.t(.contextUnpinTop)) {
+            withAnimation(PanelMotion.libraryLayout) { model.unpinTopApp(appID) }
+        }
+    } else {
+        Button(L10n.t(.contextPinToTop)) {
+            withAnimation(PanelMotion.libraryLayout) { model.pinTopApp(appID) }
+        }
+    }
+}
+
 extension Edge {
     var shelfSymbol: String {
         switch self {
@@ -70,16 +95,16 @@ final class TapFeedbackState: ObservableObject {
     /// macOS, and a simultaneous DragGesture(minimumDistance: 0) swallows taps).
     func trigger() {
         resetWork?.cancel()
-        withAnimation(.easeOut(duration: 0.06)) {
+        withAnimation(.easeOut(duration: 0.05)) {
             pulsing = true
         }
         let work = DispatchWorkItem { [weak self] in
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.52)) {
+            withAnimation(.spring(response: 0.30, dampingFraction: 0.50)) {
                 self?.pulsing = false
             }
         }
         resetWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.09, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
     }
 }
 
@@ -97,8 +122,8 @@ struct DockTileTapFeedbackModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .scaleEffect(state.pulsing ? 0.84 : 1)
-            .opacity(state.pulsing ? 0.68 : 1)
+            .scaleEffect(state.pulsing ? 0.80 : 1)
+            .opacity(state.pulsing ? 0.58 : 1)
             .onTapGesture {
                 state.trigger()
                 action()
@@ -108,7 +133,7 @@ struct DockTileTapFeedbackModifier: ViewModifier {
 
 func launchpadGridColumns(_ metrics: LaunchpadGridMetrics) -> [GridItem] {
     Array(
-        repeating: GridItem(.fixed(LaunchpadGridMetrics.tileWidth), spacing: LaunchpadGridMetrics.columnSpacing, alignment: .top),
+        repeating: GridItem(.fixed(metrics.tileWidth), spacing: metrics.columnSpacing, alignment: .top),
         count: metrics.columns
     )
 }
@@ -131,6 +156,10 @@ struct AppTileView: View {
         let isRunning = showRunningIndicator
             && app.map { !$0.isMissing && model.runningBundleIDs.contains(appID) } == true
         let badge = showBadge ? app.flatMap { model.badge(for: $0) } : nil
+        // Matches the system Dock's proportion: the badge circle overlaps the icon's top-right
+        // corner. The icon artwork already has a transparent margin inside its frame, so the
+        // badge stays aligned to the frame's trailing/top edges instead of being pushed outward.
+        let badgeDiameter = iconSize * 0.375
         VStack(spacing: 6) {
             ZStack(alignment: .topTrailing) {
                 ZStack(alignment: .bottomTrailing) {
@@ -139,7 +168,6 @@ struct AppTileView: View {
                             .resizable()
                             .interpolation(.high)
                             .frame(width: iconSize, height: iconSize)
-                            .shadow(color: Color.black.opacity(0.16), radius: 5, x: 0, y: 3)
                             .opacity(app.isMissing ? 0.45 : 1.0)
                     } else {
                         Image(systemName: "questionmark.square.dashed")
@@ -159,12 +187,11 @@ struct AppTileView: View {
                 .animation(PanelMotion.indicator, value: isRunning)
                 if let badge {
                     Text(badge)
-                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                        .font(.system(size: iconSize * 0.208, weight: .bold, design: .rounded))
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 5)
-                        .frame(minWidth: 18, minHeight: 18)
+                        .padding(.horizontal, iconSize * 0.104)
+                        .frame(minWidth: badgeDiameter, minHeight: badgeDiameter)
                         .background(Capsule().fill(Color.red))
-                        .offset(x: 8, y: -8)
                         .transition(.scale(scale: 0.6, anchor: .topTrailing).combined(with: .opacity))
                 }
             }
@@ -190,18 +217,102 @@ struct AppTileView: View {
     }
 }
 
+/// One mirrored native-minimized window in a dock strip: the app icon with a small window
+/// glyph badge over the window title. No live thumbnail is shown (LaunchDock never requests
+/// Screen Recording); the title is what distinguishes multiple windows of the same app.
+struct MinimizedWindowTileView: View {
+    let model: AppModel
+    let entry: MinimizedWindowEntry
+    let iconSize: CGFloat
+    let onTap: () -> Void
+
+    var body: some View {
+        VStack(spacing: DockStripCalculator.folderLabelGap) {
+            ZStack(alignment: .bottomTrailing) {
+                Image(nsImage: model.icon(forBundleID: entry.bundleID))
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: iconSize, height: iconSize)
+                Image(systemName: "macwindow")
+                    .font(.system(size: max(8, iconSize * 0.18), weight: .bold))
+                    .foregroundStyle(.white)
+                    .padding(max(3, iconSize * 0.07))
+                    .background(Circle().fill(Color.black.opacity(0.62)))
+                    .offset(x: 4, y: 4)
+                    .allowsHitTesting(false)
+            }
+            .frame(width: iconSize, height: iconSize)
+
+            Text(entry.displayTitle)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.primary.opacity(0.82))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(width: iconSize + DockStripCalculator.folderLabelExtraWidth)
+        }
+        .contentShape(Rectangle())
+        .dockTileTapFeedback(onTap)
+        .help(entry.displayTitle)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityLabel)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { onTap() }
+    }
+
+    private var accessibilityLabel: String {
+        if entry.appName.isEmpty || entry.displayTitle == entry.appName {
+            return entry.displayTitle
+        }
+        return "\(entry.appName) \(entry.displayTitle)"
+    }
+}
+
+/// Small bounce played on a folder icon when its contents change (an app was added or removed).
+final class FolderPulseState: ObservableObject {
+    @Published var bumped = false
+    private var resetWork: DispatchWorkItem?
+
+    func trigger() {
+        resetWork?.cancel()
+        withAnimation(.spring(response: 0.16, dampingFraction: 0.55)) {
+            bumped = true
+        }
+        let work = DispatchWorkItem { [weak self] in
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.62)) {
+                self?.bumped = false
+            }
+        }
+        resetWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: work)
+    }
+
+    deinit {
+        resetWork?.cancel()
+    }
+}
+
 struct FolderIconView: View {
     let model: AppModel
     let folderID: UUID
     let size: CGFloat
+    @StateObject private var pulse = FolderPulseState()
 
     var body: some View {
         let folder = model.config.library.folders[folderID]
-        let previews = Array((folder?.appIDs ?? []).prefix(4))
+        let appIDs = folder?.appIDs ?? []
+        let previews = Array(appIDs.prefix(4))
         let radius = size * 0.225
         ZStack {
+            // Opaque gradient instead of `.ultraThinMaterial`: a live blur material inside every
+            // folder tile forces the compositor to re-blur during scroll and cuts frame rate.
             RoundedRectangle(cornerRadius: radius, style: .continuous)
-                .fill(.ultraThinMaterial)
+                .fill(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.84), Color.white.opacity(0.58)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
             RoundedRectangle(cornerRadius: radius, style: .continuous)
                 .fill(Color.primary.opacity(0.05))
             if previews.isEmpty {
@@ -211,28 +322,35 @@ struct FolderIconView: View {
             } else {
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 3), GridItem(.flexible(), spacing: 3)], spacing: 3) {
                     ForEach(previews, id: \.self) { appID in
-                        if let app = model.config.library.apps[appID] {
-                            Image(nsImage: model.icon(for: app))
-                                .resizable()
-                                .interpolation(.high)
-                                .frame(width: size * 0.30, height: size * 0.30)
-                        } else {
-                            Image(systemName: "questionmark.square.dashed")
-                                .font(.system(size: size * 0.22))
-                                .foregroundStyle(.secondary)
-                                .frame(width: size * 0.30, height: size * 0.30)
+                        Group {
+                            if let app = model.config.library.apps[appID] {
+                                Image(nsImage: model.icon(for: app))
+                                    .resizable()
+                                    .interpolation(.high)
+                                    .frame(width: size * 0.30, height: size * 0.30)
+                            } else {
+                                Image(systemName: "questionmark.square.dashed")
+                                    .font(.system(size: size * 0.22))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: size * 0.30, height: size * 0.30)
+                            }
                         }
+                        .transition(.scale(scale: 0.4).combined(with: .opacity))
                     }
                 }
                 .padding(size * 0.12)
+                .animation(PanelMotion.contentSwap, value: previews)
             }
         }
         .frame(width: size, height: size)
+        .scaleEffect(pulse.bumped ? 1.07 : 1)
+        .onChange(of: appIDs) { _, _ in
+            pulse.trigger()
+        }
         .overlay(
             RoundedRectangle(cornerRadius: radius, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
         )
-        .shadow(color: Color.black.opacity(0.12), radius: 4, x: 0, y: 2)
     }
 }
 
@@ -378,8 +496,10 @@ struct PinItemDropDelegate: DropDelegate {
     }
 
     func dropEntered(info: DropInfo) {
-        guard let source = dragState.sourceIndex else { return }
-        if source == targetIndex { return }
+        if let source = dragState.sourceIndex, source == targetIndex {
+            dragState.hover(nil)
+            return
+        }
         dragState.hover(targetIndex)
     }
 
@@ -440,6 +560,35 @@ struct StripDropDelegate: DropDelegate {
     }
 }
 
+/// Stable identity for a pinned strip cell so SwiftUI can animate the specific item being
+/// removed/reordered instead of every cell shifting identity by position. Duplicate legacy
+/// entries (or repeated spacers) get an occurrence suffix to keep ids unique.
+private struct PinnedStripEntry: Identifiable {
+    let id: String
+    let index: Int
+    let item: PinnedItem
+}
+
+private func pinnedStripEntries(_ pinned: [PinnedItem]) -> [PinnedStripEntry] {
+    var seen: [String: Int] = [:]
+    return pinned.enumerated().map { index, item in
+        let base: String
+        switch item {
+        case .launcher:
+            base = "launcher"
+        case .app(let bundleID):
+            base = "app:\(bundleID)"
+        case .folder(let folderID):
+            base = "folder:\(folderID.uuidString)"
+        case .separator:
+            base = "separator"
+        }
+        let occurrence = seen[base, default: 0]
+        seen[base] = occurrence + 1
+        return PinnedStripEntry(id: "\(base)#\(occurrence)", index: index, item: item)
+    }
+}
+
 struct DockStripView: View {
     @ObservedObject var model: AppModel
     let displayUUID: String
@@ -448,8 +597,11 @@ struct DockStripView: View {
     let onLauncher: () -> Void
     let onAppTap: (String) -> Void
     let onFolderTap: (UUID) -> Void
+    let onMinimizedWindowTap: (MinimizedWindowEntry) -> Void
     let onStripInteraction: (Bool) -> Void
+    let onHoverName: (StripHoverInfo?) -> Void
     @StateObject private var dragState = PinDragState()
+    @StateObject private var hover = StripHoverModel()
 
     private var dock: DockConfig? {
         model.config.displays[displayUUID]?.docks.first(where: { $0.id == dockID })
@@ -464,12 +616,21 @@ struct DockStripView: View {
     var body: some View {
         ZStack {
             if let dock {
+                let entries = pinnedStripEntries(dock.pinned)
+                let mirrored = dock.behavior.showMinimizedWindows ? model.minimizedWindows : []
+                let showMirrorDivider = !entries.isEmpty && !mirrored.isEmpty
                 GeometryReader { geometry in
                     if dock.edge.isVertical {
                         ScrollView(.vertical, showsIndicators: false) {
                             VStack(spacing: CGFloat(dock.appearance.spacing)) {
-                                ForEach(Array(dock.pinned.enumerated()), id: \.offset) { item in
-                                    pinnedCell(item.element, index: item.offset, dock: dock)
+                                ForEach(entries) { entry in
+                                    pinnedCell(entry.item, index: entry.index, dock: dock)
+                                }
+                                if showMirrorDivider {
+                                    mirrorDivider(dock)
+                                }
+                                ForEach(mirrored) { entry in
+                                    mirroredWindowCell(entry, dock: dock)
                                 }
                             }
                             .padding(DockStripCalculator.padding)
@@ -478,13 +639,21 @@ struct DockStripView: View {
                                 minHeight: geometry.size.height,
                                 alignment: .center
                             )
+                            .animation(PanelMotion.stripLayout, value: dock.pinned)
+                            .animation(PanelMotion.stripLayout, value: mirrored)
                         }
                         .scrollBounceBehavior(.basedOnSize)
                     } else {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: CGFloat(dock.appearance.spacing)) {
-                                ForEach(Array(dock.pinned.enumerated()), id: \.offset) { item in
-                                    pinnedCell(item.element, index: item.offset, dock: dock)
+                                ForEach(entries) { entry in
+                                    pinnedCell(entry.item, index: entry.index, dock: dock)
+                                }
+                                if showMirrorDivider {
+                                    mirrorDivider(dock)
+                                }
+                                ForEach(mirrored) { entry in
+                                    mirroredWindowCell(entry, dock: dock)
                                 }
                             }
                             .padding(DockStripCalculator.padding)
@@ -493,6 +662,8 @@ struct DockStripView: View {
                                 minHeight: geometry.size.height,
                                 alignment: .center
                             )
+                            .animation(PanelMotion.stripLayout, value: dock.pinned)
+                            .animation(PanelMotion.stripLayout, value: mirrored)
                         }
                         .scrollBounceBehavior(.basedOnSize)
                     }
@@ -500,6 +671,10 @@ struct DockStripView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .coordinateSpace(name: StripHoverModel.coordinateSpace)
+        .onPreferenceChange(StripCellFramesKey.self) { frames in
+            hover.updateFrames(frames)
+        }
         .launchDockGlassSurface(in: stripShape)
         .clipShape(stripShape)
         .overlay(
@@ -517,9 +692,11 @@ struct DockStripView: View {
         )
         .onAppear {
             dragState.onActiveChange = onStripInteraction
+            hover.onChange = onHoverName
         }
         .onDisappear {
             dragState.end()
+            hover.reset()
         }
         .panelPresence(
             presentation,
@@ -573,13 +750,55 @@ struct DockStripView: View {
                 targetIndex: index,
                 dragState: dragState,
                 onReorder: { source, target in
-                    model.movePin(displayUUID: displayUUID, dockID: dockID, from: source, to: target)
+                    withAnimation(PanelMotion.stripLayout) {
+                        model.movePin(displayUUID: displayUUID, dockID: dockID, from: source, to: target)
+                    }
                 },
                 onExternalPayload: { payload, target in
                     handleExternalDrop(payload, at: target, targetItem: item)
                 }
             )
         )
+        .transition(
+            .asymmetric(
+                insertion: .scale(scale: 0.72).combined(with: .opacity),
+                removal: .scale(scale: 0.55).combined(with: .opacity)
+            )
+        )
+        .background(
+            GeometryReader { proxy in
+                Color.clear.preference(
+                    key: StripCellFramesKey.self,
+                    value: [hoverKey(index: index): proxy.frame(in: .named(StripHoverModel.coordinateSpace))]
+                )
+            }
+        )
+        .onHover { inside in
+            guard let name = hoverName(for: item, dock: dock) else { return }
+            if inside {
+                hover.enter(key: hoverKey(index: index), name: name)
+            } else {
+                hover.exit(key: hoverKey(index: index))
+            }
+        }
+    }
+
+    private func hoverKey(index: Int) -> String { "pin-\(index)" }
+
+    /// Only strip icons whose names are not already printed underneath show a hover bubble.
+    private func hoverName(for item: PinnedItem, dock: DockConfig) -> String? {
+        guard !dock.appearance.showLabels else { return nil }
+        switch item {
+        case .launcher:
+            return L10n.t(.launchpad)
+        case .app(let appID):
+            guard let app = model.config.library.apps[appID] else { return nil }
+            return app.name
+        case .folder(let folderID):
+            return model.config.library.folders[folderID]?.name ?? L10n.t(.folder)
+        case .separator:
+            return nil
+        }
     }
 
     private func separatorDragPreview(_ dock: DockConfig) -> some View {
@@ -615,48 +834,95 @@ struct DockStripView: View {
             Divider()
             Button(L10n.t(.contextUnpin)) { unpin(at: index) }
         case .app(let appID):
-            let running = model.isRunning(appID)
+            let manageable = model.isRunning(appID) && SystemApps.supportsHideQuit(appID)
             Button(L10n.t(.contextOpen)) { model.launchApp(appID) }
             Divider()
             Button(L10n.t(.contextHide)) { model.hideApp(appID) }
-                .disabled(!running)
+                .disabled(!manageable)
             Button(L10n.t(.contextQuit)) { model.quitApp(appID) }
-                .disabled(!running)
+                .disabled(!manageable)
             Divider()
             Button(L10n.t(.contextUnpin)) { unpin(at: index) }
         }
     }
 
     private func unpin(at index: Int) {
-        model.removePin(displayUUID: displayUUID, dockID: dockID, at: index)
+        withAnimation(PanelMotion.stripLayout) {
+            model.removePin(displayUUID: displayUUID, dockID: dockID, at: index)
+        }
     }
 
     private func handlePinDropAtEnd(_ source: Int?) {
         guard let source, let dock else { return }
         let last = dock.pinned.count - 1
         guard last >= 0, source != last else { return }
-        model.movePin(displayUUID: displayUUID, dockID: dockID, from: source, to: last)
+        withAnimation(PanelMotion.stripLayout) {
+            model.movePin(displayUUID: displayUUID, dockID: dockID, from: source, to: last)
+        }
+    }
+
+    // MARK: Mirrored minimized windows
+
+    /// Decorative hairline separating pinned items from transient mirrored windows. Its extent
+    /// matches the draggable separator's grab slot so the strip metrics stay in sync.
+    @ViewBuilder
+    private func mirrorDivider(_ dock: DockConfig) -> some View {
+        Group {
+            if dock.edge.isVertical {
+                Capsule()
+                    .fill(Color.primary.opacity(0.20))
+                    .frame(width: DockStripCalculator.separatorCrossLength, height: DockStripCalculator.separatorLine)
+                    .frame(height: DockStripCalculator.separatorGrabLength)
+            } else {
+                Capsule()
+                    .fill(Color.primary.opacity(0.20))
+                    .frame(width: DockStripCalculator.separatorLine, height: DockStripCalculator.separatorCrossLength)
+                    .frame(width: DockStripCalculator.separatorGrabLength)
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+        .transition(.opacity)
+    }
+
+    private func mirroredWindowCell(_ entry: MinimizedWindowEntry, dock: DockConfig) -> some View {
+        MinimizedWindowTileView(
+            model: model,
+            entry: entry,
+            iconSize: CGFloat(dock.appearance.iconSize),
+            onTap: { onMinimizedWindowTap(entry) }
+        )
+        .transition(
+            .asymmetric(
+                insertion: .scale(scale: 0.72).combined(with: .opacity),
+                removal: .scale(scale: 0.55).combined(with: .opacity)
+            )
+        )
     }
 
     private func handleExternalDrop(_ payload: String, at index: Int, targetItem: PinnedItem) {
-        if let parsed = DragPayload.parseApp(payload) {
-            if case .folder(let folderID) = targetItem {
-                // Preserve the existing behavior: dropping an app onto a pinned folder adds it
-                // to that folder's contents rather than pinning a duplicate.
-                model.dropAppOnPinnedFolder(payload: payload, folderID: folderID)
-            } else {
-                model.insertPin(item: .app(parsed.appID), at: index, displayUUID: displayUUID, dockID: dockID)
+        withAnimation(PanelMotion.stripLayout) {
+            if let parsed = DragPayload.parseApp(payload) {
+                if case .folder(let folderID) = targetItem {
+                    // Preserve the existing behavior: dropping an app onto a pinned folder adds it
+                    // to that folder's contents rather than pinning a duplicate.
+                    model.dropAppOnPinnedFolder(payload: payload, folderID: folderID)
+                } else {
+                    model.insertPin(item: .app(parsed.appID), at: index, displayUUID: displayUUID, dockID: dockID)
+                }
+            } else if let folderID = DragPayload.parseFolder(payload) {
+                model.insertPin(item: .folder(folderID), at: index, displayUUID: displayUUID, dockID: dockID)
             }
-        } else if let folderID = DragPayload.parseFolder(payload) {
-            model.insertPin(item: .folder(folderID), at: index, displayUUID: displayUUID, dockID: dockID)
         }
     }
 
     private func handleStripExternalDrop(_ payload: String) {
-        if let parsed = DragPayload.parseApp(payload) {
-            model.pinAppToDock(appID: parsed.appID, displayUUID: displayUUID, dockID: dockID)
-        } else if let folderID = DragPayload.parseFolder(payload) {
-            model.pinFolderToDock(folderID: folderID, displayUUID: displayUUID, dockID: dockID)
+        withAnimation(PanelMotion.stripLayout) {
+            if let parsed = DragPayload.parseApp(payload) {
+                model.pinAppToDock(appID: parsed.appID, displayUUID: displayUUID, dockID: dockID)
+            } else if let folderID = DragPayload.parseFolder(payload) {
+                model.pinFolderToDock(folderID: folderID, displayUUID: displayUUID, dockID: dockID)
+            }
         }
     }
 
@@ -757,41 +1023,267 @@ struct DockStripView: View {
     }
 }
 
-// MARK: - Drop delegates
+// MARK: - Launchpad grid drag & drop
 
-struct NodeDropDelegate: DropDelegate {
-    let target: LibraryNode
-    let tileWidth: CGFloat
-    let onHover: (Bool) -> Void
-    let onDropPayload: (String, LibraryNode, CGFloat, CGFloat) -> Void
+enum LibraryDragMarker: Equatable {
+    case none
+    case insert(index: Int)
+    case focus(tileIndex: Int, folderTarget: Bool)
+}
+
+/// Marker state observed only by the lightweight drop overlay so high-frequency pointer updates
+/// during a drag never invalidate the whole launchpad panel/grid.
+final class LibraryDropMarkerState: ObservableObject {
+    @Published var marker: LibraryDragMarker = .none
+}
+
+/// Tracks the in-flight library drag (payload + mouse-up cleanup). Only `isDragging` is
+/// published (for the top pin drop zone); high-frequency markers stay in `LibraryDropMarkerState`.
+final class LibraryDropCoordinator: ObservableObject {
+    let marker = LibraryDropMarkerState()
+    @Published private(set) var isDragging = false
+    var payload: String?
+    private var releaseTimer: Timer?
+    private var releasedAt: Date?
+
+    func begin(payload: String) {
+        self.payload = payload
+        releasedAt = nil
+        if marker.marker != .none { marker.marker = .none }
+        if !isDragging { isDragging = true }
+        startReleaseWatch()
+    }
+
+    func update(_ markerValue: LibraryDragMarker) {
+        if marker.marker != markerValue { marker.marker = markerValue }
+    }
+
+    func end() {
+        releaseTimer?.invalidate()
+        releaseTimer = nil
+        releasedAt = nil
+        payload = nil
+        if marker.marker != .none { marker.marker = .none }
+        if isDragging { isDragging = false }
+    }
+
+    /// Clears state if a drag ends outside the grid; the short grace period lets `performDrop`
+    /// run before the timer resets the payload.
+    private func startReleaseWatch() {
+        releaseTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.08, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if NSEvent.pressedMouseButtons & 1 == 0 {
+                if let releasedAt = self.releasedAt {
+                    if Date().timeIntervalSince(releasedAt) >= 0.3 {
+                        self.end()
+                    }
+                } else {
+                    self.releasedAt = Date()
+                }
+            } else {
+                self.releasedAt = nil
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        releaseTimer = timer
+    }
+
+    deinit {
+        releaseTimer?.invalidate()
+    }
+}
+
+private func libraryDragKind(from payload: String) -> LibraryDragKind? {
+    if let parsed = DragPayload.parseApp(payload) {
+        return .app(appID: parsed.appID, sourceFolder: parsed.sourceFolder)
+    }
+    if let folderID = DragPayload.parseFolder(payload) {
+        return .folder(folderID: folderID)
+    }
+    return nil
+}
+
+struct LibraryGridDropDelegate: DropDelegate {
+    let model: AppModel
+    let coordinator: LibraryDropCoordinator
+    let metrics: LaunchpadGridMetrics
+    let containerWidth: CGFloat
+    let verticalInset: CGFloat
+    /// Visible grid nodes (apps pinned to the top bar are filtered out).
+    let nodes: [FlatLibraryNode]
+    /// Full library order, used to convert a visible-grid insertion boundary into a library one.
+    let fullNodes: [FlatLibraryNode]
+
+    private func mappedForLibrary(_ resolution: LibraryDropResolution) -> LibraryDropResolution {
+        guard case .insert(let index) = resolution else { return resolution }
+        if index < nodes.count,
+           let fullIndex = fullNodes.firstIndex(where: { $0.node == nodes[index].node }) {
+            return .insert(flatIndex: fullIndex)
+        }
+        return .insert(flatIndex: fullNodes.count)
+    }
+
+    private var geometry: LibraryGridGeometry {
+        LibraryGridGeometry(metrics: metrics, containerWidth: containerWidth, verticalInset: verticalInset)
+    }
+
+    private func marker(for resolution: LibraryDropResolution) -> LibraryDragMarker {
+        switch resolution {
+        case .none:
+            return .none
+        case .insert(let index):
+            return .insert(index: index)
+        case .combineWithApp(let appID):
+            guard let tile = nodes.firstIndex(where: { $0.node == .app(appID) }) else { return .none }
+            return .focus(tileIndex: tile, folderTarget: false)
+        case .addToFolder(let folderID):
+            guard let tile = nodes.firstIndex(where: { $0.node == .folder(folderID) }) else { return .none }
+            return .focus(tileIndex: tile, folderTarget: true)
+        }
+    }
 
     func validateDrop(info: DropInfo) -> Bool {
         info.hasItemsConforming(to: [.text])
     }
 
     func dropEntered(info: DropInfo) {
-        onHover(true)
-    }
-
-    func dropExited(info: DropInfo) {
-        onHover(false)
+        _ = dropUpdated(info: info)
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
-        DropProposal(operation: .copy)
+        let location = info.location
+        if let payload = coordinator.payload, let kind = libraryDragKind(from: payload) {
+            let resolution = geometry.resolve(location: location, nodes: nodes, dragged: kind)
+            coordinator.update(marker(for: resolution))
+        } else {
+            coordinator.update(.insert(index: geometry.insertionIndex(at: location, itemCount: nodes.count)))
+        }
+        return DropProposal(operation: coordinator.payload != nil ? .move : .copy)
+    }
+
+    func dropExited(info: DropInfo) {
+        coordinator.update(.none)
     }
 
     func performDrop(info: DropInfo) -> Bool {
-        onHover(false)
-        guard let provider = info.itemProviders(for: [.text]).first else { return false }
         let location = info.location
+        if let payload = coordinator.payload {
+            let result: LibraryDropResolution
+            if let kind = libraryDragKind(from: payload) {
+                result = geometry.resolve(location: location, nodes: nodes, dragged: kind)
+            } else {
+                result = .insert(flatIndex: geometry.insertionIndex(at: location, itemCount: nodes.count))
+            }
+            coordinator.end()
+            guard result != .none else { return true }
+            let mapped = mappedForLibrary(result)
+            withAnimation(PanelMotion.libraryLayout) {
+                model.handleLibraryDrop(payload: payload, resolution: mapped)
+            }
+            return true
+        }
+
+        guard let provider = info.itemProviders(for: [.text]).first else {
+            coordinator.end()
+            return false
+        }
+        coordinator.update(.none)
+        let model = self.model
+        let nodesSnapshot = self.nodes
+        let fullNodesSnapshot = self.fullNodes
+        let geometrySnapshot = self.geometry
         provider.loadObject(ofClass: NSString.self) { object, _ in
             guard let payload = object as? String else { return }
             DispatchQueue.main.async {
-                onDropPayload(payload, target, location.x, tileWidth)
+                let result: LibraryDropResolution
+                if let kind = libraryDragKind(from: payload) {
+                    result = geometrySnapshot.resolve(location: location, nodes: nodesSnapshot, dragged: kind)
+                } else {
+                    result = .insert(flatIndex: geometrySnapshot.insertionIndex(at: location, itemCount: nodesSnapshot.count))
+                }
+                let mapped: LibraryDropResolution
+                if case .insert(let index) = result {
+                    if index < nodesSnapshot.count,
+                       let fullIndex = fullNodesSnapshot.firstIndex(where: { $0.node == nodesSnapshot[index].node }) {
+                        mapped = .insert(flatIndex: fullIndex)
+                    } else {
+                        mapped = .insert(flatIndex: fullNodesSnapshot.count)
+                    }
+                } else {
+                    mapped = result
+                }
+                withAnimation(PanelMotion.libraryLayout) {
+                    model.handleLibraryDrop(payload: payload, resolution: mapped)
+                }
             }
         }
         return true
+    }
+}
+
+/// Draws the insertion caret or the highlighted folder/merge target over the grid without
+/// disturbing tile layout.
+struct LibraryDropOverlay: View {
+    @ObservedObject var markerState: LibraryDropMarkerState
+    let nodes: [FlatLibraryNode]
+    let metrics: LaunchpadGridMetrics
+    let containerWidth: CGFloat
+    let verticalInset: CGFloat
+
+    var body: some View {
+        let geometry = LibraryGridGeometry(
+            metrics: metrics,
+            containerWidth: containerWidth,
+            verticalInset: verticalInset
+        )
+        ZStack(alignment: .topLeading) {
+            switch markerState.marker {
+            case .none:
+                EmptyView()
+            case .insert(let index):
+                let point = insertionPoint(index: index, geometry: geometry)
+                Capsule()
+                    .fill(Color.accentColor)
+                    .frame(width: 3, height: min(64, metrics.tileHeight - 12))
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.65), lineWidth: 0.5))
+                    .shadow(color: Color.accentColor.opacity(0.35), radius: 3, x: 0, y: 1)
+                    .position(x: point.x, y: point.y)
+                    .transition(.opacity)
+            case .focus(let tileIndex, let folderTarget):
+                if tileIndex >= 0, tileIndex < nodes.count {
+                    let rect = geometry.tileRect(at: tileIndex, itemCount: nodes.count)
+                    ZStack(alignment: .topTrailing) {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.10))
+                        Image(systemName: folderTarget ? "arrow.down.circle.fill" : "plus.circle.fill")
+                            .font(.system(size: 19, weight: .bold))
+                            .symbolRenderingMode(.palette)
+                            .foregroundStyle(.white, Color.accentColor)
+                            .offset(x: -2, y: -2)
+                    }
+                    .frame(width: rect.width, height: rect.height)
+                    .position(x: rect.midX, y: rect.midY)
+                    .transition(.opacity.combined(with: .scale(scale: 1.06)))
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .animation(.easeOut(duration: 0.10), value: markerState.marker)
+        .allowsHitTesting(false)
+    }
+
+    private func insertionPoint(index: Int, geometry: LibraryGridGeometry) -> CGPoint {
+        let count = nodes.count
+        guard count > 0 else { return .zero }
+        if index < count {
+            let rect = geometry.tileRect(at: index, itemCount: count)
+            let x = max(4, rect.minX - geometry.columnSpacing / 2 - 1)
+            return CGPoint(x: x, y: rect.midY)
+        }
+        let rect = geometry.tileRect(at: count - 1, itemCount: count)
+        let x = min(max(4, rect.maxX + geometry.columnSpacing / 2 + 1), max(4, containerWidth - 4))
+        return CGPoint(x: x, y: rect.midY)
     }
 }
 
@@ -801,6 +1293,7 @@ final class LaunchpadPanelState: ObservableObject {
     @Published var query: String = ""
     @Published var openFolderID: UUID?
     @Published var shelfDropTargeted = false
+    @Published var topPinDropTargeted = false
 }
 
 struct LaunchpadPanelView: View {
@@ -811,15 +1304,31 @@ struct LaunchpadPanelView: View {
     let onDismiss: () -> Void
 
     @StateObject private var state = LaunchpadPanelState()
+    @StateObject private var libraryDrag = LibraryDropCoordinator()
+    @StateObject private var shelfDrag = PinDragState()
+    @StateObject private var topPinDrag = PinDragState()
     @FocusState private var searchFocused: Bool
+
+    private static let topPinnedBarHeight: CGFloat = 74
+    private static let topPinnedRowSpacing: CGFloat = 8
 
     private var dock: DockConfig? {
         model.config.displays[displayUUID]?.docks.first(where: { $0.id == dockID })
     }
     private var edge: Edge { dock?.edge ?? .left }
     private var library: AppLibrary { model.config.library }
-    /// All apps/folders in reading order across the stored pages; the panel scrolls vertically.
-    private var flatNodes: [FlatLibraryNode] { LibraryOps.flattenedNodes(in: library) }
+    private var pinnedTopApps: [String] {
+        library.pinnedTopApps.filter { library.apps[$0] != nil }
+    }
+    /// Apps/folders in reading order for the scrolling grid, with top-pinned apps removed (they
+    /// live in the fixed top bar and return to their original stack position when unpinned).
+    private var flatNodes: [FlatLibraryNode] {
+        let pinned = Set(pinnedTopApps)
+        return LibraryOps.flattenedNodes(in: library).filter { entry in
+            if case .app(let appID) = entry.node, pinned.contains(appID) { return false }
+            return true
+        }
+    }
     private var trimmedQuery: String { state.query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var searchResults: [LibrarySearchResult] {
         trimmedQuery.isEmpty ? [] : LibrarySearch.search(library: library, query: trimmedQuery)
@@ -827,10 +1336,25 @@ struct LaunchpadPanelView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let metrics = LaunchpadGridMetrics.metrics(for: geometry.size)
+            let metrics = LaunchpadGridMetrics.metrics(
+                for: geometry.size,
+                iconSize: CGFloat(dock?.appearance.panelIconSize ?? DockAppearance.defaultPanelIconSize),
+                spacing: CGFloat(dock?.appearance.panelSpacing ?? DockAppearance.defaultPanelSpacing)
+            )
             VStack(spacing: LaunchpadGridMetrics.sectionSpacing) {
                 header
                     .frame(height: LaunchpadGridMetrics.headerHeight)
+                    .overlay {
+                        if pinnedTopApps.isEmpty && libraryDrag.isDragging {
+                            topPinDropPlaceholder
+                                .transition(.opacity)
+                        }
+                    }
+                    .animation(PanelMotion.quickSwap, value: libraryDrag.isDragging)
+                if !pinnedTopApps.isEmpty {
+                    topPinnedBar(appIDs: pinnedTopApps)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
                 Group {
                     if !trimmedQuery.isEmpty {
                         searchContent(metrics: metrics)
@@ -841,6 +1365,7 @@ struct LaunchpadPanelView: View {
                             folderID: folderID,
                             showBadges: dock?.behavior.showBadges ?? false,
                             metrics: metrics,
+                            dragCoordinator: libraryDrag,
                             onClose: { withAnimation(PanelMotion.contentSwap) { state.openFolderID = nil } },
                             onDismiss: onDismiss
                         )
@@ -849,8 +1374,11 @@ struct LaunchpadPanelView: View {
                             removal: .opacity.combined(with: .scale(scale: 0.96))
                         ))
                     } else {
-                        libraryContent(metrics: metrics)
-                            .transition(.opacity)
+                        libraryContent(
+                            metrics: metrics,
+                            containerWidth: max(0, geometry.size.width - 2 * LaunchpadGridMetrics.horizontalPadding)
+                        )
+                        .transition(.opacity)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -859,6 +1387,7 @@ struct LaunchpadPanelView: View {
                 footer
                     .frame(height: LaunchpadGridMetrics.footerHeight)
             }
+            .animation(PanelMotion.libraryLayout, value: pinnedTopApps)
             .padding(.horizontal, LaunchpadGridMetrics.horizontalPadding)
             .padding(.vertical, LaunchpadGridMetrics.verticalPadding)
             .frame(width: geometry.size.width, height: geometry.size.height, alignment: .top)
@@ -893,6 +1422,11 @@ struct LaunchpadPanelView: View {
             model.logSearchQueryChanged(query: newValue, resultCount: count)
         }
         .onExitCommand { onDismiss() }
+        .onDisappear {
+            shelfDrag.end()
+            topPinDrag.end()
+            libraryDrag.end()
+        }
     }
 
     // MARK: Header
@@ -977,19 +1511,18 @@ struct LaunchpadPanelView: View {
                 .transition(.opacity.combined(with: .scale(scale: 0.98)))
             } else {
                 ScrollView {
-                    LazyVGrid(columns: launchpadGridColumns(metrics), alignment: .center, spacing: LaunchpadGridMetrics.rowSpacing) {
+                    LazyVGrid(columns: launchpadGridColumns(metrics), alignment: .center, spacing: metrics.rowSpacing) {
                         ForEach(searchResults, id: \.appID) { result in
                             VStack(spacing: 2) {
                                 AppTileView(
                                     model: model,
                                     appID: result.appID,
-                                    iconSize: LaunchpadGridMetrics.iconSize,
+                                    iconSize: metrics.iconSize,
                                     showLabel: true,
                                     showRunningIndicator: true,
                                     showBadge: dock?.behavior.showBadges ?? false,
                                     onTap: {
-                                        model.launchApp(result.appID)
-                                        onDismiss()
+                                        launchAppWithFeedback(result.appID)
                                     }
                                 )
                                 if let folderName = result.folderName {
@@ -997,10 +1530,22 @@ struct LaunchpadPanelView: View {
                                         .font(.system(size: 9.5, weight: .medium))
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
-                                        .frame(width: LaunchpadGridMetrics.tileWidth - 8)
+                                        .frame(width: metrics.tileWidth - 8)
                                 }
                             }
-                            .frame(width: LaunchpadGridMetrics.tileWidth, alignment: .top)
+                            .frame(width: metrics.tileWidth, alignment: .top)
+                            .contentShape(Rectangle())
+                            .onDrag {
+                                libraryDrag.begin(payload: DragPayload.app(result.appID))
+                                return NSItemProvider(object: DragPayload.app(result.appID) as NSString)
+                            }
+                            .contextMenu {
+                                launchpadAppContextMenu(
+                                    model: model,
+                                    appID: result.appID,
+                                    onOpen: { launchAppImmediately(result.appID) }
+                                )
+                            }
                         }
                     }
                     .padding(.vertical, 4)
@@ -1014,42 +1559,81 @@ struct LaunchpadPanelView: View {
 
     // MARK: Library grid (continuous vertical scroll)
 
-    private func libraryContent(metrics: LaunchpadGridMetrics) -> some View {
+    private func libraryContent(metrics: LaunchpadGridMetrics, containerWidth: CGFloat) -> some View {
         let nodes = flatNodes
+        let fullNodes = LibraryOps.flattenedNodes(in: library)
+        let verticalInset: CGFloat = 4
+        let reservedTop = pinnedTopApps.isEmpty
+            ? 0
+            : Self.topPinnedBarHeight + LaunchpadGridMetrics.sectionSpacing
+        let minGridHeight = max(0, metrics.gridHeight - reservedTop)
         return Group {
             if nodes.isEmpty {
-                emptyLibraryView
+                if pinnedTopApps.isEmpty {
+                    emptyLibraryView
+                } else {
+                    Color.clear
+                }
             } else {
                 ScrollView(.vertical, showsIndicators: true) {
-                    LazyVGrid(columns: launchpadGridColumns(metrics), alignment: .center, spacing: LaunchpadGridMetrics.rowSpacing) {
-                        ForEach(Array(nodes.enumerated()), id: \.offset) { _, entry in
+                    LazyVGrid(columns: launchpadGridColumns(metrics), alignment: .center, spacing: metrics.rowSpacing) {
+                        ForEach(Array(nodes.enumerated()), id: \.element.node.libraryIdentity) { _, entry in
                             LibraryNodeTile(
                                 model: model,
                                 node: entry.node,
-                                pageIndex: entry.pageIndex,
                                 showBadges: dock?.behavior.showBadges ?? false,
+                                metrics: metrics,
+                                dragCoordinator: libraryDrag,
                                 onOpenFolder: { folderID in
-                                    withAnimation(PanelMotion.contentSwap) { state.openFolderID = folderID }
+                                    openFolder(folderID)
                                 },
                                 onLaunch: { appID in
-                                    model.launchApp(appID)
-                                    onDismiss()
+                                    launchAppWithFeedback(appID)
                                 }
                             )
+                            .contextMenu {
+                                switch entry.node {
+                                case .app(let appID):
+                                    launchpadAppContextMenu(
+                                        model: model,
+                                        appID: appID,
+                                        onOpen: { launchAppImmediately(appID) }
+                                    )
+                                case .folder(let folderID):
+                                    Button(L10n.t(.contextOpenFolder)) { openFolder(folderID) }
+                                }
+                            }
                         }
                     }
-                    .padding(.vertical, 4)
+                    .padding(.vertical, verticalInset)
                     .frame(maxWidth: .infinity)
+                    .frame(minHeight: minGridHeight, alignment: .top)
+                    .contentShape(Rectangle())
+                    .overlay(alignment: .topLeading) {
+                        LibraryDropOverlay(
+                            markerState: libraryDrag.marker,
+                            nodes: nodes,
+                            metrics: metrics,
+                            containerWidth: containerWidth,
+                            verticalInset: verticalInset
+                        )
+                    }
+                    .onDrop(
+                        of: [.text],
+                        delegate: LibraryGridDropDelegate(
+                            model: model,
+                            coordinator: libraryDrag,
+                            metrics: metrics,
+                            containerWidth: containerWidth,
+                            verticalInset: verticalInset,
+                            nodes: nodes,
+                            fullNodes: fullNodes
+                        )
+                    )
+                    .animation(PanelMotion.libraryLayout, value: nodes)
                 }
                 .scrollBounceBehavior(.basedOnSize)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .onDrop(of: [.text], isTargeted: nil) { providers in
-                    loadFirstString(from: providers) { payload in
-                        // Append to the end of the flattened library (last stored page).
-                        model.handleLibraryDropToEnd(payload: payload, page: max(0, library.pages.count - 1))
-                    }
-                    return true
-                }
             }
         }
     }
@@ -1146,11 +1730,19 @@ struct LaunchpadPanelView: View {
             )
         )
         .onDrop(of: [.text], isTargeted: $state.shelfDropTargeted) { providers in
+            if let source = shelfDrag.sourceIndex {
+                shelfDrag.end()
+                handleShelfDropToEnd(source)
+                return true
+            }
             loadFirstString(from: providers) { payload in
-                if let parsed = DragPayload.parseApp(payload) {
-                    model.pinAppToDock(appID: parsed.appID, displayUUID: displayUUID, dockID: dockID)
-                } else if let folderID = DragPayload.parseFolder(payload) {
-                    model.pinFolderToDock(folderID: folderID, displayUUID: displayUUID, dockID: dockID)
+                libraryDrag.end()
+                withAnimation(PanelMotion.libraryLayout) {
+                    if let parsed = DragPayload.parseApp(payload) {
+                        model.pinAppToDock(appID: parsed.appID, displayUUID: displayUUID, dockID: dockID)
+                    } else if let folderID = DragPayload.parseFolder(payload) {
+                        model.pinFolderToDock(folderID: folderID, displayUUID: displayUUID, dockID: dockID)
+                    }
                 }
             }
             return true
@@ -1171,13 +1763,15 @@ struct LaunchpadPanelView: View {
                     .transition(.opacity)
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
+                    let entries = pinnedStripEntries(pinned)
                     HStack(spacing: 4) {
-                        ForEach(Array(pinned.enumerated()), id: \.offset) { _, item in
-                            shelfItem(item)
+                        ForEach(entries) { entry in
+                            shelfCell(entry.item, index: entry.index)
                         }
                     }
                     .padding(.vertical, 2)
                     .padding(.horizontal, 1)
+                    .animation(PanelMotion.libraryLayout, value: pinned)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .frame(height: 28)
@@ -1185,6 +1779,112 @@ struct LaunchpadPanelView: View {
             }
         }
         .animation(PanelMotion.quickSwap, value: pinned.isEmpty)
+    }
+
+    @ViewBuilder
+    private func shelfCell(_ item: PinnedItem, index: Int) -> some View {
+        let cell = shelfItem(item)
+            .frame(width: item == .separator ? 8 : 24, height: 24, alignment: .center)
+            .contentShape(Rectangle())
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.14))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Color.accentColor.opacity(0.85), lineWidth: 1.5)
+                    )
+                    .opacity(shelfDrag.hoverIndex == index ? 1 : 0)
+                    .animation(PanelMotion.dropHighlight, value: shelfDrag.hoverIndex)
+                    .allowsHitTesting(false)
+            )
+        Group {
+            switch item {
+            case .app(let appID):
+                cell.dockTileTapFeedback { launchAppWithFeedback(appID) }
+            case .folder(let folderID):
+                cell.dockTileTapFeedback { openFolder(folderID) }
+            case .launcher, .separator:
+                cell
+            }
+        }
+        .onDrag {
+            shelfDrag.begin(at: index)
+            return PinnedDragType.makeProvider()
+        }
+        .contextMenu {
+            shelfContextMenu(for: item, at: index)
+        }
+        .onDrop(
+            of: [.text],
+            delegate: PinItemDropDelegate(
+                targetIndex: index,
+                dragState: shelfDrag,
+                onReorder: { source, target in
+                    withAnimation(PanelMotion.libraryLayout) {
+                        model.movePin(displayUUID: displayUUID, dockID: dockID, from: source, to: target)
+                    }
+                },
+                onExternalPayload: { payload, target in
+                    handleShelfExternalDrop(payload: payload, at: target, targetItem: item)
+                }
+            )
+        )
+        .transition(
+            .asymmetric(
+                insertion: .scale(scale: 0.72).combined(with: .opacity),
+                removal: .scale(scale: 0.55).combined(with: .opacity)
+            )
+        )
+    }
+
+    @ViewBuilder
+    private func shelfContextMenu(for item: PinnedItem, at index: Int) -> some View {
+        switch item {
+        case .launcher, .separator:
+            Button(L10n.t(.contextUnpin)) { unpinShelf(at: index) }
+        case .folder(let folderID):
+            Button(L10n.t(.contextOpenFolder)) { openFolder(folderID) }
+            Divider()
+            Button(L10n.t(.contextUnpin)) { unpinShelf(at: index) }
+        case .app(let appID):
+            launchpadAppContextMenu(
+                model: model,
+                appID: appID,
+                onOpen: { launchAppImmediately(appID) }
+            )
+            Divider()
+            Button(L10n.t(.contextUnpin)) { unpinShelf(at: index) }
+        }
+    }
+
+    private func unpinShelf(at index: Int) {
+        withAnimation(PanelMotion.libraryLayout) {
+            model.removePin(displayUUID: displayUUID, dockID: dockID, at: index)
+        }
+    }
+
+    private func handleShelfExternalDrop(payload: String, at index: Int, targetItem: PinnedItem) {
+        libraryDrag.end()
+        withAnimation(PanelMotion.libraryLayout) {
+            if let parsed = DragPayload.parseApp(payload) {
+                if case .folder(let folderID) = targetItem {
+                    model.dropAppOnPinnedFolder(payload: payload, folderID: folderID)
+                } else {
+                    model.insertPin(item: .app(parsed.appID), at: index, displayUUID: displayUUID, dockID: dockID)
+                }
+            } else if let folderID = DragPayload.parseFolder(payload) {
+                model.insertPin(item: .folder(folderID), at: index, displayUUID: displayUUID, dockID: dockID)
+            }
+        }
+    }
+
+    private func handleShelfDropToEnd(_ source: Int) {
+        guard let dock else { return }
+        let last = dock.pinned.count - 1
+        guard last >= 0, source != last else { return }
+        withAnimation(PanelMotion.libraryLayout) {
+            model.movePin(displayUUID: displayUUID, dockID: dockID, from: source, to: last)
+        }
     }
 
     @ViewBuilder
@@ -1220,7 +1920,174 @@ struct LaunchpadPanelView: View {
         }
     }
 
+    // MARK: Top pinned apps
+
+    private func topPinnedBar(appIDs: [String]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                ForEach(Array(appIDs.enumerated()), id: \.element) { index, appID in
+                    topPinnedCell(appID, index: index)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(height: Self.topPinnedBarHeight)
+        .frame(maxWidth: .infinity)
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(state.topPinDropTargeted ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.05))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(
+                    state.topPinDropTargeted ? Color.accentColor.opacity(0.85) : Color.primary.opacity(0.10),
+                    style: StrokeStyle(lineWidth: state.topPinDropTargeted ? 1.5 : 1, dash: state.topPinDropTargeted ? [] : [4, 3])
+                )
+                .allowsHitTesting(false)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .onDrop(of: [.text], isTargeted: $state.topPinDropTargeted) { providers in
+            handleTopPinContainerDrop(providers)
+        }
+        .animation(PanelMotion.dropHighlight, value: state.topPinDropTargeted)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(L10n.t(.contextPinToTop))
+    }
+
+    private func topPinnedCell(_ appID: String, index: Int) -> some View {
+        AppTileView(
+            model: model,
+            appID: appID,
+            iconSize: 44,
+            showLabel: true,
+            showRunningIndicator: true,
+            showBadge: dock?.behavior.showBadges ?? false,
+            onTap: { launchAppWithFeedback(appID) }
+        )
+        .frame(width: 88, alignment: .top)
+        .contentShape(Rectangle())
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.accentColor.opacity(0.14))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.accentColor.opacity(0.85), lineWidth: 2)
+                )
+                .opacity(topPinDrag.hoverIndex == index ? 1 : 0)
+                .animation(PanelMotion.dropHighlight, value: topPinDrag.hoverIndex)
+                .allowsHitTesting(false)
+        )
+        .onDrag {
+            topPinDrag.begin(at: index)
+            libraryDrag.begin(payload: DragPayload.app(appID))
+            return PinnedDragType.makeProvider()
+        }
+        .contextMenu {
+            launchpadAppContextMenu(
+                model: model,
+                appID: appID,
+                onOpen: { launchAppImmediately(appID) }
+            )
+        }
+        .onDrop(
+            of: [.text],
+            delegate: PinItemDropDelegate(
+                targetIndex: index,
+                dragState: topPinDrag,
+                onReorder: { source, target in
+                    libraryDrag.end()
+                    withAnimation(PanelMotion.libraryLayout) {
+                        model.moveTopPin(from: source, to: target)
+                    }
+                },
+                onExternalPayload: { payload, target in
+                    handleTopPinPayload(payload, at: target)
+                }
+            )
+        )
+        .transition(
+            .asymmetric(
+                insertion: .scale(scale: 0.78).combined(with: .opacity),
+                removal: .scale(scale: 0.68).combined(with: .opacity)
+            )
+        )
+    }
+
+    private var topPinDropPlaceholder: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(state.topPinDropTargeted ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.05))
+            Image(systemName: "pin.fill")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(state.topPinDropTargeted ? Color.accentColor : Color.secondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(
+                    state.topPinDropTargeted ? Color.accentColor.opacity(0.85) : Color.primary.opacity(0.18),
+                    style: StrokeStyle(lineWidth: state.topPinDropTargeted ? 1.5 : 1, dash: state.topPinDropTargeted ? [] : [4, 3])
+                )
+                .allowsHitTesting(false)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .onDrop(of: [.text], isTargeted: $state.topPinDropTargeted) { providers in
+            handleTopPinContainerDrop(providers)
+        }
+        .animation(PanelMotion.dropHighlight, value: state.topPinDropTargeted)
+        .accessibilityLabel(L10n.t(.contextPinToTop))
+    }
+
+    private func handleTopPinPayload(_ payload: String, at index: Int) {
+        libraryDrag.end()
+        guard let parsed = DragPayload.parseApp(payload) else { return }
+        withAnimation(PanelMotion.libraryLayout) {
+            model.insertTopPin(appID: parsed.appID, at: index)
+        }
+    }
+
+    private func handleTopPinContainerDrop(_ providers: [NSItemProvider]) -> Bool {
+        if let source = topPinDrag.sourceIndex {
+            topPinDrag.end()
+            libraryDrag.end()
+            let last = pinnedTopApps.count - 1
+            guard last >= 0, source != last else { return true }
+            withAnimation(PanelMotion.libraryLayout) {
+                model.moveTopPin(from: source, to: last)
+            }
+            return true
+        }
+        let insertionIndex = pinnedTopApps.count
+        loadFirstString(from: providers) { payload in
+            handleTopPinPayload(payload, at: insertionIndex)
+        }
+        return true
+    }
+
     // MARK: Helpers
+
+    private func openFolder(_ folderID: UUID) {
+        withAnimation(PanelMotion.contentSwap) { state.openFolderID = folderID }
+    }
+
+    /// Launches after the tile's press pulse has had time to play; the panel dismisses together
+    /// with the launch so the click is visibly acknowledged.
+    private func launchAppWithFeedback(_ appID: String) {
+        let model = self.model
+        let dismiss = self.onDismiss
+        DispatchQueue.main.asyncAfter(deadline: .now() + PanelMotion.launchTapDelay) {
+            model.launchApp(appID)
+            dismiss()
+        }
+    }
+
+    /// Context-menu launch: no press pulse, so open immediately.
+    private func launchAppImmediately(_ appID: String) {
+        model.launchApp(appID)
+        onDismiss()
+    }
 
     private func applyPendingFolderIfNeeded() {
         if let folderID = model.takePendingOpenFolder(), model.config.library.folders[folderID] != nil {
@@ -1230,25 +2097,28 @@ struct LaunchpadPanelView: View {
     }
 }
 
-// MARK: - Library node tile (merge / folder drop target)
+// MARK: - Library node tile
 
-final class LibraryNodeTileState: ObservableObject {
-    @Published var dropHovered = false
+extension LibraryNode {
+    /// Stable identity across reorders/insertions so SwiftUI animates the right tile.
+    var libraryIdentity: String {
+        switch self {
+        case .app(let appID):
+            return "app:\(appID)"
+        case .folder(let folderID):
+            return "folder:\(folderID.uuidString)"
+        }
+    }
 }
 
 struct LibraryNodeTile: View {
     let model: AppModel
     let node: LibraryNode
-    let pageIndex: Int
     let showBadges: Bool
+    let metrics: LaunchpadGridMetrics
+    let dragCoordinator: LibraryDropCoordinator
     let onOpenFolder: (UUID) -> Void
     let onLaunch: (String) -> Void
-    @StateObject private var state = LibraryNodeTileState()
-
-    private var hoverSymbol: String {
-        if case .folder = node { return "arrow.down.circle.fill" }
-        return "plus.circle.fill"
-    }
 
     var body: some View {
         Group {
@@ -1257,58 +2127,43 @@ struct LibraryNodeTile: View {
                 AppTileView(
                     model: model,
                     appID: appID,
-                    iconSize: LaunchpadGridMetrics.iconSize,
+                    iconSize: metrics.iconSize,
                     showLabel: true,
                     showRunningIndicator: true,
                     showBadge: showBadges,
                     onTap: { onLaunch(appID) }
                 )
-                .onDrag { NSItemProvider(object: DragPayload.app(appID) as NSString) }
+                .onDrag {
+                    dragCoordinator.begin(payload: DragPayload.app(appID))
+                    return NSItemProvider(object: DragPayload.app(appID) as NSString)
+                }
             case .folder(let folderID):
                 if let folder = model.config.library.folders[folderID] {
                     VStack(spacing: 6) {
-                        FolderIconView(model: model, folderID: folderID, size: LaunchpadGridMetrics.iconSize)
+                        FolderIconView(model: model, folderID: folderID, size: metrics.iconSize)
                         Text(folder.name)
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
-                            .frame(width: LaunchpadGridMetrics.tileWidth - 4)
+                            .frame(width: metrics.tileWidth - 4)
                     }
                     .contentShape(Rectangle())
                     .dockTileTapFeedback { onOpenFolder(folderID) }
                     .accessibilityLabel(folder.name)
                     .accessibilityAddTraits(.isButton)
                     .accessibilityAction { onOpenFolder(folderID) }
-                    .onDrag { NSItemProvider(object: DragPayload.folder(folderID) as NSString) }
+                    .onDrag {
+                        dragCoordinator.begin(payload: DragPayload.folder(folderID))
+                        return NSItemProvider(object: DragPayload.folder(folderID) as NSString)
+                    }
                 }
             }
         }
-        .frame(width: LaunchpadGridMetrics.tileWidth, height: LaunchpadGridMetrics.tileHeight, alignment: .top)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(state.dropHovered ? Color.accentColor.opacity(0.10) : Color.clear)
-        )
-        .overlay(alignment: .topTrailing) {
-            if state.dropHovered {
-                Image(systemName: hoverSymbol)
-                    .font(.system(size: 19, weight: .bold))
-                    .symbolRenderingMode(.palette)
-                    .foregroundStyle(.white, Color.accentColor)
-                    .offset(x: -2, y: -2)
-                    .transition(.scale.combined(with: .opacity))
-            }
-        }
-        .scaleEffect(state.dropHovered ? 1.06 : 1)
-        .animation(.spring(response: 0.22, dampingFraction: 0.78), value: state.dropHovered)
-        .onDrop(
-            of: [.text],
-            delegate: NodeDropDelegate(
-                target: node,
-                tileWidth: LaunchpadGridMetrics.tileWidth,
-                onHover: { state.dropHovered = $0 },
-                onDropPayload: { payload, target, locationX, tileWidth in
-                    model.handleLibraryDrop(payload: payload, target: target, locationX: locationX, tileWidth: tileWidth, page: pageIndex)
-                }
+        .frame(width: metrics.tileWidth, height: metrics.tileHeight, alignment: .top)
+        .transition(
+            .asymmetric(
+                insertion: .scale(scale: 0.82).combined(with: .opacity),
+                removal: .scale(scale: 0.72).combined(with: .opacity)
             )
         )
     }
@@ -1325,6 +2180,7 @@ struct FolderOverlayView: View {
     let folderID: UUID
     let showBadges: Bool
     let metrics: LaunchpadGridMetrics
+    let dragCoordinator: LibraryDropCoordinator
     let onClose: () -> Void
     let onDismiss: () -> Void
     @StateObject private var state = FolderOverlayState()
@@ -1356,7 +2212,9 @@ struct FolderOverlayView: View {
                     .lineLimit(1)
                 Spacer(minLength: 6)
                 Button(L10n.t(.dissolveFolder)) {
-                    model.dissolveFolder(folderID)
+                    withAnimation(PanelMotion.libraryLayout) {
+                        model.dissolveFolder(folderID)
+                    }
                     onClose()
                 }
                 .buttonStyle(.plain)
@@ -1368,26 +2226,50 @@ struct FolderOverlayView: View {
             }
 
             ScrollView {
-                LazyVGrid(columns: launchpadGridColumns(metrics), alignment: .center, spacing: LaunchpadGridMetrics.rowSpacing) {
+                LazyVGrid(columns: launchpadGridColumns(metrics), alignment: .center, spacing: metrics.rowSpacing) {
                     ForEach(appIDs, id: \.self) { appID in
                         AppTileView(
                             model: model,
                             appID: appID,
-                            iconSize: LaunchpadGridMetrics.iconSize,
+                            iconSize: metrics.iconSize,
                             showLabel: true,
                             showRunningIndicator: true,
                             showBadge: showBadges,
                             onTap: {
-                                model.launchApp(appID)
-                                onDismiss()
+                                let model = self.model
+                                let dismiss = onDismiss
+                                DispatchQueue.main.asyncAfter(deadline: .now() + PanelMotion.launchTapDelay) {
+                                    model.launchApp(appID)
+                                    dismiss()
+                                }
                             }
                         )
-                        .frame(width: LaunchpadGridMetrics.tileWidth, height: LaunchpadGridMetrics.tileHeight, alignment: .top)
-                        .onDrag { NSItemProvider(object: DragPayload.app(appID, sourceFolder: folderID) as NSString) }
+                        .frame(width: metrics.tileWidth, height: metrics.tileHeight, alignment: .top)
+                        .onDrag {
+                            dragCoordinator.begin(payload: DragPayload.app(appID, sourceFolder: folderID))
+                            return NSItemProvider(object: DragPayload.app(appID, sourceFolder: folderID) as NSString)
+                        }
+                        .contextMenu {
+                            launchpadAppContextMenu(
+                                model: model,
+                                appID: appID,
+                                onOpen: {
+                                    model.launchApp(appID)
+                                    onDismiss()
+                                }
+                            )
+                        }
+                        .transition(
+                            .asymmetric(
+                                insertion: .scale(scale: 0.82).combined(with: .opacity),
+                                removal: .scale(scale: 0.72).combined(with: .opacity)
+                            )
+                        )
                     }
                 }
                 .padding(.vertical, 4)
                 .frame(maxWidth: .infinity)
+                .animation(PanelMotion.libraryLayout, value: appIDs)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -1409,8 +2291,11 @@ struct FolderOverlayView: View {
             )
             .onDrop(of: [.text], isTargeted: $state.dropTargeted) { providers in
                 loadFirstString(from: providers) { payload in
+                    dragCoordinator.end()
                     if let parsed = DragPayload.parseApp(payload) {
-                        model.moveAppOutOfFolder(appID: parsed.appID, folderID: folderID)
+                        withAnimation(PanelMotion.libraryLayout) {
+                            model.moveAppOutOfFolder(appID: parsed.appID, folderID: folderID)
+                        }
                     }
                 }
                 return true
@@ -1418,5 +2303,8 @@ struct FolderOverlayView: View {
             .animation(PanelMotion.dropHighlight, value: state.dropTargeted)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onDisappear {
+            dragCoordinator.end()
+        }
     }
 }

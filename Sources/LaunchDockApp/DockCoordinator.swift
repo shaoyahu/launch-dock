@@ -34,6 +34,7 @@ final class DockCoordinator {
     func start() {
         guard !started else { return }
         started = true
+        model.onMinimizedWindowsChanged = { [weak self] in self?.refreshAll() }
         nativePrefs = NativeDockPrefsReader.read()
         lastAccessibilityTrusted = AccessibilityPermission.isTrusted()
         nativeDockMonitor.update(
@@ -180,11 +181,13 @@ final class DockCoordinator {
             for dock in profile.docks where !seenEdges.contains(dock.edge) {
                 seenEdges.insert(dock.edge)
                 let key = "\(displayUUID)|\(dock.id.uuidString)"
+                let mirroredWindowCount = dock.behavior.showMinimizedWindows ? model.minimizedWindows.count : 0
                 let layout = DockLayoutCalculator.layout(
                     screen: screen,
                     dock: dock,
                     nativeFootprint: footprint,
-                    nativeDockHidden: nativeDockHidden
+                    nativeDockHidden: nativeDockHidden,
+                    mirroredWindowCount: mirroredWindowCount
                 )
                 // Reserving desktop space for other apps only applies on the desktop Space, and an
                 // auto-hiding LaunchDock should float over windows (like an auto-hidden native Dock)

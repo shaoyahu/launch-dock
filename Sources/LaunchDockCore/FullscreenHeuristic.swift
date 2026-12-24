@@ -18,10 +18,45 @@ public struct WindowSnapshot: Equatable, Sendable {
     }
 }
 
-/// Heuristic full-screen detection based on public window-list metadata.
+/// Public Accessibility signal from a standard window's green button: it exposes the
+/// full-screen-button subrole while the window is normal or zoomed/filled, and switches to the
+/// zoom-button subrole only while the window is in a native full-screen Space. Missing or
+/// unknown subroles stay undetermined so callers keep the geometry fallback.
+public enum FullscreenButtonSignal {
+    public static let fullScreenButtonSubrole = "AXFullScreenButton"
+    public static let zoomButtonSubrole = "AXZoomButton"
+
+    public static func isNativeFullscreen(subrole: String?) -> Bool? {
+        guard let subrole else { return nil }
+        switch subrole {
+        case zoomButtonSubrole: return true
+        case fullScreenButtonSubrole: return false
+        default: return nil
+        }
+    }
+}
+
+/// Per-window Accessibility evidence collected by the app layer (top-left global coordinates).
+public struct FullscreenWindowVerdict: Equatable, Sendable {
+    public var ownerPID: Int32
+    public var bounds: CGRect
+    /// true = native full-screen Space, false = positively not fullscreen (zoomed/filled), nil = unknown.
+    public var nativeFullscreen: Bool?
+
+    public init(ownerPID: Int32, bounds: CGRect, nativeFullscreen: Bool?) {
+        self.ownerPID = ownerPID
+        self.bounds = bounds
+        self.nativeFullscreen = nativeFullscreen
+    }
+}
+
+/// Heuristic full-screen detection based on public window-list metadata, refined when
+/// Accessibility is available to tell zoomed/filled windows apart from native full-screen Spaces.
 ///
 /// Limitations (documented in docs/PLAN.md):
-/// - A borderless window that fills the usable area can be mistaken for native full screen.
+/// - Without Accessibility, a borderless or zoomed window that fills the usable area can still
+///   be mistaken for native full screen (geometry cannot tell them apart when the native Dock
+///   auto-hides).
 /// - On the built-in display with a camera housing, a native full-screen window may leave a
 ///   small gap at the top (observed: 39pt with 38pt safe area); the heuristic allows
 ///   `topInset + 6pt`.
@@ -68,6 +103,33 @@ public enum FullscreenHeuristic {
             }
         }
         return fullscreen
+    }
+
+    /// Drops windows that Accessibility positively identifies as zoomed/filled (not a native
+    /// full-screen Space). A window is dropped only when every verdict matching its owner PID and
+    /// frame reports `nativeFullscreen == false`; windows without matching/known verdicts stay
+    /// so the geometry heuristic remains the fallback.
+    public static func verifyingNativeFullscreen(
+        windows: [WindowSnapshot],
+        verdicts: [FullscreenWindowVerdict],
+        tolerance: CGFloat = 6
+    ) -> [WindowSnapshot] {
+        guard !verdicts.isEmpty else { return windows }
+        return windows.filter { window in
+            let matches = verdicts.filter { verdict in
+                verdict.ownerPID == window.ownerPID &&
+                framesNear(verdict.bounds, window.bounds, tolerance: tolerance)
+            }
+            guard !matches.isEmpty else { return true }
+            return !matches.allSatisfy { $0.nativeFullscreen == false }
+        }
+    }
+
+    private static func framesNear(_ a: CGRect, _ b: CGRect, tolerance: CGFloat) -> Bool {
+        abs(a.minX - b.minX) <= tolerance &&
+        abs(a.minY - b.minY) <= tolerance &&
+        abs(a.width - b.width) <= tolerance &&
+        abs(a.height - b.height) <= tolerance
     }
 
     private static func matchesFullscreen(_ window: WindowSnapshot, display: ScreenGeometry, ownPID: Int32) -> Bool {

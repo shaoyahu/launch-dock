@@ -218,9 +218,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = item.button {
-            let image = NSImage(systemSymbolName: "square.grid.3x3.fill", accessibilityDescription: "LaunchDock")
-            image?.isTemplate = true
-            button.image = image
+            button.image = MenuBarGlyph.image()
             button.toolTip = "LaunchDock"
         }
         let menu = NSMenu()

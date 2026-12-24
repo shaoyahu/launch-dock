@@ -15,12 +15,28 @@ public struct AppScanner {
         ]
     }
 
-    public let roots: [URL]
-    public let includeBackgroundApps: Bool
+    /// System bundles that live outside every scanned root folder. Finder sits in
+    /// `/System/Library/CoreServices`; adding that whole folder as a root would flood the library
+    /// with internal helpers, so only Finder is listed explicitly.
+    public static var defaultSystemBundles: [URL] {
+        [SystemApps.finderBundleURL]
+    }
 
-    public init(roots: [URL]? = nil, includeBackgroundApps: Bool = false) {
+    public let roots: [URL]
+    public let systemBundles: [URL]
+    public let includeBackgroundApps: Bool
+    public let language: AppLanguage
+
+    public init(
+        roots: [URL]? = nil,
+        systemBundles: [URL] = AppScanner.defaultSystemBundles,
+        includeBackgroundApps: Bool = false,
+        language: AppLanguage = .english
+    ) {
         self.roots = roots ?? Self.defaultRoots
+        self.systemBundles = systemBundles
         self.includeBackgroundApps = includeBackgroundApps
+        self.language = language
     }
 
     public func scan() -> [ScannedApp] {
@@ -42,12 +58,14 @@ public struct AppScanner {
 
             if !includeBackgroundApps && Self.isBackground(info) { return }
 
-            let displayName = (info["CFBundleDisplayName"] as? String)
-                ?? (info["CFBundleName"] as? String)
-                ?? standardized.deletingPathExtension().lastPathComponent
+            let displayName = AppDisplayName.resolvedName(forBundleAt: standardized, info: info, language: language)
             let isSystem = path.hasPrefix("/System/")
             seenBundleIDs.insert(bundleID)
             results.append(ScannedApp(bundleID: bundleID, name: displayName, path: path, isSystem: isSystem))
+        }
+
+        for bundleURL in systemBundles {
+            consider(bundleURL)
         }
 
         for root in roots {

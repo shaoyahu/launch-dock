@@ -18,7 +18,17 @@ enum PanelMotion {
     static let quickSwap = Animation.easeOut(duration: 0.18)
     static let indicator = Animation.spring(response: 0.24, dampingFraction: 0.72)
     static let dropHighlight = Animation.easeOut(duration: 0.14)
+    /// Strip item insert/remove/reorder: slides the remaining cells and smoothly changes length.
+    static let stripLayout = Animation.spring(response: 0.30, dampingFraction: 0.86)
+    /// Launchpad grid item insert/remove/reorder (folder creation, adding to a folder, sorting).
+    static let libraryLayout = Animation.spring(response: 0.28, dampingFraction: 0.86)
     static let reducedMotionFade = Animation.easeOut(duration: 0.10)
+
+    /// Duration of the AppKit strip window frame animation, matched to `stripLayout`.
+    static let stripResizeDuration: TimeInterval = 0.26
+    /// Short pause before a Launchpad tile launches its app so the press pulse is visible
+    /// before the panel starts dismissing.
+    static let launchTapDelay: TimeInterval = 0.18
 
     /// A hosted panel window is ordered in on an invisible first frame; flip the presence flag on the
     /// next display cycle so SwiftUI animates from that committed hidden state instead of coalescing

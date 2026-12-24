@@ -191,6 +191,68 @@ public enum NativeDockReveal {
     }
 }
 
+/// Pure decision policy for the auto-hidden native Dock reveal state.
+///
+/// Real observation (`NativeDockWindowProbe`) is authoritative whenever available. Pointer
+/// contact alone never reveals: if observation is unavailable, a currently hidden Dock stays
+/// hidden, while a previously confirmed revealed state is kept only while the pointer remains in
+/// the Dock band.
+public enum NativeDockRevealPolicy {
+    /// - Parameters:
+    ///   - observed: real Dock reveal state, or nil when observation is unavailable
+    ///   - currentRevealed: last confirmed state
+    ///   - atEdge: pointer is in the physical Dock edge trigger (kept for callers/tests; it cannot
+    ///     reveal on its own)
+    ///   - pointerInBand: pointer is inside the revealed Dock band
+    /// - Returns: the next revealed state, or nil when the caller should release a previously
+    ///   confirmed revealed state after its hide delay (observation unavailable + pointer left).
+    public static func resolve(
+        observed: Bool?,
+        currentRevealed: Bool,
+        atEdge: Bool,
+        pointerInBand: Bool
+    ) -> Bool? {
+        if let observed { return observed }
+        guard currentRevealed else { return false }
+        return pointerInBand ? true : nil
+    }
+}
+
+/// Public-API observation of the real native Dock reveal state for an auto-hidden Dock.
+///
+/// The Dock's full-screen bar window stays listed in `.optionAll` window snapshots while hidden
+/// with `isOnscreen == false`, and flips to `true` only once the Dock actually starts revealing.
+/// Callers use this signal so LaunchDock waits for the real Dock instead of moving up on pointer
+/// proximity alone.
+public enum NativeDockWindowProbe {
+    /// Window layer of the Dock's full-screen bar window.
+    public static let dockWindowLayer = 20
+
+    /// Window-list evidence. Returns nil when no Dock bar window covering `screen` is listed
+    /// (caller may keep its last confirmed state rather than guessing).
+    public static func revealed(
+        windows: [WindowSnapshot],
+        dockPID: Int32?,
+        screen: ScreenGeometry
+    ) -> Bool? {
+        guard let dockPID, dockPID > 0 else { return nil }
+        let screenRect = screen.cgFrame
+        guard screenRect.width > 0, screenRect.height > 0 else { return nil }
+        let matching = windows.filter { window in
+            window.ownerPID == dockPID &&
+            window.layer == dockWindowLayer &&
+            window.bounds.width >= screenRect.width - 4 &&
+            window.bounds.height >= screenRect.height - 4 &&
+            window.bounds.minX <= screenRect.minX + 2 &&
+            window.bounds.maxX >= screenRect.maxX - 2 &&
+            window.bounds.minY <= screenRect.minY + 2 &&
+            window.bounds.maxY >= screenRect.maxY - 2
+        }
+        guard !matching.isEmpty else { return nil }
+        return matching.contains { $0.isOnscreen }
+    }
+}
+
 public struct DockLayout: Equatable, Sendable {
     public var triggerFrame: CGRect
     public var stripFrame: CGRect
@@ -245,27 +307,36 @@ public enum DockStripCalculator {
     public static let folderLabelHeight: CGFloat = 13
     public static let folderLabelExtraWidth: CGFloat = 18
 
-    public static func metrics(for dock: DockConfig) -> DockStripMetrics {
+    public static func metrics(for dock: DockConfig, mirroredWindowCount: Int = 0) -> DockStripMetrics {
         metrics(
             edge: dock.edge,
             iconSize: CGFloat(dock.appearance.iconSize),
             spacing: CGFloat(dock.appearance.spacing),
             showLabels: dock.appearance.showLabels,
-            pinned: dock.pinned
+            pinned: dock.pinned,
+            mirroredWindowCount: mirroredWindowCount,
+            stripHeight: CGFloat(dock.appearance.stripHeight)
         )
     }
 
+    /// Mirrored minimized-window tiles always show their window title (folder-like label metrics),
+    /// because the title is what distinguishes two windows of the same app without thumbnails.
+    ///
+    /// `stripHeight` is the requested outer thickness of the collapsed strip. Content that needs
+    /// more room (larger icons or labels) still grows the strip; 0 keeps the content-sized default.
     public static func metrics(
         edge: Edge,
         iconSize: CGFloat,
         spacing: CGFloat,
         showLabels: Bool,
-        pinned: [PinnedItem]
+        pinned: [PinnedItem],
+        mirroredWindowCount: Int = 0,
+        stripHeight: CGFloat = 0
     ) -> DockStripMetrics {
         let icon = max(0, iconSize)
         let vertical = edge.isVertical
-        var contentLength: CGFloat = 0
-        var maxCross: CGFloat = 0
+        var segments: [(along: CGFloat, cross: CGFloat)] = []
+        segments.reserveCapacity(pinned.count + max(0, mirroredWindowCount) + 1)
 
         for item in pinned {
             let along: CGFloat
@@ -299,18 +370,35 @@ public enum DockStripCalculator {
                     cross = icon + (showLabels ? labelLength : 0)
                 }
             }
-            contentLength += along
-            maxCross = max(maxCross, cross)
+            segments.append((along, cross))
         }
 
+        let mirrorCount = max(0, mirroredWindowCount)
+        if mirrorCount > 0 {
+            if !pinned.isEmpty {
+                // Decorative hairline (same extent as the draggable separator's grab slot)
+                // separating pinned items from transient mirrored windows.
+                segments.append((separatorGrabLength, separatorCrossLength))
+            }
+            let labelLength = folderLabelGap + folderLabelHeight
+            let labelCross = icon + folderLabelExtraWidth
+            let along = vertical ? icon + labelLength : labelCross
+            let cross = vertical ? labelCross : icon + labelLength
+            for _ in 0..<mirrorCount {
+                segments.append((along, cross))
+            }
+        }
+
+        let contentLength = segments.reduce(0) { $0 + $1.along }
+        let maxCross = segments.map(\.cross).max() ?? 0
         let gap = max(0, spacing)
-        if pinned.count > 1 {
-            contentLength += gap * CGFloat(pinned.count - 1)
-        }
+        let gapsLength = segments.count > 1 ? gap * CGFloat(segments.count - 1) : 0
 
-        let naturalLength = contentLength + 2 * padding
+        let naturalLength = contentLength + gapsLength + 2 * padding
         let length = max(naturalLength, max(minLength, icon + 2 * padding))
-        let thickness = max(minThickness, maxCross + 2 * padding + thicknessExtra)
+        let contentThickness = maxCross + 2 * padding + thicknessExtra
+        let requestedThickness = stripHeight.isFinite ? max(0, stripHeight) : 0
+        let thickness = max(minThickness, contentThickness, requestedThickness)
         return DockStripMetrics(length: length, thickness: thickness)
     }
 }
@@ -319,6 +407,7 @@ public enum DockLayoutCalculator {
     public static let nativeDockGap: CGFloat = 8
     public static let triggerThickness: CGFloat = 4
     public static let panelWidthDefault: CGFloat = 580
+    public static let panelHeightDefault: CGFloat = 440
     /// Minimum distance kept between a strip end and the edge of the usable work area on the
     /// dock's axis. A content-sized strip grows until this breathing margin, then scrolls.
     public static let stripEndMargin: CGFloat = 40
@@ -332,15 +421,18 @@ public enum DockLayoutCalculator {
         screen: ScreenGeometry,
         dock: DockConfig,
         nativeFootprint: NativeDockFootprint?,
-        nativeDockHidden: Bool = false
+        nativeDockHidden: Bool = false,
+        mirroredWindowCount: Int = 0
     ) -> DockLayout {
         layout(
             screen: screen,
             edge: dock.edge,
-            strip: DockStripCalculator.metrics(for: dock),
+            strip: DockStripCalculator.metrics(for: dock, mirroredWindowCount: mirroredWindowCount),
             edgeMargin: CGFloat(dock.appearance.edgeMargin),
             nativeFootprint: nativeFootprint,
-            nativeDockHidden: nativeDockHidden
+            nativeDockHidden: nativeDockHidden,
+            panelWidth: CGFloat(dock.appearance.panelWidth),
+            panelHeight: CGFloat(dock.appearance.panelHeight)
         )
     }
 
@@ -377,7 +469,9 @@ public enum DockLayoutCalculator {
         strip metrics: DockStripMetrics,
         edgeMargin: CGFloat,
         nativeFootprint: NativeDockFootprint?,
-        nativeDockHidden: Bool = false
+        nativeDockHidden: Bool = false,
+        panelWidth: CGFloat = panelWidthDefault,
+        panelHeight: CGFloat = panelHeightDefault
     ) -> DockLayout {
         let frame = screen.frame
         let topInset = screen.topInset
@@ -459,8 +553,8 @@ public enum DockLayoutCalculator {
                 height: length
             )
             let maxPanelWidth = max(240, work.width - localGap - 20)
-            let panelWidth = min(panelWidthDefault, frame.width * 0.55, maxPanelWidth)
-            panel = CGRect(x: x, y: work.minY, width: panelWidth, height: work.height)
+            let resolvedPanelWidth = min(max(240, panelWidth), maxPanelWidth)
+            panel = CGRect(x: x, y: work.minY, width: resolvedPanelWidth, height: work.height)
             edgeOffset = x - frame.minX
 
         case .right:
@@ -474,8 +568,8 @@ public enum DockLayoutCalculator {
                 height: length
             )
             let maxPanelWidth = max(240, work.width - localGap - 20)
-            let panelWidth = min(panelWidthDefault, frame.width * 0.55, maxPanelWidth)
-            panel = CGRect(x: trailing - panelWidth, y: work.minY, width: panelWidth, height: work.height)
+            let resolvedPanelWidth = min(max(240, panelWidth), maxPanelWidth)
+            panel = CGRect(x: trailing - resolvedPanelWidth, y: work.minY, width: resolvedPanelWidth, height: work.height)
             edgeOffset = frame.maxX - trailing
 
         case .bottom:
@@ -489,8 +583,8 @@ public enum DockLayoutCalculator {
                 height: stripThickness
             )
             let maxPanelHeight = max(160, work.height - localGap - 20)
-            let panelHeight = min(440, work.height * 0.55, maxPanelHeight)
-            panel = CGRect(x: work.minX, y: y, width: work.width, height: panelHeight)
+            let resolvedPanelHeight = min(max(160, panelHeight), maxPanelHeight)
+            panel = CGRect(x: work.minX, y: y, width: work.width, height: resolvedPanelHeight)
             edgeOffset = y - frame.minY
 
         case .top:
@@ -504,8 +598,8 @@ public enum DockLayoutCalculator {
                 height: stripThickness
             )
             let maxPanelHeight = max(160, work.height - localGap - 20)
-            let panelHeight = min(440, work.height * 0.55, maxPanelHeight)
-            panel = CGRect(x: work.minX, y: top - panelHeight, width: work.width, height: panelHeight)
+            let resolvedPanelHeight = min(max(160, panelHeight), maxPanelHeight)
+            panel = CGRect(x: work.minX, y: top - resolvedPanelHeight, width: work.width, height: resolvedPanelHeight)
             edgeOffset = frame.maxY - top
         }
 

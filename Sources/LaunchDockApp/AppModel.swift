@@ -52,6 +52,8 @@ final class AppModel: ObservableObject {
     @Published var frontmostBundleID: String?
     @Published var accessibilityTrusted: Bool = false
     @Published var badgeByAppName: [String: String] = [:]
+    /// Windows currently minimized in other apps (mirrored in docks with `showMinimizedWindows`).
+    @Published var minimizedWindows: [MinimizedWindowEntry] = []
     @Published var searchFocusToken: Int = 0
     @Published var openFolderToken: Int = 0
     @Published var pendingOpenFolderID: UUID?
@@ -64,8 +66,11 @@ final class AppModel: ObservableObject {
     let store: ConfigStore
     let accessibility = AccessibilityService()
     let displayManager = DisplayManager()
+    let minimizedWindowMonitor: MinimizedWindowMonitor
 
     var onConfigChanged: (() -> Void)?
+    /// Fired on the main thread when the mirrored minimized-window list changes (layout input).
+    var onMinimizedWindowsChanged: (() -> Void)?
     /// Set by AppDelegate so in-panel buttons can bring up the settings window.
     var onOpenSettings: (() -> Void)?
 
@@ -88,6 +93,10 @@ final class AppModel: ObservableObject {
         self.store = store
         self.logger = logger
         self.config = loaded
+        self.minimizedWindowMonitor = MinimizedWindowMonitor(logger: logger)
+        self.minimizedWindowMonitor.onChange = { [weak self] entries in
+            self?.applyMinimizedWindows(entries)
+        }
         L10n.language = loaded.settings.language
         if case .corrupt(let url) = store.lastLoadIssue {
             statusMessage = L10n.t(.statusConfigCorrupt, url.lastPathComponent)
@@ -114,6 +123,7 @@ final class AppModel: ObservableObject {
         directoryWatcher = nil
         badgeTimer?.invalidate()
         badgeTimer = nil
+        minimizedWindowMonitor.shutdown()
         flushPendingPersistence()
         iconPrewarmGeneration += 1
         for observer in workspaceObservers {
@@ -134,6 +144,7 @@ final class AppModel: ObservableObject {
         config = normalized
         schedulePersistence()
         startOrStopBadgeTimer()
+        updateMinimizedWindowMonitor()
         onConfigChanged?()
     }
 
@@ -187,6 +198,16 @@ final class AppModel: ObservableObject {
         commit(next)
     }
 
+    /// Runs a mutation on a copy and commits only when it reports an actual change. Drag/drop
+    /// no-ops (dropping an item on itself) therefore never trigger a layout refresh.
+    @discardableResult
+    private func mutateConfigIfChanged(_ body: (inout ConfigDocument) -> Bool) -> Bool {
+        var next = config
+        guard body(&next) else { return false }
+        commit(next)
+        return true
+    }
+
     // MARK: Library pagination
 
     /// Re-packs pages to fit the launchpad grid capacity (e.g. 5 × 9 = 45 on the default drawer)
@@ -237,7 +258,8 @@ final class AppModel: ObservableObject {
     private func ensureDefaultProfileIfNeeded() {
         guard config.displays.isEmpty else { return }
         guard let primary = displays.first(where: { $0.isPrimary }) ?? displays.first else { return }
-        let dock = DockConfig(edge: .left, pinned: [.launcher])
+        let behavior = DockBehavior(showBadges: BadgePolicy.defaultShowBadges(masterEnabled: config.settings.experimentalBadgesEnabled))
+        let dock = DockConfig(edge: .left, pinned: [.launcher], behavior: behavior)
         var next = config
         next.displays[primary.uuid] = DisplayProfile(displayUUID: primary.uuid, displayName: primary.name, docks: [dock])
         commit(next)
@@ -299,11 +321,63 @@ final class AppModel: ObservableObject {
             logger.log("accessibility_state_changed", ["role": "launcher", "trusted": trusted])
         }
         startOrStopBadgeTimer()
+        updateMinimizedWindowMonitor()
     }
 
     func requestAccessibility() {
         _ = accessibility.requestPrompt()
         refreshAccessibility()
+    }
+
+    // MARK: Mirrored minimized windows
+
+    private func updateMinimizedWindowMonitor() {
+        let anyDockMirrors = config.displays.values.contains { profile in
+            profile.docks.contains { $0.behavior.showMinimizedWindows }
+        }
+        minimizedWindowMonitor.update(
+            enabled: config.settings.docksVisible && anyDockMirrors,
+            trusted: accessibilityTrusted
+        )
+    }
+
+    private func applyMinimizedWindows(_ entries: [MinimizedWindowEntry]) {
+        guard entries != minimizedWindows else { return }
+        minimizedWindows = entries
+        logger.log("minimized_windows_changed", [
+            "role": "launcher",
+            "count": entries.count
+        ])
+        onMinimizedWindowsChanged?()
+    }
+
+    /// Restores one window mirrored from the native Dock and brings its app forward.
+    func restoreMinimizedWindow(_ entry: MinimizedWindowEntry) {
+        logger.log("minimized_window_restore_requested", [
+            "role": "launcher",
+            "bundle_id": entry.bundleID,
+            "pid": Int(entry.pid)
+        ])
+        minimizedWindowMonitor.restore(id: entry.id) { [weak self] restored in
+            guard let self else { return }
+            guard restored else {
+                self.logger.log("minimized_window_restore_failed", [
+                    "role": "launcher",
+                    "bundle_id": entry.bundleID,
+                    "pid": Int(entry.pid)
+                ])
+                return
+            }
+            if let running = NSRunningApplication(processIdentifier: entry.pid) {
+                if running.isHidden { running.unhide() }
+                running.activate(options: [])
+            }
+            self.logger.log("minimized_window_restored", [
+                "role": "launcher",
+                "bundle_id": entry.bundleID,
+                "pid": Int(entry.pid)
+            ])
+        }
     }
 
     private func startOrStopBadgeTimer() {
@@ -345,7 +419,9 @@ final class AppModel: ObservableObject {
         if enabled && !accessibility.isTrusted {
             _ = accessibility.requestPrompt()
         }
-        mutateConfig { $0.settings.experimentalBadgesEnabled = enabled }
+        mutateConfig { config in
+            BadgePolicy.applyMasterToggle(enabled, to: &config)
+        }
         refreshAccessibility()
         logger.log("badges_toggled", ["role": "launcher", "enabled": enabled, "ax_trusted": accessibility.isTrusted])
     }
@@ -398,7 +474,8 @@ final class AppModel: ObservableObject {
         scanGeneration += 1
         let generation = scanGeneration
         let includeBackgroundApps = config.settings.showBackgroundApps
-        let scanner = AppScanner(includeBackgroundApps: includeBackgroundApps)
+        let language = config.settings.language
+        let scanner = AppScanner(includeBackgroundApps: includeBackgroundApps, language: language)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let scanned = scanner.scan()
             DispatchQueue.main.async {
@@ -408,6 +485,9 @@ final class AppModel: ObservableObject {
                 let removedBackground = includeBackgroundApps
                     ? []
                     : LibraryOps.removeBackgroundAppsFromLibrary(&next.library)
+                if next.settings.language != language {
+                    AppDisplayName.updateLibraryNames(&next.library, language: next.settings.language)
+                }
                 self.iconCache.removeAll()
                 self.scanInProgress = false
                 self.commit(next)
@@ -467,10 +547,16 @@ final class AppModel: ObservableObject {
             }
             mergedApps[bundleID] = item
         }
+        // Legacy Launchpad layouts never list Finder; keep the scanned entry so it stays
+        // searchable and can be pinned again after the import replaces the library.
+        if let finder = existing[SystemApps.finderBundleID] {
+            mergedApps[SystemApps.finderBundleID] = finder
+        }
         next.library.apps = mergedApps
         next.library.folders = imported.folders
         next.library.pages = imported.pages
         next.library.hidden = []
+        AppDisplayName.updateLibraryNames(&next.library, language: next.settings.language)
         iconCache.removeAll()
         commit(next)
         prewarmIcons()
@@ -504,6 +590,21 @@ final class AppModel: ObservableObject {
         }
         iconCache[app.bundleID] = image
         return image
+    }
+
+    /// App icon for a bundle ID that may not be in the library (mirrored minimized windows).
+    func icon(forBundleID bundleID: String) -> NSImage {
+        if let cached = iconCache[bundleID] { return cached }
+        if let app = config.library.apps[bundleID] {
+            return icon(for: app)
+        }
+        if let running = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID }),
+           let image = running.icon {
+            iconCache[bundleID] = image
+            return image
+        }
+        return NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)
+            ?? NSImage(size: NSSize(width: 64, height: 64))
     }
 
     /// Loads application icons off the main thread so the first scroll through the grid does not
@@ -556,6 +657,13 @@ final class AppModel: ObservableObject {
     /// Used by the expanded panel (Launchpad-style): open or bring forward; never minimizes.
     func launchApp(_ bundleID: String) {
         guard let app = config.library.apps[bundleID] else { return }
+        if SystemApps.requiresReopen(bundleID) {
+            // Finder never leaves the running state; reopen brings its windows forward or
+            // opens a window when none is visible.
+            openApp(app)
+            logger.log("app_activated", ["role": "launcher", "bundle_id": bundleID])
+            return
+        }
         if let running = runningApplication(for: bundleID) {
             if running.isHidden { running.unhide() }
             running.activate(options: [])
@@ -569,9 +677,21 @@ final class AppModel: ObservableObject {
     /// System-Dock-style click behavior for a strip icon.
     func handleDockIconTap(_ bundleID: String) {
         guard let app = config.library.apps[bundleID] else { return }
+        let axTrusted = accessibility.isTrusted
+        if SystemApps.requiresReopen(bundleID) {
+            // Always-running Finder has no launch/activate/minimize cycle for us to drive:
+            // reopen through LaunchServices opens a window when none is visible.
+            openApp(app)
+            logger.log("dock_icon_clicked", [
+                "role": "launcher",
+                "bundle_id": bundleID,
+                "intent": "reopen",
+                "ax_trusted": axTrusted
+            ])
+            return
+        }
         let running = runningApplication(for: bundleID)
         let isActive = running?.isActive ?? false
-        let axTrusted = accessibility.isTrusted
         let intent = DockClickResolver.intent(isRunning: running != nil, isActive: isActive, axTrusted: axTrusted)
         switch intent {
         case .launch:
@@ -608,7 +728,8 @@ final class AppModel: ObservableObject {
     /// treat a live target as accepted and let workspace notifications reflect the state.
     @discardableResult
     func hideApp(_ bundleID: String) -> Bool {
-        guard let running = runningApplication(for: bundleID), !running.isTerminated else { return false }
+        guard SystemApps.supportsHideQuit(bundleID),
+              let running = runningApplication(for: bundleID), !running.isTerminated else { return false }
         _ = running.hide()
         logger.log("app_hidden", [
             "role": "launcher",
@@ -620,7 +741,8 @@ final class AppModel: ObservableObject {
     /// Context-menu action: request the represented app to quit.
     @discardableResult
     func quitApp(_ bundleID: String) -> Bool {
-        guard let running = runningApplication(for: bundleID), !running.isTerminated else { return false }
+        guard SystemApps.supportsHideQuit(bundleID),
+              let running = runningApplication(for: bundleID), !running.isTerminated else { return false }
         let requested = running.terminate()
         logger.log("app_quit_requested", [
             "role": "launcher",
@@ -658,8 +780,15 @@ final class AppModel: ObservableObject {
 
     func setLanguage(_ language: AppLanguage) {
         guard config.settings.language != language else { return }
-        updateSettings { $0.language = language }
-        logger.log("language_changed", ["role": "launcher", "language": language.rawValue])
+        var next = config
+        next.settings.language = language
+        let renamed = AppDisplayName.updateLibraryNames(&next.library, language: language)
+        commit(next)
+        logger.log("language_changed", [
+            "role": "launcher",
+            "language": language.rawValue,
+            "renamed_apps": renamed
+        ])
     }
 
     func setShowBackgroundApps(_ enabled: Bool) {
@@ -692,7 +821,8 @@ final class AppModel: ObservableObject {
             statusMessage = L10n.t(.statusAllEdgesOccupied)
             return nil
         }
-        let dock = DockConfig(edge: freeEdge, pinned: [.launcher])
+        let behavior = DockBehavior(showBadges: BadgePolicy.defaultShowBadges(masterEnabled: config.settings.experimentalBadgesEnabled))
+        let dock = DockConfig(edge: freeEdge, pinned: [.launcher], behavior: behavior)
         var next = config
         var profile = next.displays[displayUUID]
             ?? DisplayProfile(displayUUID: displayUUID, displayName: displays.first(where: { $0.uuid == displayUUID })?.name ?? L10n.t(.displayFallback), docks: [])
@@ -899,74 +1029,88 @@ final class AppModel: ObservableObject {
 
     // MARK: Library drag & drop mutations
 
-    func handleLibraryDrop(payload: String, target: LibraryNode, locationX: CGFloat, tileWidth: CGFloat, page: Int) {
+    /// Applies a resolved launchpad grid drop: positional insertion (reordering), creating a
+    /// folder with the target app, or adding the app to an existing folder.
+    func handleLibraryDrop(payload: String, resolution: LibraryDropResolution) {
+        if case .none = resolution { return }
+
         if let folderID = DragPayload.parseFolder(payload) {
-            mutateConfig { doc in
-                _ = LibraryOps.moveNode(.folder(folderID), toPage: page, index: nil, in: &doc.library)
+            guard case .insert(let flatIndex) = resolution else { return }
+            let moved = mutateConfigIfChanged { doc in
+                LibraryOps.moveNodeToFlatIndex(.folder(folderID), flatIndex: flatIndex, in: &doc.library)
+            }
+            if moved {
+                logger.log("library_reordered", [
+                    "role": "launcher",
+                    "kind": "folder",
+                    "folder_id": folderID.uuidString,
+                    "flat_index": flatIndex
+                ])
             }
             return
         }
+
         guard let parsed = DragPayload.parseApp(payload) else { return }
         let appID = parsed.appID
-        let sourceFolder = parsed.sourceFolder
-        let ratio = tileWidth > 0 ? locationX / tileWidth : 0.5
-        // The whole icon (except narrow leading/trailing reorder zones) is a folder target,
-        // so dropping an app onto another app reliably creates a folder like Launchpad.
-        let reorder = ratio < 0.15 || ratio > 0.85
-        var createdFolderID: UUID?
-        var folderTargetAppID: String?
-        var addedToFolderID: UUID?
-        mutateConfig { doc in
-            switch target {
-            case .app(let targetID):
-                if appID == targetID { return }
-                if reorder {
-                    if let sourceFolder {
-                        _ = LibraryOps.removeAppFromFolder(appID: appID, folderID: sourceFolder, toPage: page, in: &doc.library)
-                    }
-                    let moved = LibraryOps.moveTopLevelNode(.app(appID), beforeOrAfter: .app(targetID), after: ratio > 0.85, in: &doc.library)
-                    if !moved {
-                        _ = LibraryOps.moveApp(appID, toPage: page, index: nil, in: &doc.library)
-                    }
-                } else {
-                    if let folderID = LibraryOps.combineApp(appID: appID, with: targetID, in: &doc.library) {
-                        createdFolderID = folderID
-                        folderTargetAppID = targetID
-                    }
-                }
-            case .folder(let folderID):
-                if sourceFolder == folderID { return }
-                if LibraryOps.addApp(appID, toFolder: folderID, in: &doc.library) {
-                    addedToFolderID = folderID
-                }
+        // Dropping an app that currently lives in the Launchpad top bar back into the grid
+        // (or onto a folder) unpins it first so the drop takes effect immediately.
+        if config.library.pinnedTopApps.contains(appID) {
+            let unpinned = mutateConfigIfChanged { doc in
+                LibraryOps.unpinTopApp(appID, in: &doc.library)
+            }
+            if unpinned {
+                logger.log("library_top_unpinned", [
+                    "role": "launcher",
+                    "bundle_id": appID,
+                    "reason": "drag_to_grid"
+                ])
             }
         }
-        if let createdFolderID {
-            logger.log("library_folder_created", [
-                "role": "launcher",
-                "folder_id": createdFolderID.uuidString,
-                "app_id": appID,
-                "target_app_id": folderTargetAppID ?? ""
-            ])
-        } else if let addedToFolderID {
-            logger.log("library_folder_app_added", [
-                "role": "launcher",
-                "folder_id": addedToFolderID.uuidString,
-                "app_id": appID
-            ])
-        }
-    }
-
-    func handleLibraryDropToEnd(payload: String, page: Int) {
-        if let folderID = DragPayload.parseFolder(payload) {
-            mutateConfig { doc in
-                _ = LibraryOps.moveNode(.folder(folderID), toPage: page, index: nil, in: &doc.library)
-            }
+        switch resolution {
+        case .none:
             return
-        }
-        guard let parsed = DragPayload.parseApp(payload) else { return }
-        mutateConfig { doc in
-            _ = LibraryOps.moveApp(parsed.appID, toPage: page, index: nil, in: &doc.library)
+        case .insert(let flatIndex):
+            let moved = mutateConfigIfChanged { doc in
+                LibraryOps.moveNodeToFlatIndex(.app(appID), flatIndex: flatIndex, in: &doc.library)
+            }
+            if moved {
+                logger.log("library_reordered", [
+                    "role": "launcher",
+                    "kind": "app",
+                    "bundle_id": appID,
+                    "flat_index": flatIndex
+                ])
+            }
+        case .combineWithApp(let targetID):
+            var createdFolderID: UUID?
+            let changed = mutateConfigIfChanged { doc in
+                guard let folderID = LibraryOps.combineApp(appID: appID, with: targetID, in: &doc.library) else {
+                    return false
+                }
+                createdFolderID = folderID
+                return true
+            }
+            if changed, let createdFolderID {
+                logger.log("library_folder_created", [
+                    "role": "launcher",
+                    "folder_id": createdFolderID.uuidString,
+                    "app_id": appID,
+                    "target_app_id": targetID
+                ])
+            }
+        case .addToFolder(let folderID):
+            if parsed.sourceFolder == folderID { return }
+            let added = mutateConfigIfChanged { doc in
+                guard let folder = doc.library.folders[folderID], !folder.appIDs.contains(appID) else { return false }
+                return LibraryOps.addApp(appID, toFolder: folderID, in: &doc.library)
+            }
+            if added {
+                logger.log("library_folder_app_added", [
+                    "role": "launcher",
+                    "folder_id": folderID.uuidString,
+                    "app_id": appID
+                ])
+            }
         }
     }
 
@@ -982,6 +1126,52 @@ final class AppModel: ObservableObject {
         guard let parsed = DragPayload.parseApp(payload) else { return }
         mutateConfig { doc in
             _ = LibraryOps.addApp(parsed.appID, toFolder: folderID, in: &doc.library)
+        }
+    }
+
+    // MARK: Launchpad top pinned apps
+
+    func pinTopApp(_ appID: String) {
+        let changed = mutateConfigIfChanged { doc in
+            LibraryOps.pinTopApp(appID, in: &doc.library)
+        }
+        if changed {
+            logger.log("library_top_pinned", ["role": "launcher", "bundle_id": appID])
+        }
+    }
+
+    func unpinTopApp(_ appID: String) {
+        let changed = mutateConfigIfChanged { doc in
+            LibraryOps.unpinTopApp(appID, in: &doc.library)
+        }
+        if changed {
+            logger.log("library_top_unpinned", ["role": "launcher", "bundle_id": appID])
+        }
+    }
+
+    func insertTopPin(appID: String, at index: Int) {
+        let changed = mutateConfigIfChanged { doc in
+            LibraryOps.insertTopApp(appID, at: index, in: &doc.library)
+        }
+        if changed {
+            logger.log("library_top_pinned", [
+                "role": "launcher",
+                "bundle_id": appID,
+                "index": index
+            ])
+        }
+    }
+
+    func moveTopPin(from source: Int, to target: Int) {
+        let changed = mutateConfigIfChanged { doc in
+            LibraryOps.moveTopApp(from: source, to: target, in: &doc.library)
+        }
+        if changed {
+            logger.log("library_top_reordered", [
+                "role": "launcher",
+                "from": source,
+                "to": target
+            ])
         }
     }
 

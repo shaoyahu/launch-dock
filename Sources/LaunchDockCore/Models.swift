@@ -83,23 +83,27 @@ public struct AppLibrary: Codable, Equatable, Sendable {
     public var folders: [UUID: AppFolder]
     public var pages: [[LibraryNode]]
     public var hidden: Set<String>
+    /// Apps pinned to the fixed top area of the Launchpad panel (always visible while scrolling).
+    public var pinnedTopApps: [String]
 
     public init(
         apps: [String: AppItem] = [:],
         folders: [UUID: AppFolder] = [:],
         pages: [[LibraryNode]] = [[]],
-        hidden: Set<String> = []
+        hidden: Set<String> = [],
+        pinnedTopApps: [String] = []
     ) {
         self.apps = apps
         self.folders = folders
         self.pages = pages
         self.hidden = hidden
+        self.pinnedTopApps = pinnedTopApps
     }
 
     public static var empty: AppLibrary { AppLibrary() }
 
     private enum CodingKeys: String, CodingKey {
-        case apps, folders, pages, hidden
+        case apps, folders, pages, hidden, pinnedTopApps
     }
 
     public init(from decoder: Decoder) throws {
@@ -118,6 +122,7 @@ public struct AppLibrary: Codable, Equatable, Sendable {
         let decodedPages = try container.decodeIfPresent([[LibraryNode]].self, forKey: .pages) ?? [[]]
         pages = decodedPages.isEmpty ? [[]] : decodedPages
         hidden = try container.decodeIfPresent(Set<String>.self, forKey: .hidden) ?? []
+        pinnedTopApps = try container.decodeIfPresent([String].self, forKey: .pinnedTopApps) ?? []
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -130,6 +135,7 @@ public struct AppLibrary: Codable, Equatable, Sendable {
         try container.encode(folderMap, forKey: .folders)
         try container.encode(pages, forKey: .pages)
         try container.encode(hidden, forKey: .hidden)
+        try container.encode(pinnedTopApps, forKey: .pinnedTopApps)
     }
 }
 
@@ -168,38 +174,85 @@ public enum PinnedReorder {
 }
 
 public struct DockAppearance: Codable, Equatable, Sendable {
-    /// Icon size in points, clamped to 28...96.
+    public static let defaultIconSize: Double = 48
+    public static let defaultSpacing: Double = 10
+    public static let defaultStripHeight: Double = 76
+    public static let defaultPanelWidth: Double = 580
+    public static let defaultPanelHeight: Double = 440
+    public static let defaultPanelIconSize: Double = 58
+    public static let defaultPanelSpacing: Double = 12
+
+    /// Collapsed-strip icon size in points, clamped to 28...96.
     public var iconSize: Double
-    /// Spacing between dock icons in points.
+    /// Spacing between collapsed-strip items in points, clamped to 0...32.
     public var spacing: Double
     public var showLabels: Bool
     /// Distance between the dock content and the screen edge (0...40pt).
     /// When a native Dock shares the edge, this is added on top of
     /// `nativeDockThickness + 8pt`.
     public var edgeMargin: Double
+    /// Collapsed-strip thickness in points (height on bottom/top, width on left/right),
+    /// clamped to 64...160. Content still grows the strip when icons or labels need more room.
+    public var stripHeight: Double
+    /// Expanded Launchpad panel width on left/right edges, clamped to 280...900.
+    public var panelWidth: Double
+    /// Expanded Launchpad panel height on top/bottom edges, clamped to 180...900.
+    public var panelHeight: Double
+    /// Expanded Launchpad grid icon size in points, clamped to 28...96.
+    public var panelIconSize: Double
+    /// Spacing between Launchpad grid tiles in points, clamped to 0...40.
+    public var panelSpacing: Double
 
-    public init(iconSize: Double = 48, spacing: Double = 10, showLabels: Bool = false, edgeMargin: Double = 0) {
+    public init(
+        iconSize: Double = DockAppearance.defaultIconSize,
+        spacing: Double = DockAppearance.defaultSpacing,
+        showLabels: Bool = false,
+        edgeMargin: Double = 0,
+        stripHeight: Double = DockAppearance.defaultStripHeight,
+        panelWidth: Double = DockAppearance.defaultPanelWidth,
+        panelHeight: Double = DockAppearance.defaultPanelHeight,
+        panelIconSize: Double = DockAppearance.defaultPanelIconSize,
+        panelSpacing: Double = DockAppearance.defaultPanelSpacing
+    ) {
         self.iconSize = Self.clampIcon(iconSize)
         self.spacing = Self.clampSpacing(spacing)
         self.showLabels = showLabels
         self.edgeMargin = Self.clampMargin(edgeMargin)
+        self.stripHeight = Self.clampStripHeight(stripHeight)
+        self.panelWidth = Self.clampPanelWidth(panelWidth)
+        self.panelHeight = Self.clampPanelHeight(panelHeight)
+        self.panelIconSize = Self.clampPanelIconSize(panelIconSize)
+        self.panelSpacing = Self.clampPanelSpacing(panelSpacing)
     }
 
-    private enum CodingKeys: String, CodingKey { case iconSize, spacing, showLabels, edgeMargin }
+    private enum CodingKeys: String, CodingKey {
+        case iconSize, spacing, showLabels, edgeMargin
+        case stripHeight, panelWidth, panelHeight, panelIconSize, panelSpacing
+    }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.init(
-            iconSize: try c.decodeIfPresent(Double.self, forKey: .iconSize) ?? 48,
-            spacing: try c.decodeIfPresent(Double.self, forKey: .spacing) ?? 10,
+            iconSize: try c.decodeIfPresent(Double.self, forKey: .iconSize) ?? Self.defaultIconSize,
+            spacing: try c.decodeIfPresent(Double.self, forKey: .spacing) ?? Self.defaultSpacing,
             showLabels: try c.decodeIfPresent(Bool.self, forKey: .showLabels) ?? false,
-            edgeMargin: try c.decodeIfPresent(Double.self, forKey: .edgeMargin) ?? 0
+            edgeMargin: try c.decodeIfPresent(Double.self, forKey: .edgeMargin) ?? 0,
+            stripHeight: try c.decodeIfPresent(Double.self, forKey: .stripHeight) ?? Self.defaultStripHeight,
+            panelWidth: try c.decodeIfPresent(Double.self, forKey: .panelWidth) ?? Self.defaultPanelWidth,
+            panelHeight: try c.decodeIfPresent(Double.self, forKey: .panelHeight) ?? Self.defaultPanelHeight,
+            panelIconSize: try c.decodeIfPresent(Double.self, forKey: .panelIconSize) ?? Self.defaultPanelIconSize,
+            panelSpacing: try c.decodeIfPresent(Double.self, forKey: .panelSpacing) ?? Self.defaultPanelSpacing
         )
     }
 
     public static func clampIcon(_ value: Double) -> Double { min(max(value, 28), 96) }
     public static func clampSpacing(_ value: Double) -> Double { min(max(value, 0), 32) }
     public static func clampMargin(_ value: Double) -> Double { min(max(value, 0), 40) }
+    public static func clampStripHeight(_ value: Double) -> Double { min(max(value, 64), 160) }
+    public static func clampPanelWidth(_ value: Double) -> Double { min(max(value, 280), 900) }
+    public static func clampPanelHeight(_ value: Double) -> Double { min(max(value, 180), 900) }
+    public static func clampPanelIconSize(_ value: Double) -> Double { min(max(value, 28), 96) }
+    public static func clampPanelSpacing(_ value: Double) -> Double { min(max(value, 0), 40) }
 }
 
 public struct DockBehavior: Codable, Equatable, Sendable {
@@ -210,6 +263,8 @@ public struct DockBehavior: Codable, Equatable, Sendable {
     public var hideDelay: Double
     public var showRunningIndicators: Bool
     public var showBadges: Bool
+    /// Mirror windows minimized to the native Dock as extra items in this dock's strip (opt-in, Accessibility).
+    public var showMinimizedWindows: Bool
 
     public init(
         hideInFullscreen: Bool = true,
@@ -217,7 +272,8 @@ public struct DockBehavior: Codable, Equatable, Sendable {
         revealDelay: Double = 0.08,
         hideDelay: Double = 0.45,
         showRunningIndicators: Bool = true,
-        showBadges: Bool = false
+        showBadges: Bool = false,
+        showMinimizedWindows: Bool = false
     ) {
         self.hideInFullscreen = hideInFullscreen
         self.autoHide = autoHide
@@ -225,9 +281,10 @@ public struct DockBehavior: Codable, Equatable, Sendable {
         self.hideDelay = max(0, hideDelay)
         self.showRunningIndicators = showRunningIndicators
         self.showBadges = showBadges
+        self.showMinimizedWindows = showMinimizedWindows
     }
 
-    private enum CodingKeys: String, CodingKey { case hideInFullscreen, autoHide, revealDelay, hideDelay, showRunningIndicators, showBadges }
+    private enum CodingKeys: String, CodingKey { case hideInFullscreen, autoHide, revealDelay, hideDelay, showRunningIndicators, showBadges, showMinimizedWindows }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -237,7 +294,8 @@ public struct DockBehavior: Codable, Equatable, Sendable {
             revealDelay: try c.decodeIfPresent(Double.self, forKey: .revealDelay) ?? 0.08,
             hideDelay: try c.decodeIfPresent(Double.self, forKey: .hideDelay) ?? 0.45,
             showRunningIndicators: try c.decodeIfPresent(Bool.self, forKey: .showRunningIndicators) ?? true,
-            showBadges: try c.decodeIfPresent(Bool.self, forKey: .showBadges) ?? false
+            showBadges: try c.decodeIfPresent(Bool.self, forKey: .showBadges) ?? false,
+            showMinimizedWindows: try c.decodeIfPresent(Bool.self, forKey: .showMinimizedWindows) ?? false
         )
     }
 }
@@ -478,8 +536,8 @@ public enum ConfigValidator {
                 seenEdges.insert(dock.edge)
                 return true
             }
-            let order = Dictionary(uniqueKeysWithValues: Edge.allCases.enumerated().map { ($1, $0) })
-            profile.docks.sort { (order[$0.edge] ?? 0) < (order[$1.edge] ?? 0) }
+            // Keep the stored dock order: it is the order of the dock cards in Settings.
+            // Changing one dock's edge must never reorder the other docks' settings.
             for index in profile.docks.indices {
                 normalizePinned(&profile.docks[index].pinned, library: doc.library)
             }

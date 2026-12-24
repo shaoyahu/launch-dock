@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import CoreGraphics
+import ApplicationServices
 import Carbon
 import ServiceManagement
 import LaunchDockCore
@@ -159,6 +160,55 @@ enum NativeDockPrefsReader {
     }
 }
 
+// MARK: - Public window / Accessibility observations
+
+enum WindowListSnapshot {
+    /// Parses `CGWindowListCopyWindowInfo`. Returns nil when the window-server query fails so
+    /// callers can distinguish "no windows" from "could not read".
+    static func snapshots(options: CGWindowListOption) -> [WindowSnapshot]? {
+        guard let raw = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return nil }
+        return raw.map { item in
+            let layer = (item[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            let pid = (item[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
+            let owner = item[kCGWindowOwnerName as String] as? String ?? ""
+            let onscreen = (item[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? true
+            let bounds = item[kCGWindowBounds as String] as? [String: Any] ?? [:]
+            let rect = CGRect(
+                x: (bounds["X"] as? NSNumber)?.doubleValue ?? 0,
+                y: (bounds["Y"] as? NSNumber)?.doubleValue ?? 0,
+                width: (bounds["Width"] as? NSNumber)?.doubleValue ?? 0,
+                height: (bounds["Height"] as? NSNumber)?.doubleValue ?? 0
+            )
+            return WindowSnapshot(ownerPID: pid, ownerName: owner, layer: layer, bounds: rect, isOnscreen: onscreen)
+        }
+    }
+}
+
+enum AXRead {
+    static func raw(_ element: AXUIElement, _ attribute: CFString) -> CFTypeRef? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success else { return nil }
+        return value
+    }
+
+    static func string(_ element: AXUIElement, _ attribute: CFString) -> String? {
+        raw(element, attribute) as? String
+    }
+
+    /// AX position/size in top-left global display coordinates (same space as CG window bounds).
+    static func frame(of element: AXUIElement) -> CGRect? {
+        guard let positionRef = raw(element, kAXPositionAttribute as CFString),
+              let sizeRef = raw(element, kAXSizeAttribute as CFString),
+              CFGetTypeID(positionRef) == AXValueGetTypeID(),
+              CFGetTypeID(sizeRef) == AXValueGetTypeID() else { return nil }
+        var position = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(positionRef as! AXValue, .cgPoint, &position),
+              AXValueGetValue(sizeRef as! AXValue, .cgSize, &size) else { return nil }
+        return CGRect(origin: position, size: size)
+    }
+}
+
 // MARK: - Fullscreen monitor
 
 final class FullscreenMonitor {
@@ -239,8 +289,15 @@ final class FullscreenMonitor {
             self.regularPolicyCache = nextCache
             var found = Set<String>()
             if !regularPIDs.isEmpty {
+                // With Accessibility granted, veto geometry matches whose window button says the
+                // window is zoomed/filled instead of in a native full-screen Space. Windows whose
+                // state cannot be read keep the geometry fallback.
+                let verdicts = AccessibilityPermission.isTrusted()
+                    ? Self.accessibilityVerdicts(for: regularPIDs)
+                    : []
+                let verifiedWindows = FullscreenHeuristic.verifyingNativeFullscreen(windows: windows, verdicts: verdicts)
                 found = FullscreenHeuristic.fullscreenDisplayUUIDs(
-                    windows: windows,
+                    windows: verifiedWindows,
                     displays: displays,
                     ownPID: ownPID,
                     ownerPIDs: regularPIDs
@@ -258,22 +315,35 @@ final class FullscreenMonitor {
     }
 
     static func windowSnapshots() -> [WindowSnapshot] {
-        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
-        guard let raw = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return [] }
-        return raw.compactMap { item in
-            let layer = (item[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
-            let pid = (item[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
-            let owner = item[kCGWindowOwnerName as String] as? String ?? ""
-            let onscreen = (item[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? true
-            let bounds = item[kCGWindowBounds as String] as? [String: Any] ?? [:]
-            let rect = CGRect(
-                x: (bounds["X"] as? NSNumber)?.doubleValue ?? 0,
-                y: (bounds["Y"] as? NSNumber)?.doubleValue ?? 0,
-                width: (bounds["Width"] as? NSNumber)?.doubleValue ?? 0,
-                height: (bounds["Height"] as? NSNumber)?.doubleValue ?? 0
-            )
-            return WindowSnapshot(ownerPID: pid, ownerName: owner, layer: layer, bounds: rect, isOnscreen: onscreen)
+        WindowListSnapshot.snapshots(options: [.optionOnScreenOnly, .excludeDesktopElements]) ?? []
+    }
+
+    /// Per-window Accessibility verdicts for candidate apps: frame + whether the green button's
+    /// subrole says the window is in a native full-screen Space. Query failures contribute no
+    /// verdict, leaving the geometry heuristic untouched.
+    private static func accessibilityVerdicts(for pids: Set<Int32>) -> [FullscreenWindowVerdict] {
+        var verdicts: [FullscreenWindowVerdict] = []
+        for pid in pids {
+            let appElement = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(appElement, 0.25)
+            guard let windows = AXRead.raw(appElement, kAXWindowsAttribute as CFString) as? [AXUIElement] else { continue }
+            for window in windows {
+                guard let frame = AXRead.frame(of: window) else { continue }
+                let subrole = fullscreenButtonSubrole(of: window)
+                verdicts.append(FullscreenWindowVerdict(
+                    ownerPID: pid,
+                    bounds: frame,
+                    nativeFullscreen: FullscreenButtonSignal.isNativeFullscreen(subrole: subrole)
+                ))
+            }
         }
+        return verdicts
+    }
+
+    private static func fullscreenButtonSubrole(of window: AXUIElement) -> String? {
+        guard let buttonRef = AXRead.raw(window, kAXFullScreenButtonAttribute as CFString),
+              CFGetTypeID(buttonRef) == AXUIElementGetTypeID() else { return nil }
+        return AXRead.string(buttonRef as! AXUIElement, kAXSubroleAttribute as CFString)
     }
 }
 
