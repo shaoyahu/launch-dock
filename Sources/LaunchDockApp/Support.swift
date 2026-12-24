@@ -167,20 +167,10 @@ enum WindowListSnapshot {
     /// callers can distinguish "no windows" from "could not read".
     static func snapshots(options: CGWindowListOption) -> [WindowSnapshot]? {
         guard let raw = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return nil }
-        return raw.map { item in
-            let layer = (item[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
-            let pid = (item[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
-            let owner = item[kCGWindowOwnerName as String] as? String ?? ""
-            let onscreen = (item[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? true
-            let bounds = item[kCGWindowBounds as String] as? [String: Any] ?? [:]
-            let rect = CGRect(
-                x: (bounds["X"] as? NSNumber)?.doubleValue ?? 0,
-                y: (bounds["Y"] as? NSNumber)?.doubleValue ?? 0,
-                width: (bounds["Width"] as? NSNumber)?.doubleValue ?? 0,
-                height: (bounds["Height"] as? NSNumber)?.doubleValue ?? 0
-            )
-            return WindowSnapshot(ownerPID: pid, ownerName: owner, layer: layer, bounds: rect, isOnscreen: onscreen)
-        }
+        return WindowSnapshotParser.snapshots(
+            fromWindowInfo: raw,
+            onScreenOnly: options.contains(.optionOnScreenOnly)
+        )
     }
 }
 

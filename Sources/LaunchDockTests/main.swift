@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 import SQLite3
 import LaunchDockCore
 
@@ -1061,6 +1062,57 @@ let tests: [(String, () throws -> Void)] = [
         let externalDock = WindowSnapshot(ownerPID: dockPID, ownerName: "Dock", layer: 20, bounds: CGRect(x: -437, y: -1440, width: 2560, height: 1440), isOnscreen: true)
         try equal(NativeDockWindowProbe.revealed(windows: [externalDock], dockPID: dockPID, screen: primary), nil, "Dock window on another display is not evidence for this screen")
         try equal(NativeDockWindowProbe.revealed(windows: [shown], dockPID: nil, screen: primary), nil, "missing Dock PID yields unknown")
+    }),
+
+    ("geometry.hiddenDockWindowWithoutOnscreenKeyReservesNoBand", {
+        let primary = ScreenGeometry(uuid: "p", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 0, width: 1800, height: 1129), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        let dockPID: Int32 = 418
+        let bounds: [String: Any] = [
+            "X": NSNumber(value: 0),
+            "Y": NSNumber(value: 0),
+            "Width": NSNumber(value: 1800),
+            "Height": NSNumber(value: 1169)
+        ]
+        var rawDockWindow: [String: Any] = [
+            kCGWindowOwnerPID as String: NSNumber(value: dockPID),
+            kCGWindowOwnerName as String: "Dock",
+            kCGWindowLayer as String: NSNumber(value: NativeDockWindowProbe.dockWindowLayer),
+            kCGWindowBounds as String: bounds
+        ]
+
+        // .optionAll omits kCGWindowIsOnscreen for off-screen windows, including the
+        // auto-hidden native Dock's full-screen bar window.
+        let hiddenSnapshots = WindowSnapshotParser.snapshots(fromWindowInfo: [rawDockWindow], onScreenOnly: false)
+        try equal(hiddenSnapshots.count, 1)
+        try equal(hiddenSnapshots[0].isOnscreen, false, "missing kCGWindowIsOnscreen in optionAll means off-screen")
+        try equal(hiddenSnapshots[0].ownerPID, dockPID)
+        try equal(hiddenSnapshots[0].layer, NativeDockWindowProbe.dockWindowLayer)
+        try equal(hiddenSnapshots[0].bounds, CGRect(x: 0, y: 0, width: 1800, height: 1169))
+
+        let observedHidden = NativeDockWindowProbe.revealed(windows: hiddenSnapshots, dockPID: dockPID, screen: primary)
+        try equal(observedHidden, false, "hidden auto-hide Dock is observed as not revealed")
+        let prefs = NativeDockPrefs(autohide: true, orientation: .bottom, tilesize: 47, magnification: false, largesize: 80)
+        let hiddenFootprint = NativeDockCalculator.footprint(for: primary, prefs: prefs, autohideRevealed: observedHidden ?? true)
+        try check(hiddenFootprint == nil, "hidden Dock reserves no band, so LaunchDock sits flush with the edge")
+        let hiddenLayout = DockLayoutCalculator.layout(screen: primary, edge: .bottom, iconSize: 48, edgeMargin: 0, nativeFootprint: hiddenFootprint)
+        try equal(hiddenLayout.edgeOffset, 0, "no extra edge offset while the auto-hidden Dock stays hidden")
+        try equal(hiddenLayout.stripFrame.minY, 0, "bottom strip touches the physical screen edge")
+
+        // Once the Dock actually reveals, the same window reports kCGWindowIsOnscreen = 1.
+        rawDockWindow[kCGWindowIsOnscreen as String] = NSNumber(value: 1)
+        let shownSnapshots = WindowSnapshotParser.snapshots(fromWindowInfo: [rawDockWindow], onScreenOnly: false)
+        try equal(shownSnapshots[0].isOnscreen, true)
+        let observedShown = NativeDockWindowProbe.revealed(windows: shownSnapshots, dockPID: dockPID, screen: primary)
+        try equal(observedShown, true, "revealed Dock is observed as on-screen")
+        let shownFootprint = NativeDockCalculator.footprint(for: primary, prefs: prefs, autohideRevealed: true)
+        try equal(shownFootprint?.thickness, 67, "revealed Dock still reserves its estimated band")
+        try equal(DockLayoutCalculator.layout(screen: primary, edge: .bottom, iconSize: 48, edgeMargin: 0, nativeFootprint: shownFootprint).edgeOffset, 75, "revealed Dock moves LaunchDock up by 67 + 8 gap")
+
+        // An explicit 0 is off-screen too, and .optionOnScreenOnly entries stay visible without the key.
+        rawDockWindow[kCGWindowIsOnscreen as String] = NSNumber(value: 0)
+        try equal(WindowSnapshotParser.snapshots(fromWindowInfo: [rawDockWindow], onScreenOnly: false)[0].isOnscreen, false, "explicit 0 means off-screen")
+        rawDockWindow.removeValue(forKey: kCGWindowIsOnscreen as String)
+        try equal(WindowSnapshotParser.snapshots(fromWindowInfo: [rawDockWindow], onScreenOnly: true)[0].isOnscreen, true, "optionOnScreenOnly entries without the key are visible")
     }),
 
     ("geometry.layoutLeftEdgeAndNativeDockOffset", {

@@ -18,6 +18,39 @@ public struct WindowSnapshot: Equatable, Sendable {
     }
 }
 
+/// Parses `CGWindowListCopyWindowInfo` dictionaries into `WindowSnapshot`s.
+///
+/// `kCGWindowIsOnscreen` is omitted from `.optionAll` entries for windows that are not on
+/// screen — including the full-screen bar window of an auto-hidden native Dock. A missing key
+/// therefore means off-screen for `.optionAll`; only `.optionOnScreenOnly` results are visible
+/// by definition.
+public enum WindowSnapshotParser {
+    public static func snapshots(fromWindowInfo raw: [[String: Any]], onScreenOnly: Bool) -> [WindowSnapshot] {
+        raw.map { item in
+            let layer = (item[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            let pid = (item[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
+            let owner = item[kCGWindowOwnerName as String] as? String ?? ""
+            let declaredOnscreen: Bool?
+            if let number = item[kCGWindowIsOnscreen as String] as? NSNumber {
+                declaredOnscreen = number.boolValue
+            } else if let flag = item[kCGWindowIsOnscreen as String] as? Bool {
+                declaredOnscreen = flag
+            } else {
+                declaredOnscreen = nil
+            }
+            let onscreen = declaredOnscreen ?? onScreenOnly
+            let bounds = item[kCGWindowBounds as String] as? [String: Any] ?? [:]
+            let rect = CGRect(
+                x: (bounds["X"] as? NSNumber)?.doubleValue ?? 0,
+                y: (bounds["Y"] as? NSNumber)?.doubleValue ?? 0,
+                width: (bounds["Width"] as? NSNumber)?.doubleValue ?? 0,
+                height: (bounds["Height"] as? NSNumber)?.doubleValue ?? 0
+            )
+            return WindowSnapshot(ownerPID: pid, ownerName: owner, layer: layer, bounds: rect, isOnscreen: onscreen)
+        }
+    }
+}
+
 /// Public Accessibility signal from a standard window's green button: it exposes the
 /// full-screen-button subrole while the window is normal or zoomed/filled, and switches to the
 /// zoom-button subrole only while the window is in a native full-screen Space. Missing or
