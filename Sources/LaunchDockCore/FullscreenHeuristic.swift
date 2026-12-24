@@ -100,7 +100,10 @@ public enum FullscreenHeuristic {
         "菜单栏", "MenuBarAgent"
     ]
 
-    /// Owner PIDs of windows that geometrically cover a display like a full-screen window.
+    /// Owner PIDs of windows that geometrically cover a display like a full-screen Space —
+    /// either through a single window or through several sibling layer-0 windows of the same
+    /// app whose union tiles the display (Chromium native full screen splits its tab strip and
+    /// content into separate full-width windows, so no single window reaches the top edge).
     /// Callers can resolve `.regular` activation policy for just these few PIDs instead of
     /// querying LaunchServices for every running application on each poll.
     public static func candidateOwnerPIDs(
@@ -110,9 +113,7 @@ public enum FullscreenHeuristic {
     ) -> Set<Int32> {
         var pids = Set<Int32>()
         for display in displays {
-            for window in windows where matchesFullscreen(window, display: display, ownPID: ownPID) {
-                pids.insert(window.ownerPID)
-            }
+            pids.formUnion(fullscreenOwnerPIDs(windows: windows, display: display, ownPID: ownPID))
         }
         return pids
     }
@@ -129,13 +130,43 @@ public enum FullscreenHeuristic {
         var fullscreen = Set<String>()
         for display in displays {
             guard display.cgFrame.width > 0, display.cgFrame.height > 0 else { continue }
-            for window in windows where matchesFullscreen(window, display: display, ownPID: ownPID) {
-                if let ownerPIDs, !ownerPIDs.contains(window.ownerPID) { continue }
+            let matching = fullscreenOwnerPIDs(windows: windows, display: display, ownPID: ownPID)
+            if let ownerPIDs {
+                if !matching.isDisjoint(with: ownerPIDs) { fullscreen.insert(display.uuid) }
+            } else if !matching.isEmpty {
                 fullscreen.insert(display.uuid)
-                break
             }
         }
         return fullscreen
+    }
+
+    /// Owner PIDs whose eligible layer-0 windows cover `display`: a single window that matches
+    /// on its own, or full-width sibling windows whose vertical bands join into one continuous
+    /// cover (verified by Accessibility afterwards so ordinary stacked windows get vetoed).
+    private static func fullscreenOwnerPIDs(
+        windows: [WindowSnapshot],
+        display: ScreenGeometry,
+        ownPID: Int32
+    ) -> Set<Int32> {
+        var byOwner: [Int32: [WindowSnapshot]] = [:]
+        for window in windows where isEligible(window, ownPID: ownPID) {
+            byOwner[window.ownerPID, default: []].append(window)
+        }
+        var result = Set<Int32>()
+        for (pid, ownerWindows) in byOwner {
+            if ownerWindows.contains(where: { matchesFullscreen($0, display: display) })
+                || coversDisplayCollectively(ownerWindows, display: display) {
+                result.insert(pid)
+            }
+        }
+        return result
+    }
+
+    private static func isEligible(_ window: WindowSnapshot, ownPID: Int32) -> Bool {
+        window.isOnscreen &&
+        window.layer == 0 &&
+        window.ownerPID != ownPID &&
+        !ignoredOwners.contains(window.ownerName)
     }
 
     /// Drops windows that Accessibility positively identifies as zoomed/filled (not a native
@@ -165,13 +196,9 @@ public enum FullscreenHeuristic {
         abs(a.height - b.height) <= tolerance
     }
 
-    private static func matchesFullscreen(_ window: WindowSnapshot, display: ScreenGeometry, ownPID: Int32) -> Bool {
+    private static func matchesFullscreen(_ window: WindowSnapshot, display: ScreenGeometry) -> Bool {
         let cg = display.cgFrame
-        guard cg.width > 0, cg.height > 0,
-              window.isOnscreen,
-              window.layer == 0,
-              window.ownerPID != ownPID,
-              !ignoredOwners.contains(window.ownerName) else { return false }
+        guard cg.width > 0, cg.height > 0 else { return false }
         let allowedTopGap = display.topInset + 6
         let bounds = window.bounds
         guard bounds.width >= cg.width - 4,
@@ -181,5 +208,35 @@ public enum FullscreenHeuristic {
               bounds.height >= cg.height - allowedTopGap - 4 else { return false }
         let topGap = bounds.minY - cg.minY
         return topGap >= -2 && topGap <= allowedTopGap
+    }
+
+    /// Whether the owner's full-width layer-0 windows tile `display` continuously from within
+    /// the allowed top gap down to the display's bottom edge. Chromium native full screen keeps
+    /// its tab strip in sibling full-width layer-0 windows above the content window (observed:
+    /// tab strip at y=39..86 and content at y=86..1169 on a 1800x1169 built-in display), so the
+    /// content window on its own leaves an ~86pt top gap and fails the single-window geometry.
+    private static func coversDisplayCollectively(_ windows: [WindowSnapshot], display: ScreenGeometry) -> Bool {
+        let cg = display.cgFrame
+        guard cg.width > 0, cg.height > 0 else { return false }
+        let allowedTopGap = display.topInset + 6
+        var bands: [(minY: CGFloat, maxY: CGFloat)] = []
+        for window in windows {
+            let bounds = window.bounds
+            guard bounds.width >= cg.width - 4,
+                  bounds.minX <= cg.minX + 2,
+                  bounds.maxX >= cg.maxX - 2 else { continue }
+            let minY = max(bounds.minY, cg.minY)
+            let maxY = min(bounds.maxY, cg.maxY)
+            guard maxY - minY > 1 else { continue }
+            bands.append((minY, maxY))
+        }
+        guard let first = bands.min(by: { $0.minY < $1.minY }),
+              first.minY - cg.minY <= allowedTopGap else { return false }
+        var coveredUntil = first.maxY
+        for band in bands.sorted(by: { $0.minY < $1.minY }) where band.maxY > coveredUntil {
+            if band.minY > coveredUntil + 2 { return false }
+            coveredUntil = band.maxY
+        }
+        return coveredUntil >= cg.maxY - 4
     }
 }

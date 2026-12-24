@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 
 public struct ScannedApp: Equatable, Sendable {
     public var bundleID: String
@@ -207,6 +208,27 @@ public enum LibraryOps {
 
         var newlyMissing: [String] = []
         for (bundleID, var item) in library.apps where !seen.contains(bundleID) {
+            // A scan only covers its fixed roots. An app that is still on disk at its recorded
+            // path (for example a native-Dock import from a folder the scanner does not cover)
+            // is not missing merely because this scan did not return it.
+            let presentOnDisk = !item.path.isEmpty
+                && FileManager.default.fileExists(atPath: item.path)
+            if presentOnDisk {
+                if item.isMissing {
+                    item.isMissing = false
+                    library.apps[bundleID] = item
+                }
+                continue
+            }
+            // LaunchServices is the system's own app registry across OS versions and locations;
+            // when it resolves the bundle to an installed app, use that path instead of calling
+            // the app missing just because the directory walk did not see it.
+            if let resolvedPath = launchServicesPath(for: bundleID) {
+                item.path = resolvedPath
+                item.isMissing = false
+                library.apps[bundleID] = item
+                continue
+            }
             if !item.isMissing {
                 item.isMissing = true
                 library.apps[bundleID] = item
@@ -216,6 +238,13 @@ public enum LibraryOps {
 
         normalize(&library)
         return LibraryMergeResult(added: added, updated: updated, newlyMissing: newlyMissing)
+    }
+
+    /// Installed path known to LaunchServices for a bundle ID, or nil when unknown / not on disk.
+    private static func launchServicesPath(for bundleID: String) -> String? {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return nil }
+        let path = url.path
+        return !path.isEmpty && FileManager.default.fileExists(atPath: path) ? path : nil
     }
 
     // MARK: Location

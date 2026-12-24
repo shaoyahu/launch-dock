@@ -3,15 +3,23 @@ import UniformTypeIdentifiers
 
 /// Drag payload shared by LaunchDock's drag sources and drop targets.
 ///
-/// The type is exported by LaunchDock and conforms to `public.item` so SwiftUI/AppKit
-/// register it for drag and drop, but it is an app-private identifier that no other app
-/// (including Finder) treats as text, a document or a file promise.
+/// The type is exported by LaunchDock under an app-private identifier that no other app
+/// (including Finder) treats as text, a document or a file promise. It conforms to
+/// `public.data` and vends the payload as raw UTF-8 bytes: an `NSString` item under a
+/// custom UTI reaches real drag destinations as a keyed-archive plist, which every drop
+/// target reading the provider (shelf, top pins, dock strip, folder overlay) cannot decode.
 public enum LaunchDockDragPayload {
     public static let typeIdentifier = "com.launchdock.drag-item"
-    public static let contentType = UTType(exportedAs: typeIdentifier, conformingTo: .item)
+    public static let contentType = UTType(exportedAs: typeIdentifier, conformingTo: .data)
 
     public static func provider(for payload: String) -> NSItemProvider {
-        NSItemProvider(item: payload as NSString, typeIdentifier: contentType.identifier)
+        let data = Data(payload.utf8)
+        let provider = NSItemProvider()
+        provider.registerDataRepresentation(forTypeIdentifier: typeIdentifier, visibility: .all) { completion in
+            completion(data, nil)
+            return nil
+        }
+        return provider
     }
 
     public static func load(from providers: [NSItemProvider], completion: @escaping (String) -> Void) {
@@ -20,18 +28,8 @@ public enum LaunchDockDragPayload {
     }
 
     public static func load(from provider: NSItemProvider, completion: @escaping (String) -> Void) {
-        provider.loadItem(forTypeIdentifier: typeIdentifier, options: nil) { item, _ in
-            let payload: String?
-            if let string = item as? String {
-                payload = string
-            } else if let string = item as? NSString {
-                payload = string as String
-            } else if let data = item as? Data {
-                payload = String(data: data, encoding: .utf8)
-            } else {
-                payload = nil
-            }
-            guard let payload else { return }
+        provider.loadDataRepresentation(forTypeIdentifier: typeIdentifier) { data, _ in
+            guard let data, let payload = String(data: data, encoding: .utf8) else { return }
             DispatchQueue.main.async { completion(payload) }
         }
     }

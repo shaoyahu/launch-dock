@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 
 /// One app pinned in the native macOS Dock (`com.apple.dock` → `persistent-apps`),
 /// normalized for LaunchDock's bundle-ID-keyed library.
@@ -65,12 +66,24 @@ public enum NativeDockImporter {
                 let fileData = tile["file-data"] as? [String: Any]
                 let rawURL = (fileData?["_CFURLString"] as? String)?
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                let fileURL = rawURL.flatMap(fileURL(from:))
-                let path = fileURL?.path ?? ""
+                let rawURLValue = rawURL.flatMap(fileURL(from:))
+                // Some Dock tiles carry only an opaque bookmark (or a stale URL); resolve the
+                // bookmark so the app path still points at the bundle on disk.
+                let bookmarkURL = self.bookmarkURL(from: tile["book"] as? Data)
+                let resolvedURL: URL?
+                if let rawURLValue, !rawURLValue.path.isEmpty,
+                   FileManager.default.fileExists(atPath: rawURLValue.path) {
+                    resolvedURL = rawURLValue
+                } else if let bookmarkURL, !bookmarkURL.path.isEmpty {
+                    resolvedURL = bookmarkURL
+                } else {
+                    resolvedURL = rawURLValue
+                }
+                let path = resolvedURL?.path ?? ""
 
                 var bundleID = (tile["bundle-identifier"] as? String)?
                     .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                if bundleID.isEmpty, let fileURL, let resolved = Bundle(url: fileURL)?.bundleIdentifier {
+                if bundleID.isEmpty, let resolvedURL, let resolved = Bundle(url: resolvedURL)?.bundleIdentifier {
                     bundleID = resolved
                 }
                 guard !bundleID.isEmpty, !seenBundleIDs.contains(bundleID) else { continue }
@@ -111,6 +124,17 @@ public enum NativeDockImporter {
         }
         guard let url = URL(string: raw), url.isFileURL else { return nil }
         return url
+    }
+
+    private static func bookmarkURL(from data: Data?) -> URL? {
+        guard let data, !data.isEmpty else { return nil }
+        var isStale = false
+        return try? URL(
+            resolvingBookmarkData: data,
+            options: [],
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        )
     }
 }
 
@@ -170,10 +194,9 @@ public enum NativeDockMigration {
             case .app(let app):
                 guard !SystemApps.isNativeLauncher(app.bundleID) else { continue }
                 if document.library.apps[app.bundleID] == nil {
-                    let path = app.path
-                    let exists = !path.isEmpty && FileManager.default.fileExists(atPath: path)
+                    let path = installedPath(preferred: app.path, bundleID: app.bundleID)
                     let name: String
-                    if exists {
+                    if let path {
                         name = AppDisplayName.resolvedName(
                             forBundleAt: URL(fileURLWithPath: path),
                             language: language
@@ -181,14 +204,27 @@ public enum NativeDockMigration {
                     } else {
                         name = app.name.isEmpty ? app.bundleID : app.name
                     }
+                    let resolvedPath = path ?? app.path
                     document.library.apps[app.bundleID] = AppItem(
                         bundleID: app.bundleID,
                         name: name,
-                        path: path,
-                        isSystem: app.bundleID.hasPrefix("com.apple.") || path.hasPrefix("/System/"),
-                        isMissing: !exists
+                        path: resolvedPath,
+                        isSystem: app.bundleID.hasPrefix("com.apple.") || resolvedPath.hasPrefix("/System/"),
+                        isMissing: path == nil
                     )
                     result.addedLibraryAppIDs.append(app.bundleID)
+                } else if var existing = document.library.apps[app.bundleID], existing.isMissing,
+                          let path = installedPath(preferred: app.path, bundleID: app.bundleID) {
+                    // Heal a stale missing entry when the native Dock still resolves to an app on disk.
+                    existing.path = path
+                    existing.isMissing = false
+                    if existing.name.isEmpty {
+                        existing.name = AppDisplayName.resolvedName(
+                            forBundleAt: URL(fileURLWithPath: path),
+                            language: language
+                        )
+                    }
+                    document.library.apps[app.bundleID] = existing
                 }
                 if dock.pinned.contains(.app(app.bundleID)) {
                     result.skippedDuplicateAppIDs.append(app.bundleID)
@@ -214,5 +250,16 @@ public enum NativeDockMigration {
         profile.docks[dockIndex] = dock
         document.displays[displayUUID] = profile
         return result
+    }
+
+    /// An install path that currently exists on disk: the snapshot path when valid, otherwise
+    /// LaunchServices' resolution for the bundle identifier (handles stale or empty Dock URLs).
+    private static func installedPath(preferred: String, bundleID: String) -> String? {
+        if !preferred.isEmpty, FileManager.default.fileExists(atPath: preferred) { return preferred }
+        if let resolved = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            let path = resolved.path
+            if !path.isEmpty, FileManager.default.fileExists(atPath: path) { return path }
+        }
+        return nil
     }
 }

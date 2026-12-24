@@ -413,6 +413,25 @@ public enum DockStripCalculator {
     }
 }
 
+/// Decides how the native Dock affects LaunchDock's layout.
+///
+/// A genuine fullscreen Space hides the system Dock, and LaunchDock's experimental deep-hide
+/// removes it from the desktop too. In both cases the Dock's band must be ignored even when
+/// `visibleFrame` still reports the old Dock inset (some systems do not refresh `visibleFrame`
+/// after an auto-hide / deep-hide restart), which would otherwise keep the dock away from the
+/// screen edge. Pass the actually-applied deep-hide state so a failed enable keeps respecting a
+/// still-visible Dock. LaunchDock's own reserved workspace band remains tied to the desktop
+/// Space only: a fullscreen Space hides it, deep-hide does not.
+public enum NativeDockBandPolicy {
+    public static func ignoresNativeDockBand(fullscreen: Bool, deepHide: Bool) -> Bool {
+        fullscreen || deepHide
+    }
+
+    public static func reservesOwnBand(fullscreen: Bool, autoHide: Bool) -> Bool {
+        !fullscreen && !autoHide
+    }
+}
+
 public enum DockLayoutCalculator {
     public static let nativeDockGap: CGFloat = 8
     public static let triggerThickness: CGFloat = 4
@@ -422,11 +441,12 @@ public enum DockLayoutCalculator {
     /// dock's axis. A content-sized strip grows until this breathing margin, then scrolls.
     public static let stripEndMargin: CGFloat = 40
 
-    /// - Parameter nativeDockHidden: true when the system Dock is hidden for the current Space
-    ///   (a genuine fullscreen Space). The native Dock band is then ignored entirely and the
-    ///   usable area expands to the full screen minus the menu-bar/notch inset, matching native
-    ///   apps going edge-to-edge in fullscreen. On desktop it stays false so the Dock band is
-    ///   always respected.
+    /// - Parameter nativeDockHidden: true when the native Dock occupies no screen area, either
+    ///   because a genuine fullscreen Space hides it or because LaunchDock deep-hid it. The
+    ///   native Dock band is then ignored entirely and the usable area expands to the full
+    ///   screen minus the menu-bar/notch inset, matching native apps going edge-to-edge in
+    ///   fullscreen. On a normal desktop with the native Dock visible it stays false so the Dock
+    ///   band is always respected.
     public static func layout(
         screen: ScreenGeometry,
         dock: DockConfig,

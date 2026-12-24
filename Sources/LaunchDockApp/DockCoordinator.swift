@@ -39,7 +39,7 @@ final class DockCoordinator {
         lastAccessibilityTrusted = AccessibilityPermission.isTrusted()
         nativeDockMonitor.update(
             prefs: nativePrefs,
-            suppressed: model.config.settings.nativeDockDeepHide
+            suppressed: model.deepHideApplied
         )
         fullscreenMonitor.start()
         refreshAll()
@@ -151,7 +151,8 @@ final class DockCoordinator {
     }
 
     func refreshAll() {
-        let nativeDockSuppressed = model.config.settings.nativeDockDeepHide
+        let deepHide = model.deepHideApplied
+        let nativeDockSuppressed = deepHide
             || !model.config.settings.docksVisible
         nativeDockMonitor.update(prefs: nativePrefs, suppressed: nativeDockSuppressed)
         guard model.config.settings.docksVisible else {
@@ -175,8 +176,13 @@ final class DockCoordinator {
                     prefs: nativePrefs,
                     autohideRevealed: nativeDockMonitor.revealed
                 )
-            // A genuine fullscreen Space hides the system Dock; expand to the full usable height there.
+            // A genuine fullscreen Space or a deep-hidden system Dock leaves no native band;
+            // ignore any stale Dock inset in visibleFrame so the dock sits flush with the edge.
             let nativeDockHidden = fullscreenUUIDs.contains(displayUUID)
+            let ignoresNativeDockBand = NativeDockBandPolicy.ignoresNativeDockBand(
+                fullscreen: nativeDockHidden,
+                deepHide: deepHide
+            )
             var seenEdges = Set<Edge>()
             for dock in profile.docks where !seenEdges.contains(dock.edge) {
                 seenEdges.insert(dock.edge)
@@ -186,13 +192,13 @@ final class DockCoordinator {
                     screen: screen,
                     dock: dock,
                     nativeFootprint: footprint,
-                    nativeDockHidden: nativeDockHidden,
+                    nativeDockHidden: ignoresNativeDockBand,
                     mirroredWindowCount: mirroredWindowCount
                 )
                 // Reserving desktop space for other apps only applies on the desktop Space, and an
                 // auto-hiding LaunchDock should float over windows (like an auto-hidden native Dock)
                 // instead of permanently shrinking their workspace.
-                if !nativeDockHidden && !dock.behavior.autoHide {
+                if NativeDockBandPolicy.reservesOwnBand(fullscreen: nativeDockHidden, autoHide: dock.behavior.autoHide) {
                     bandsByDisplay[displayUUID, default: []].append(
                         SpaceReservationBuilder.band(edge: dock.edge, layout: layout)
                     )

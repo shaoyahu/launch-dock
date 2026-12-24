@@ -185,7 +185,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 lastAppliedDeepHide = true
             }
-            coordinator.refreshAll()
         case .disable:
             if let error = deepDockHider.setEnabled(false) {
                 model.statusMessage = L10n.t(.deepHideRestoreFailed, error)
@@ -194,6 +193,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 lastAppliedDeepHide = false
             }
+        }
+        // Layout ignores the native Dock band only when deep-hide is actually in effect; a
+        // failed enable keeps treating the system Dock as visible so LaunchDock never overlaps it.
+        model.deepHideApplied = lastAppliedDeepHide == true
+        if deepHideAction != .none {
             coordinator.refreshAll()
         }
     }

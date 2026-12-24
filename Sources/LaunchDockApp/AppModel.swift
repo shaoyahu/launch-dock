@@ -74,6 +74,9 @@ final class AppModel: ObservableObject {
     let minimizedWindowMonitor: MinimizedWindowMonitor
 
     var onConfigChanged: (() -> Void)?
+    /// True only after the deep-hide engine actually applied the system Dock preferences, so a
+    /// failed enable never makes layout ignore a still-visible native Dock band.
+    var deepHideApplied = false
     /// Fired on the main thread when the mirrored minimized-window list changes (layout input).
     var onMinimizedWindowsChanged: (() -> Void)?
     /// Set by AppDelegate so in-panel buttons can bring up the settings window.
@@ -514,6 +517,8 @@ final class AppModel: ObservableObject {
                     "folders": next.library.folders.count,
                     "added": result.added.count,
                     "newly_missing": result.newlyMissing.count,
+                    "newly_missing_ids": result.newlyMissing,
+                    "missing_total": next.library.apps.values.filter(\.isMissing).count,
                     "removed_background": removedBackground.count,
                     "include_background_apps": includeBackgroundApps
                 ])
@@ -631,6 +636,7 @@ final class AppModel: ObservableObject {
             "dock_id": result.dockID.uuidString,
             "imported_apps": result.importedAppIDs.count,
             "added_library_apps": result.addedLibraryAppIDs.count,
+            "missing_imported": result.addedLibraryAppIDs.filter { next.library.apps[$0]?.isMissing == true },
             "skipped_duplicates": result.skippedDuplicateAppIDs.count,
             "separators": result.separatorCount
         ]

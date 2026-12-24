@@ -43,6 +43,7 @@ public struct AppScanner {
         let fm = FileManager.default
         var seenBundleIDs = Set<String>()
         var seenPaths = Set<String>()
+        var visitedDirectories = Set<String>()
         var results: [ScannedApp] = []
 
         func consider(_ url: URL) {
@@ -65,6 +66,30 @@ public struct AppScanner {
             results.append(ScannedApp(bundleID: bundleID, name: displayName, path: path, isSystem: isSystem))
         }
 
+        func walk(_ directory: URL) {
+            // Canonical path guard: a symlinked folder loop (or a root reached twice) is visited once.
+            let canonical = directory.resolvingSymlinksInPath().standardizedFileURL.path
+            guard visitedDirectories.insert(canonical).inserted else { return }
+            guard let entries = try? fm.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles]
+            ) else { return }
+
+            for entry in entries {
+                let ext = entry.pathExtension.lowercased()
+                if ext == "app" {
+                    consider(entry)
+                    continue
+                }
+                // Never descend into non-app bundles or package payloads.
+                if Self.skippedContainerExtensions.contains(ext) { continue }
+                var isDirectory: ObjCBool = false
+                guard fm.fileExists(atPath: entry.path, isDirectory: &isDirectory), isDirectory.boolValue else { continue }
+                walk(entry)
+            }
+        }
+
         for bundleURL in systemBundles {
             consider(bundleURL)
         }
@@ -72,29 +97,7 @@ public struct AppScanner {
         for root in roots {
             var isDirectory: ObjCBool = false
             guard fm.fileExists(atPath: root.path, isDirectory: &isDirectory), isDirectory.boolValue else { continue }
-            guard let entries = try? fm.contentsOfDirectory(
-                at: root,
-                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-                options: [.skipsHiddenFiles]
-            ) else { continue }
-
-            for entry in entries {
-                if entry.pathExtension.lowercased() == "app" {
-                    consider(entry)
-                    continue
-                }
-                // One level of vendor / "Utilities" subdirectories.
-                let values = try? entry.resourceValues(forKeys: [.isDirectoryKey])
-                guard values?.isDirectory == true else { continue }
-                guard let children = try? fm.contentsOfDirectory(
-                    at: entry,
-                    includingPropertiesForKeys: [.isDirectoryKey],
-                    options: [.skipsHiddenFiles]
-                ) else { continue }
-                for child in children where child.pathExtension.lowercased() == "app" {
-                    consider(child)
-                }
-            }
+            walk(root)
         }
 
         return results.sorted { lhs, rhs in
@@ -103,6 +106,14 @@ public struct AppScanner {
             return lhs.bundleID < rhs.bundleID
         }
     }
+
+    /// Folder/package extensions never walked for `.app` bundles. Vendor folders, `.localized`
+    /// and `.bundle` containers are not in this list and are walked at any depth.
+    private static let skippedContainerExtensions: Set<String> = [
+        "framework", "plugin", "appex", "xpc", "kext", "systemextension",
+        "service", "prefpane", "qlgenerator", "mdimporter", "saver", "dsa", "lproj",
+        "pkg", "mpkg", "dmg", "dext", "loginkit"
+    ]
 
     /// True when the bundle on disk declares `LSUIElement` (menu bar / background app).
     public static func isBackgroundApp(atPath path: String) -> Bool {

@@ -335,6 +335,20 @@ let tests: [(String, () throws -> Void)] = [
         let provider = LaunchDockDragPayload.provider(for: payload)
         try check(provider.registeredTypeIdentifiers.contains(LaunchDockDragPayload.typeIdentifier), "provider registers the private LaunchDock drag type")
         try check(provider.registeredTypeIdentifiers.allSatisfy { !$0.contains("text") && !$0.contains("data") }, "the private drag type must not look like text/data to Finder")
+
+        // A real drag hands the destination a provider backed by pasteboard bytes. The
+        // payload must be raw UTF-8 there: an NSString item under a custom UTI is archived
+        // into a keyed-archive plist, which silently breaks every provider-reading drop target.
+        var rawData: Data?
+        provider.loadDataRepresentation(forTypeIdentifier: LaunchDockDragPayload.typeIdentifier) { data, _ in
+            rawData = data
+        }
+        let dataDeadline = Date().addingTimeInterval(2)
+        while rawData == nil && Date() < dataDeadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        try check(rawData == Data(payload.utf8), "provider vends the payload as raw UTF-8 data")
+
         var loaded: String?
         LaunchDockDragPayload.load(from: [provider]) { loaded = $0 }
         let deadline = Date().addingTimeInterval(2)
@@ -567,6 +581,63 @@ let tests: [(String, () throws -> Void)] = [
         try check(library.apps["app.\(capacity)"]?.isMissing == false, "reinstalled app no longer missing")
         try check(library.pages.flatMap { $0 }.contains(.app("app.\(capacity)")), "missing app keeps its page reference")
         try check(library.pages.flatMap { $0 }.contains(.app("app.extra")), "newly missing app keeps its page reference")
+    }),
+
+    ("library.mergeKeepsInstalledAppsOutsideScanRootsAndHealsThem", {
+        let root = tempDirectory("library-outside-roots")
+        defer { try? FileManager.default.removeItem(at: root) }
+        makeAppBundle(in: root, name: "Outside", bundleID: "com.example.outside")
+        let outsidePath = root.appendingPathComponent("Outside.app").path
+
+        var library = AppLibrary.empty
+        LibraryOps.merge(
+            scanned: [ScannedApp(bundleID: "com.example.outside", name: "Outside", path: outsidePath, isSystem: false)],
+            into: &library
+        )
+
+        // A scan that only covers other roots does not return this app, but its recorded path
+        // still exists, so it must stay usable instead of turning into a question-mark tile.
+        let otherRoot = tempDirectory("library-other-root")
+        defer { try? FileManager.default.removeItem(at: otherRoot) }
+        let scan = AppScanner(roots: [otherRoot], systemBundles: []).scan()
+        let merged = LibraryOps.merge(scanned: scan, into: &library)
+        try equal(merged.newlyMissing, [], "existing app outside scan roots is not missing")
+        try equal(library.apps["com.example.outside"]?.isMissing, false)
+        try equal(library.apps["com.example.outside"]?.path, outsidePath)
+
+        // Once the bundle is actually gone from disk, the same scan marks it missing.
+        try FileManager.default.removeItem(at: URL(fileURLWithPath: outsidePath))
+        let gone = LibraryOps.merge(scanned: scan, into: &library)
+        try equal(gone.newlyMissing, ["com.example.outside"])
+        try equal(library.apps["com.example.outside"]?.isMissing, true)
+
+        // A still-present app recorded as missing recovers even when the scanner does not cover
+        // its folder.
+        makeAppBundle(in: root, name: "Outside", bundleID: "com.example.outside")
+        let healed = LibraryOps.merge(scanned: scan, into: &library)
+        try equal(healed.newlyMissing, [])
+        try equal(library.apps["com.example.outside"]?.isMissing, false, "installed app recovers from a stale missing flag")
+    }),
+
+    ("library.mergeResolvesUnscannedAppsViaLaunchServices", {
+        let otherRoot = tempDirectory("library-ls-root")
+        defer { try? FileManager.default.removeItem(at: otherRoot) }
+        let scan = AppScanner(roots: [otherRoot], systemBundles: []).scan()
+
+        var library = AppLibrary.empty
+        library.apps[SystemApps.finderBundleID] = AppItem(
+            bundleID: SystemApps.finderBundleID,
+            name: "Finder",
+            path: "",
+            isSystem: true,
+            isMissing: true
+        )
+        let result = LibraryOps.merge(scanned: scan, into: &library)
+        try equal(result.newlyMissing, [], "an app LaunchServices resolves is not missing")
+        let finder = library.apps[SystemApps.finderBundleID]
+        try equal(finder?.isMissing, false, "missing flag clears after LaunchServices resolution")
+        try check(finder?.path.isEmpty == false, "resolved path is stored")
+        try check(FileManager.default.fileExists(atPath: finder?.path ?? ""), "resolved path exists on disk")
     }),
 
     ("library.reflowPagesPacksSparsePagesAndSplitsOversized", {
@@ -1221,6 +1292,34 @@ let tests: [(String, () throws -> Void)] = [
         try equal(bottom.panelFrame, CGRect(x: 0, y: 12, width: 1800, height: 440))
     }),
 
+    ("geometry.deepHideIgnoresStaleDockInsetButKeepsOwnBandPolicy", {
+        try check(!NativeDockBandPolicy.ignoresNativeDockBand(fullscreen: false, deepHide: false), "a visible desktop Dock band is respected")
+        try check(NativeDockBandPolicy.ignoresNativeDockBand(fullscreen: false, deepHide: true), "deep hide ignores the Dock band")
+        try check(NativeDockBandPolicy.ignoresNativeDockBand(fullscreen: true, deepHide: false), "fullscreen ignores the Dock band")
+        try check(NativeDockBandPolicy.reservesOwnBand(fullscreen: false, autoHide: false), "desktop dock reserves its own band")
+        try check(!NativeDockBandPolicy.reservesOwnBand(fullscreen: false, autoHide: true), "auto-hide dock does not reserve a band")
+        try check(!NativeDockBandPolicy.reservesOwnBand(fullscreen: true, autoHide: false), "fullscreen hides LaunchDock's own band")
+
+        // visibleFrame can still report the pre-deep-hide Dock inset; the dock must stay flush anyway
+        // while the menu-bar inset remains respected.
+        let staleBottom = ScreenGeometry(uuid: "p", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        let bottomNative = NativeDockFootprint(edge: .bottom, thickness: 67, estimated: false, measuredVisible: true)
+        let deepHide = NativeDockBandPolicy.ignoresNativeDockBand(fullscreen: false, deepHide: true)
+        let bottom = DockLayoutCalculator.layout(screen: staleBottom, edge: .bottom, iconSize: 48, edgeMargin: 12, nativeFootprint: bottomNative, nativeDockHidden: deepHide)
+        try equal(bottom.workFrame, CGRect(x: 0, y: 0, width: 1800, height: 1129), "stale Dock inset is ignored while the menu-bar inset stays")
+        try equal(bottom.edgeOffset, 12, "only the user margin remains")
+        try equal(bottom.stripFrame.minY, 12)
+        try equal(bottom.reservedNativeThickness, 0)
+
+        let staleLeft = ScreenGeometry(uuid: "p", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 80, y: 0, width: 1720, height: 1129), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        let left = DockLayoutCalculator.layout(screen: staleLeft, edge: .left, iconSize: 48, edgeMargin: 0, nativeFootprint: nil, nativeDockHidden: deepHide)
+        try equal(left.workFrame, CGRect(x: 0, y: 0, width: 1800, height: 1129))
+        try equal(left.stripFrame.minX, 0)
+
+        let top = DockLayoutCalculator.layout(screen: staleBottom, edge: .top, iconSize: 48, edgeMargin: 0, nativeFootprint: bottomNative, nativeDockHidden: deepHide)
+        try equal(top.stripFrame.maxY, 1129, "top dock still stays below the menu bar")
+    }),
+
     ("geometry.crossEdgeLaunchDockAvoidsNativeDockBandOnThatEdge", {
         // Native Dock on the left (visibleFrame already reserves 80pt), LaunchDock on bottom/right.
         let leftDockScreen = ScreenGeometry(uuid: "p", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 80, y: 0, width: 1720, height: 1129), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
@@ -1783,6 +1882,74 @@ let tests: [(String, () throws -> Void)] = [
         try equal(FullscreenHeuristic.fullscreenDisplayUUIDs(windows: [], displays: [primary, external], ownPID: 100), [])
     }),
 
+    ("fullscreenHeuristic.chromiumSplitFullscreenWindowsDetectFullscreen", {
+        // Observed on macOS 27.2.1: Google Chrome native full screen on the 1800x1169 built-in
+        // display splits into full-width layer-0 windows — tab strip at y=39..86, an auxiliary
+        // strip at y=39..154 and the content window starting at y=86 — so no single window
+        // starts within the allowed top gap (safeAreaTop 38 + 6). The owner's union covers it.
+        let primary = ScreenGeometry(uuid: "primary", name: "Built-in", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 0, width: 1800, height: 1129), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        let tabStrip = WindowSnapshot(ownerPID: 10489, ownerName: "Google Chrome", layer: 0, bounds: CGRect(x: 0, y: 39, width: 1800, height: 47), isOnscreen: true)
+        let auxStrip = WindowSnapshot(ownerPID: 10489, ownerName: "Google Chrome", layer: 0, bounds: CGRect(x: 0, y: 39, width: 1800, height: 115), isOnscreen: true)
+        let content = WindowSnapshot(ownerPID: 10489, ownerName: "Google Chrome", layer: 0, bounds: CGRect(x: 0, y: 86, width: 1800, height: 1083), isOnscreen: true)
+        let windows = [tabStrip, auxStrip, content]
+        try check(!FullscreenHeuristic.fullscreenDisplayUUIDs(windows: [content], displays: [primary], ownPID: 100).contains("primary"), "the content window alone leaves an 86pt top gap and fails single-window geometry")
+        try equal(FullscreenHeuristic.candidateOwnerPIDs(windows: windows, displays: [primary], ownPID: 100), [10489], "split full-screen windows nominate their owner")
+        try equal(FullscreenHeuristic.fullscreenDisplayUUIDs(windows: windows, displays: [primary], ownPID: 100), ["primary"])
+        try equal(FullscreenHeuristic.fullscreenDisplayUUIDs(windows: windows, displays: [primary], ownPID: 100, ownerPIDs: [10489]), ["primary"], "regular owner allow-list keeps the split full-screen app")
+
+        // AX verification: the content window reports AXZoomButton (native full screen), toolbar
+        // windows expose no green button -> nil verdict -> all retained and still detected.
+        let verdicts = [
+            FullscreenWindowVerdict(ownerPID: 10489, bounds: tabStrip.bounds, nativeFullscreen: nil),
+            FullscreenWindowVerdict(ownerPID: 10489, bounds: content.bounds, nativeFullscreen: true)
+        ]
+        let verified = FullscreenHeuristic.verifyingNativeFullscreen(windows: windows, verdicts: verdicts)
+        try equal(FullscreenHeuristic.fullscreenDisplayUUIDs(windows: verified, displays: [primary], ownPID: 100, ownerPIDs: [10489]), ["primary"])
+
+        // Vetoed ordinary window: a zoomed/filled window touching the bottom edge plus a sibling
+        // full-width infobar matches geometry alone, but AX positively identifies the main window
+        // as not full screen -> dropped; the unknown sibling band must not rescue coverage.
+        let zoomed = WindowSnapshot(ownerPID: 10489, ownerName: "Google Chrome", layer: 0, bounds: CGRect(x: 0, y: 40, width: 1800, height: 1129), isOnscreen: true)
+        let infobar = WindowSnapshot(ownerPID: 10489, ownerName: "Google Chrome", layer: 0, bounds: CGRect(x: 0, y: 40, width: 1800, height: 53), isOnscreen: true)
+        try equal(FullscreenHeuristic.fullscreenDisplayUUIDs(windows: [zoomed, infobar], displays: [primary], ownPID: 100), ["primary"], "geometry alone matches before AX verification")
+        let veto = [
+            FullscreenWindowVerdict(ownerPID: 10489, bounds: zoomed.bounds, nativeFullscreen: false),
+            FullscreenWindowVerdict(ownerPID: 10489, bounds: infobar.bounds, nativeFullscreen: nil)
+        ]
+        let vetoedWindows = FullscreenHeuristic.verifyingNativeFullscreen(windows: [zoomed, infobar], verdicts: veto)
+        try equal(FullscreenHeuristic.fullscreenDisplayUUIDs(windows: vetoedWindows, displays: [primary], ownPID: 100), [], "unknown sibling windows must not rescue a vetoed content window")
+    }),
+
+    ("fullscreenHeuristic.collectiveCoverageRequiresSameOwnerFullWidthAndContinuousBands", {
+        let primary = ScreenGeometry(uuid: "primary", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 0, width: 1800, height: 1129), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        // Half-width side-by-side windows of one app: neither spans the display width.
+        let left = WindowSnapshot(ownerPID: 700, ownerName: "App", layer: 0, bounds: CGRect(x: 0, y: 39, width: 900, height: 1130), isOnscreen: true)
+        let right = WindowSnapshot(ownerPID: 700, ownerName: "App", layer: 0, bounds: CGRect(x: 900, y: 39, width: 900, height: 1130), isOnscreen: true)
+        try equal(FullscreenHeuristic.fullscreenDisplayUUIDs(windows: [left, right], displays: [primary], ownPID: 100), [], "tiled half-width windows are not full screen")
+
+        // Full-width bands with a vertical hole between them.
+        let top = WindowSnapshot(ownerPID: 701, ownerName: "App", layer: 0, bounds: CGRect(x: 0, y: 39, width: 1800, height: 500), isOnscreen: true)
+        let bottom = WindowSnapshot(ownerPID: 701, ownerName: "App", layer: 0, bounds: CGRect(x: 0, y: 600, width: 1800, height: 569), isOnscreen: true)
+        try equal(FullscreenHeuristic.fullscreenDisplayUUIDs(windows: [top, bottom], displays: [primary], ownPID: 100), [], "a vertical hole between bands is not full screen")
+
+        // Sibling windows from different processes never combine.
+        let headerOther = WindowSnapshot(ownerPID: 702, ownerName: "AppA", layer: 0, bounds: CGRect(x: 0, y: 39, width: 1800, height: 47), isOnscreen: true)
+        let contentOther = WindowSnapshot(ownerPID: 703, ownerName: "AppB", layer: 0, bounds: CGRect(x: 0, y: 86, width: 1800, height: 1083), isOnscreen: true)
+        try equal(FullscreenHeuristic.fullscreenDisplayUUIDs(windows: [headerOther, contentOther], displays: [primary], ownPID: 100), [], "windows from different processes never combine")
+
+        // A band starting below the allowed top gap is rejected even when it reaches the bottom.
+        let lowTop = WindowSnapshot(ownerPID: 704, ownerName: "App", layer: 0, bounds: CGRect(x: 0, y: 100, width: 1800, height: 1069), isOnscreen: true)
+        try equal(FullscreenHeuristic.fullscreenDisplayUUIDs(windows: [lowTop], displays: [primary], ownPID: 100), [], "a band starting below the allowed top gap is rejected")
+    }),
+
+    ("fullscreenHeuristic.collectiveCoverageOnExternalDisplayWithNegativeCoordinates", {
+        let primary = ScreenGeometry(uuid: "primary", name: "Built-in", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        let external = ScreenGeometry(uuid: "external", name: "HP", frame: CGRect(x: -437, y: 1169, width: 2560, height: 1440), visibleFrame: CGRect(x: -437, y: 1169, width: 2560, height: 1440), safeAreaTop: 0, isBuiltin: false, isPrimary: false, cgFrame: CGRect(x: -437, y: -1440, width: 2560, height: 1440))
+        let tabStrip = WindowSnapshot(ownerPID: 800, ownerName: "Google Chrome", layer: 0, bounds: CGRect(x: -437, y: -1440, width: 2560, height: 47), isOnscreen: true)
+        let content = WindowSnapshot(ownerPID: 800, ownerName: "Google Chrome", layer: 0, bounds: CGRect(x: -437, y: -1393, width: 2560, height: 1393), isOnscreen: true)
+        try equal(FullscreenHeuristic.fullscreenDisplayUUIDs(windows: [tabStrip, content], displays: [primary, external], ownPID: 100), ["external"])
+    }),
+
     // MARK: Accessibility pure logic
 
     ("accessibility.clickResolverMatchesSystemDockBehavior", {
@@ -1842,6 +2009,21 @@ let tests: [(String, () throws -> Void)] = [
         try check(withBackground.contains { $0.bundleID == "com.example.helper" }, "includeBackgroundApps exposes LSUIElement bundles")
     }),
 
+    ("scanner.walksDeeplyNestedVendorFoldersAndSymlinkLoops", {
+        let root = tempDirectory("scanner-nested")
+        defer { try? FileManager.default.removeItem(at: root) }
+        makeAppBundle(in: root, name: "Deep", bundleID: "com.example.deep")
+        makeAppBundle(in: root, vendor: "Vendor/Suite", name: "Nested", bundleID: "com.example.nested")
+        makeAppBundle(in: root, vendor: "Chrome Apps.localized", name: "Web", bundleID: "com.example.web")
+        // A symlinked folder back to the root must not loop or duplicate entries.
+        try? FileManager.default.createSymbolicLink(
+            at: root.appendingPathComponent("Loop", isDirectory: true),
+            withDestinationURL: root
+        )
+        let apps = AppScanner(roots: [root], systemBundles: []).scan()
+        try equal(Set(apps.map(\.bundleID)), Set(["com.example.deep", "com.example.nested", "com.example.web"]))
+    }),
+
     ("scanner.excludesNativeSystemLauncherApp", {
         let root = tempDirectory("scanner-native-launcher")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1874,7 +2056,7 @@ let tests: [(String, () throws -> Void)] = [
         // With the setting off, the rescan excludes background apps; the still-installed background
         // app leaves the library instead of lingering as missing.
         let removal = LibraryOps.merge(scanned: normalOnly, into: &library)
-        try equal(removal.newlyMissing, ["com.launchdock.app"])
+        try equal(removal.newlyMissing, [], "an installed app excluded by the scan is not marked missing")
         let removed = LibraryOps.removeBackgroundAppsFromLibrary(&library)
         try equal(removed, ["com.launchdock.app"])
         try check(library.apps["com.launchdock.app"] == nil, "excluded background app removed from library")
@@ -2762,6 +2944,113 @@ let tests: [(String, () throws -> Void)] = [
         let missingDisplay = NativeDockMigration.apply(snapshot, to: &doc, displayUUID: display, dockID: UUID(), language: .english)
         try check(missingDisplay == nil, "unknown dock returns nil")
         try equal(doc, before, "failed applies leave the document untouched")
+    }),
+
+    ("nativeDock.snapshotResolvesBookmarkWhenURLMissingOrStale", {
+        let root = tempDirectory("native-dock-bookmark")
+        defer { try? FileManager.default.removeItem(at: root) }
+        makeAppBundle(in: root, name: "Moved App", bundleID: "com.example.moved")
+        let appURL = root.appendingPathComponent("Moved App.app", isDirectory: true)
+        let resolvedPath = try appURL.resourceValues(forKeys: [.canonicalPathKey]).canonicalPath ?? appURL.path
+        let bookmark = try appURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+
+        let bookmarkOnly: [String: Any] = [
+            "persistent-apps": [[
+                "tile-type": "file-tile",
+                "tile-data": [
+                    "bundle-identifier": "com.example.moved",
+                    "file-label": "Moved App",
+                    "book": bookmark
+                ] as [String: Any]
+            ]]
+        ]
+        let fromBookmark = NativeDockImporter.snapshot(fromDomain: bookmarkOnly)
+        guard case .app(let bookmarkApp)? = fromBookmark.pinned.first else {
+            throw TestFailure(description: "bookmark-only tile should produce an app")
+        }
+        try equal(bookmarkApp.path, resolvedPath, "bookmark supplies the path when the URL is missing")
+
+        let staleURL: [String: Any] = [
+            "persistent-apps": [[
+                "tile-type": "file-tile",
+                "tile-data": [
+                    "bundle-identifier": "com.example.moved",
+                    "file-label": "Moved App",
+                    "file-data": ["_CFURLString": "file:///Applications/Deleted%20Old%20Place.app/"],
+                    "book": bookmark
+                ] as [String: Any]
+            ]]
+        ]
+        let fromStale = NativeDockImporter.snapshot(fromDomain: staleURL)
+        guard case .app(let resolvedApp)? = fromStale.pinned.first else {
+            throw TestFailure(description: "stale-URL tile should produce an app")
+        }
+        try equal(resolvedApp.path, resolvedPath, "bookmark wins over a stale URL that no longer exists")
+
+        let corrupt: [String: Any] = [
+            "persistent-apps": [[
+                "tile-type": "file-tile",
+                "tile-data": [
+                    "bundle-identifier": "com.example.moved",
+                    "file-label": "Moved App",
+                    "book": Data([0x01, 0x02, 0x03])
+                ] as [String: Any]
+            ]]
+        ]
+        let fromCorrupt = NativeDockImporter.snapshot(fromDomain: corrupt)
+        guard case .app(let corruptApp)? = fromCorrupt.pinned.first else {
+            throw TestFailure(description: "corrupt bookmark tile should still import by bundle ID")
+        }
+        try equal(corruptApp.path, "", "unreadable bookmark leaves the path empty")
+    }),
+
+    ("nativeDock.migrationHealsMissingLibraryEntryFromBundleOnDisk", {
+        let root = tempDirectory("native-dock-heal")
+        defer { try? FileManager.default.removeItem(at: root) }
+        makeAppBundle(in: root, name: "Healed", bundleID: "com.example.healed")
+        let appURL = root.appendingPathComponent("Healed.app", isDirectory: true)
+
+        let dockID = UUID()
+        var doc = ConfigDocument()
+        doc.library.apps["com.example.healed"] = AppItem(
+            bundleID: "com.example.healed",
+            name: "Healed",
+            path: "",
+            isSystem: false,
+            isMissing: true
+        )
+        doc.displays["d"] = DisplayProfile(displayUUID: "d", docks: [
+            DockConfig(id: dockID, edge: .bottom, pinned: [.launcher])
+        ])
+        let snapshot = NativeDockSnapshot(pinned: [
+            .app(NativeDockPinnedApp(bundleID: "com.example.healed", name: "Healed", path: appURL.path))
+        ])
+        let result = NativeDockMigration.apply(snapshot, to: &doc, displayUUID: "d", dockID: dockID, language: .english)
+        try equal(result?.importedAppIDs, ["com.example.healed"])
+        try equal(result?.addedLibraryAppIDs, [], "existing library entry is reused")
+        try equal(doc.library.apps["com.example.healed"]?.isMissing, false, "missing entry heals from the valid bundle path")
+        try equal(doc.library.apps["com.example.healed"]?.path, appURL.path)
+        try equal(doc.library.apps["com.example.healed"]?.name, "Healed")
+    }),
+
+    ("nativeDock.migrationResolvesEmptyPathViaLaunchServices", {
+        // Finder always exists on macOS and is resolvable by bundle ID even though it lives
+        // outside the usual application folders, so it exercises the LaunchServices fallback
+        // for an imported tile whose own path is empty.
+        let dockID = UUID()
+        var doc = ConfigDocument()
+        doc.displays["d"] = DisplayProfile(displayUUID: "d", docks: [
+            DockConfig(id: dockID, edge: .left, pinned: [.launcher])
+        ])
+        let snapshot = NativeDockSnapshot(pinned: [
+            .app(NativeDockPinnedApp(bundleID: SystemApps.finderBundleID, name: "Finder", path: ""))
+        ])
+        let result = NativeDockMigration.apply(snapshot, to: &doc, displayUUID: "d", dockID: dockID, language: .english)
+        try equal(result?.addedLibraryAppIDs, [SystemApps.finderBundleID])
+        let imported = doc.library.apps[SystemApps.finderBundleID]
+        try equal(imported?.isMissing, false, "LaunchServices resolves the installed app")
+        try check(imported?.path.isEmpty == false, "resolved path is stored")
+        try check(FileManager.default.fileExists(atPath: imported?.path ?? ""), "resolved path exists on disk")
     }),
 
     ("avoidance.bandBuilderUsesFarSideOfStripOnEveryEdge", {
