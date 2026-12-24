@@ -2229,7 +2229,7 @@ struct AboutSettingsTab: View {
                         HStack(spacing: 6) {
                             TagChip(text: "v0.2.0", filled: true)
                             TagChip(text: "MIT", accent: true)
-                            TagChip(text: "macOS 26+")
+                            TagChip(text: "macOS 14+")
                         }
                     }
                     Spacer(minLength: 0)

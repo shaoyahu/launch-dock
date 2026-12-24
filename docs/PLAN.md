@@ -90,7 +90,7 @@
 
 | 项 | 选择 | 理由 | 备选 |
 |---|---|---|---|
-| 语言与工具链 | Swift 6（swift-tools 6.x），Xcode 26 或 CLT；最低 macOS 26.0 | 目标用户是 macOS 26+ | — |
+| 语言与工具链 | Swift 6（swift-tools 6.x），Xcode 26 或 CLT；最低 macOS 14.0 | 兼容 macOS 14（Sonoma）及以上；Liquid Glass 仅 26+ 启用，旧系统回退普通材质 | — |
 | 工程形态 | SwiftPM `Package.swift` 为唯一源码真相 + `scripts/build_app.sh` 组装 `.app` | 无 `.xcodeproj` 合并冲突、CI 友好、同类开源项目已有先例 | Xcode 工程（预览方便，但冲突多） |
 | 窗口层 | AppKit：`NSPanel` + `NSTrackingArea` + `NSHostingView` | 贴边、非激活、跨 Space、层级控制只有 AppKit 能精确做到 | 纯 SwiftUI 窗口（层级与触发区控制不足） |
 | 内容层 | SwiftUI（网格、文件夹、设置） | 开发效率高 | 拖拽重排不足时改用 `NSCollectionView`（§12-8） |
