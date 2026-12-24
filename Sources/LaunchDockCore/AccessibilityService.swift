@@ -12,6 +12,26 @@ public enum AccessibilityPermission {
         let options = [kAXTrustedCheckOptionPrompt.takeRetainedValue() as String: true] as CFDictionary
         return AXIsProcessTrustedWithOptions(options)
     }
+
+    /// System Settings deep links for Privacy & Security → Accessibility.
+    /// macOS 26+ uses the ExtensionKit Privacy & Security pane identifier; the legacy Security
+    /// pane identifier remains as a fallback for older systems or when the new link is rejected.
+    public static let settingsURLStrings: [String] = [
+        "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility",
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+    ]
+
+    /// Opens Privacy & Security → Accessibility in System Settings. The system prompt alone
+    /// is only shown once per app identity and may be missed, so the settings window is opened
+    /// explicitly as well. Returns true once a deep link is accepted by the system.
+    @discardableResult
+    public static func openSettings(opener: (URL) -> Bool = { NSWorkspace.shared.open($0) }) -> Bool {
+        for string in settingsURLStrings {
+            guard let url = URL(string: string) else { continue }
+            if opener(url) { return true }
+        }
+        return false
+    }
 }
 
 public enum DockClickIntent: Equatable, Sendable {

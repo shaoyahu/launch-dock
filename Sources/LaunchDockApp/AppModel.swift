@@ -326,6 +326,13 @@ final class AppModel: ObservableObject {
 
     func requestAccessibility() {
         _ = accessibility.requestPrompt()
+        // The system prompt can be suppressed after a previous decision, so the permission
+        // button also opens Privacy & Security → Accessibility explicitly.
+        let settingsOpened = AccessibilityPermission.openSettings()
+        logger.log("accessibility_permission_requested", [
+            "role": "launcher",
+            "settings_opened": settingsOpened
+        ])
         refreshAccessibility()
     }
 

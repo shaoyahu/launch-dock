@@ -1594,6 +1594,37 @@ let tests: [(String, () throws -> Void)] = [
         try equal(AccessibilityService.statusLabelAttribute as String, "AXStatusLabel")
     }),
 
+    ("accessibility.settingsLinkOpensAccessibilityPaneWithFallback", {
+        let urls = AccessibilityPermission.settingsURLStrings
+        try equal(urls.count, 2, "one modern deep link plus one legacy fallback")
+        try check(urls[0].contains("com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility"), "modern Privacy & Security pane link comes first")
+        try check(urls[1].contains("com.apple.preference.security?Privacy_Accessibility"), "legacy Security pane link stays as fallback")
+
+        var opened: [String] = []
+        let firstSucceeded = AccessibilityPermission.openSettings { url in
+            opened.append(url.absoluteString)
+            return true
+        }
+        try equal(firstSucceeded, true)
+        try equal(opened, [urls[0]], "stops after the first accepted link")
+
+        var fallbackAttempts: [String] = []
+        let fallbackSucceeded = AccessibilityPermission.openSettings { url in
+            fallbackAttempts.append(url.absoluteString)
+            return url.absoluteString == urls[1]
+        }
+        try equal(fallbackSucceeded, true)
+        try equal(fallbackAttempts, [urls[0], urls[1]], "falls back to the legacy link when the modern link is rejected")
+
+        var rejectedAttempts: [String] = []
+        let rejected = AccessibilityPermission.openSettings { url in
+            rejectedAttempts.append(url.absoluteString)
+            return false
+        }
+        try equal(rejected, false)
+        try equal(rejectedAttempts, urls, "reports failure after every link is rejected")
+    }),
+
     // MARK: AppScanner
 
     ("scanner.findsAppsSkipsBackgroundAppsAndScansOneVendorLevel", {
