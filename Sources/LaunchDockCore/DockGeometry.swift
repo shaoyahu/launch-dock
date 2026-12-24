@@ -319,8 +319,11 @@ public enum DockStripCalculator {
         )
     }
 
-    /// Mirrored minimized-window tiles always show their window title (folder-like label metrics),
-    /// because the title is what distinguishes two windows of the same app without thumbnails.
+    /// Mirrored minimized-window tiles follow the dock's `showLabels` setting, just like pinned
+    /// app/folder tiles: with labels off they occupy exactly the icon's footprint, so mirroring a
+    /// minimized window does not change the strip thickness (nor the window-avoidance band).
+    /// With labels on they carry a window title (folder-like label metrics), because the title is
+    /// what distinguishes two windows of the same app without thumbnails.
     ///
     /// `stripHeight` is the requested outer thickness of the collapsed strip. Content that needs
     /// more room (larger icons or labels) still grows the strip; 0 keeps the content-sized default.
@@ -349,7 +352,7 @@ public enum DockStripCalculator {
                 // A hairline centered in a 16pt grab area along the dock's axis, 32pt across it.
                 along = separatorGrabLength
                 cross = separatorCrossLength
-            case .app:
+            case .app, .trash:
                 let labelLength = appLabelGap + appLabelHeight
                 let labelCross = max(icon, appLabelMinWidth)
                 if vertical {
@@ -382,8 +385,15 @@ public enum DockStripCalculator {
             }
             let labelLength = folderLabelGap + folderLabelHeight
             let labelCross = icon + folderLabelExtraWidth
-            let along = vertical ? icon + labelLength : labelCross
-            let cross = vertical ? labelCross : icon + labelLength
+            let along: CGFloat
+            let cross: CGFloat
+            if vertical {
+                along = icon + (showLabels ? labelLength : 0)
+                cross = showLabels ? labelCross : icon
+            } else {
+                along = showLabels ? labelCross : icon
+                cross = icon + (showLabels ? labelLength : 0)
+            }
             for _ in 0..<mirrorCount {
                 segments.append((along, cross))
             }

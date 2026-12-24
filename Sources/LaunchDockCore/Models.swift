@@ -146,6 +146,8 @@ public enum PinnedItem: Codable, Equatable, Sendable {
     case folder(UUID)
     case launcher
     case separator
+    /// Optional Trash can; only present when the user adds it.
+    case trash
 }
 
 /// Pure ordering rules for dragging pinned items inside the collapsed dock strip.
@@ -434,8 +436,13 @@ public struct GlobalSettings: Codable, Equatable, Sendable {
     /// Include `LSUIElement` background apps (menu bar apps without a Dock icon) in the library.
     /// Defaults on; toggling rescans and adds/removes them.
     public var showBackgroundApps: Bool
-    /// UI language. Defaults to English; stored in the config document.
-    public var language: AppLanguage
+    /// UI language preference: follows the system by default; English / Simplified Chinese are
+    /// explicit overrides. Stored in the config document.
+    public var language: LanguagePreference
+    /// Whether the one-time first-run offer to import pinned apps / position / auto-hide from
+    /// the native Dock has been answered (or skipped). Fresh documents start false; legacy
+    /// documents without the key default to true so upgrades never re-prompt existing users.
+    public var nativeDockImportOffered: Bool
 
     public init(
         hotkey: HotkeyConfig = .defaultHotkey,
@@ -447,7 +454,8 @@ public struct GlobalSettings: Codable, Equatable, Sendable {
         docksVisible: Bool = true,
         windowAvoidanceEnabled: Bool = true,
         showBackgroundApps: Bool = true,
-        language: AppLanguage = .english
+        language: LanguagePreference = .system,
+        nativeDockImportOffered: Bool = false
     ) {
         self.hotkey = hotkey
         self.launchAtLogin = launchAtLogin
@@ -459,12 +467,13 @@ public struct GlobalSettings: Codable, Equatable, Sendable {
         self.windowAvoidanceEnabled = windowAvoidanceEnabled
         self.showBackgroundApps = showBackgroundApps
         self.language = language
+        self.nativeDockImportOffered = nativeDockImportOffered
     }
 
     private enum CodingKeys: String, CodingKey {
         case hotkey, launchAtLogin, showMenuBarIcon, fullscreenMode
         case experimentalBadgesEnabled, nativeDockDeepHide, docksVisible, windowAvoidanceEnabled
-        case showBackgroundApps, language
+        case showBackgroundApps, language, nativeDockImportOffered
     }
 
     public init(from decoder: Decoder) throws {
@@ -479,8 +488,9 @@ public struct GlobalSettings: Codable, Equatable, Sendable {
             docksVisible: try c.decodeIfPresent(Bool.self, forKey: .docksVisible) ?? true,
             windowAvoidanceEnabled: try c.decodeIfPresent(Bool.self, forKey: .windowAvoidanceEnabled) ?? true,
             showBackgroundApps: try c.decodeIfPresent(Bool.self, forKey: .showBackgroundApps) ?? true,
-            // Tolerate unknown/legacy language values: fall back to the English default.
-            language: (try? c.decodeIfPresent(AppLanguage.self, forKey: .language)) ?? .english
+            // Missing/unknown legacy values follow the system language (whose fallback is English).
+            language: (try? c.decodeIfPresent(LanguagePreference.self, forKey: .language)) ?? .system,
+            nativeDockImportOffered: try c.decodeIfPresent(Bool.self, forKey: .nativeDockImportOffered) ?? true
         )
     }
 }
@@ -512,7 +522,10 @@ public struct ConfigDocument: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 0
-        settings = try c.decodeIfPresent(GlobalSettings.self, forKey: .settings) ?? GlobalSettings()
+        // A document that already exists on disk without a settings object is a legacy/minimal
+        // document, not a brand-new first launch: keep the one-time native Dock offer answered.
+        settings = try c.decodeIfPresent(GlobalSettings.self, forKey: .settings)
+            ?? GlobalSettings(nativeDockImportOffered: true)
         library = try c.decodeIfPresent(AppLibrary.self, forKey: .library) ?? .empty
         displays = try c.decodeIfPresent([String: DisplayProfile].self, forKey: .displays) ?? [:]
     }
@@ -549,6 +562,7 @@ public enum ConfigValidator {
     public static func normalizePinned(_ pinned: inout [PinnedItem], library: AppLibrary) {
         var cleaned: [PinnedItem] = []
         var hasLauncher = false
+        var hasTrash = false
         for item in pinned {
             switch item {
             case .app(let id):
@@ -558,6 +572,11 @@ public enum ConfigValidator {
             case .launcher:
                 if !hasLauncher {
                     hasLauncher = true
+                    cleaned.append(item)
+                }
+            case .trash:
+                if !hasTrash {
+                    hasTrash = true
                     cleaned.append(item)
                 }
             case .separator:

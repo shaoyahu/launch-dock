@@ -13,6 +13,9 @@ mkdir -p "$ART" "$HARNESS_BUILD"
 rm -f "$ART"/*.png "$LOG" "$HLOG"
 rm -rf "$ART/config"
 mkdir -p "$ART/config"
+# Seed a minimal config so LaunchDock does not show the first-run native Dock import
+# prompt (legacy documents without the flag are treated as already offered).
+printf '{"schemaVersion":1}\n' > "$ART/config/config.json"
 
 if ioreg -n Root -d1 -a 2>/dev/null | grep -A1 'CGSSessionScreenIsLocked' | grep -q '<true/>'; then
   echo "屏幕处于锁定状态，请先解锁后再运行 UI harness。" >&2

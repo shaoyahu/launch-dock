@@ -927,21 +927,21 @@ struct GeneralSettingsTab: View {
     }
 }
 
-/// Language selector chips (English / Simplified Chinese). Switching applies immediately.
+/// Language selector chips (System / English / Simplified Chinese). Switching applies immediately.
 struct LanguageChips: View {
-    let selection: AppLanguage
-    let onSelect: (AppLanguage) -> Void
+    let selection: LanguagePreference
+    let onSelect: (LanguagePreference) -> Void
 
     var body: some View {
         HStack(spacing: 8) {
-            ForEach(AppLanguage.allCases, id: \.self) { language in
+            ForEach(LanguagePreference.allCases, id: \.self) { language in
                 let active = language == selection
                 Button {
                     withAnimation(.easeOut(duration: 0.14)) {
                         onSelect(language)
                     }
                 } label: {
-                    Text(language.displayName)
+                    Text(language == .system ? L10n.t(.systemLanguage) : language.displayName)
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(active ? LC.paper : LC.ink)
                         .padding(.horizontal, 10)
@@ -1729,6 +1729,11 @@ struct PinnedEditorView: View {
                         }
                     }
                 }
+                if !dock.pinned.contains(.trash) {
+                    Button(L10n.t(.trash)) {
+                        model.addPin(displayUUID: displayUUID, dockID: dockID, item: .trash)
+                    }
+                }
                 Divider()
                 Button(L10n.t(.spacer)) {
                     model.addPin(displayUUID: displayUUID, dockID: dockID, item: .separator)
@@ -1805,6 +1810,11 @@ struct PinnedEditorView: View {
             Image(systemName: "folder.fill")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(LC.accentInk)
+        case .trash:
+            Image(nsImage: model.trashIcon())
+                .resizable()
+                .interpolation(.high)
+                .frame(width: 18, height: 18)
         case .separator:
             Image(systemName: "minus")
                 .font(.system(size: 12, weight: .bold))
@@ -1820,6 +1830,8 @@ struct PinnedEditorView: View {
             return model.config.library.apps[bundleID]?.name ?? bundleID
         case .folder(let folderID):
             return model.config.library.folders[folderID]?.name ?? L10n.t(.folder)
+        case .trash:
+            return L10n.t(.trash)
         case .separator:
             return L10n.t(.spacer)
         }

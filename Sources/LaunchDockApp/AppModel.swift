@@ -9,6 +9,11 @@ import LaunchDockCore
 enum DragPayload {
     static let appPrefix = "launchdock-app:"
     static let folderPrefix = "launchdock-folder:"
+    static let trashToken = "launchdock-trash"
+
+    static func trash() -> String { trashToken }
+
+    static func isTrash(_ payload: String) -> Bool { payload == trashToken }
 
     static func app(_ bundleID: String, sourceFolder: UUID? = nil) -> String {
         "\(appPrefix)\(bundleID):\(sourceFolder?.uuidString ?? "-")"
@@ -75,6 +80,8 @@ final class AppModel: ObservableObject {
     var onOpenSettings: (() -> Void)?
 
     private var iconCache: [String: NSImage] = [:]
+    private var trashIcons: [Bool: NSImage] = [:]
+    private var trashFullnessCheck: (date: Date, hasItems: Bool)?
     private var iconPrewarmGeneration = 0
     private var workspaceObservers: [NSObjectProtocol] = []
     private var appObservers: [NSObjectProtocol] = []
@@ -97,7 +104,7 @@ final class AppModel: ObservableObject {
         self.minimizedWindowMonitor.onChange = { [weak self] entries in
             self?.applyMinimizedWindows(entries)
         }
-        L10n.language = loaded.settings.language
+        L10n.language = loaded.settings.language.resolved()
         if case .corrupt(let url) = store.lastLoadIssue {
             statusMessage = L10n.t(.statusConfigCorrupt, url.lastPathComponent)
             logger.log("config_corrupt_recovered", ["role": "launcher", "quarantined": url.lastPathComponent])
@@ -140,7 +147,7 @@ final class AppModel: ObservableObject {
 
     func commit(_ next: ConfigDocument) {
         let normalized = ConfigValidator.normalized(next)
-        L10n.language = normalized.settings.language
+        L10n.language = normalized.settings.language.resolved()
         config = normalized
         schedulePersistence()
         startOrStopBadgeTimer()
@@ -481,7 +488,7 @@ final class AppModel: ObservableObject {
         scanGeneration += 1
         let generation = scanGeneration
         let includeBackgroundApps = config.settings.showBackgroundApps
-        let language = config.settings.language
+        let language = config.settings.language.resolved()
         let scanner = AppScanner(includeBackgroundApps: includeBackgroundApps, language: language)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let scanned = scanner.scan()
@@ -492,8 +499,8 @@ final class AppModel: ObservableObject {
                 let removedBackground = includeBackgroundApps
                     ? []
                     : LibraryOps.removeBackgroundAppsFromLibrary(&next.library)
-                if next.settings.language != language {
-                    AppDisplayName.updateLibraryNames(&next.library, language: next.settings.language)
+                if next.settings.language.resolved() != language {
+                    AppDisplayName.updateLibraryNames(&next.library, language: next.settings.language.resolved())
                 }
                 self.iconCache.removeAll()
                 self.scanInProgress = false
@@ -563,7 +570,7 @@ final class AppModel: ObservableObject {
         next.library.folders = imported.folders
         next.library.pages = imported.pages
         next.library.hidden = []
-        AppDisplayName.updateLibraryNames(&next.library, language: next.settings.language)
+        AppDisplayName.updateLibraryNames(&next.library, language: next.settings.language.resolved())
         iconCache.removeAll()
         commit(next)
         prewarmIcons()
@@ -582,6 +589,84 @@ final class AppModel: ObservableObject {
             LibraryOps.removeApp(bundleID, from: &doc.library)
         }
         logger.log("missing_app_removed", ["role": "launcher", "bundle_id": bundleID])
+    }
+
+    // MARK: Native Dock first-run import
+
+    /// Reads the native Dock preferences (read-only) into a snapshot for the first-run offer.
+    func nativeDockMigrationSnapshot() -> NativeDockSnapshot {
+        let domain = UserDefaults.standard.persistentDomain(forName: "com.apple.dock") ?? [:]
+        return NativeDockImporter.snapshot(fromDomain: domain)
+    }
+
+    /// Applies the native Dock import to the primary display's first dock and records that the
+    /// one-time offer was answered.
+    @discardableResult
+    func applyNativeDockImport(_ snapshot: NativeDockSnapshot) -> NativeDockImportResult? {
+        guard let target = nativeDockImportTarget() else {
+            logger.log("native_dock_import_failed", ["role": "launcher", "reason": "no_target_dock"])
+            return nil
+        }
+        var next = config
+        next.settings.nativeDockImportOffered = true
+        guard let result = NativeDockMigration.apply(
+            snapshot,
+            to: &next,
+            displayUUID: target.displayUUID,
+            dockID: target.dockID,
+            language: next.settings.language.resolved()
+        ) else {
+            logger.log("native_dock_import_failed", ["role": "launcher", "reason": "target_dock_missing"])
+            return nil
+        }
+        iconCache.removeAll()
+        commit(next)
+        prewarmIcons()
+        if !result.importedAppIDs.isEmpty {
+            statusMessage = L10n.t(.statusNativeDockImported, "\(result.importedAppIDs.count)")
+        }
+        var fields: [String: Any] = [
+            "role": "launcher",
+            "display_uuid": result.displayUUID,
+            "dock_id": result.dockID.uuidString,
+            "imported_apps": result.importedAppIDs.count,
+            "added_library_apps": result.addedLibraryAppIDs.count,
+            "skipped_duplicates": result.skippedDuplicateAppIDs.count,
+            "separators": result.separatorCount
+        ]
+        if let edge = result.appliedEdge { fields["edge"] = edge.rawValue }
+        if let autoHide = result.appliedAutoHide { fields["auto_hide"] = autoHide }
+        logger.log("native_dock_imported", fields)
+        return result
+    }
+
+    /// Records that the one-time offer was declined; it is never shown again.
+    func declineNativeDockImport(offeredApps: Int) {
+        updateSettings { $0.nativeDockImportOffered = true }
+        logger.log("native_dock_import_declined", [
+            "role": "launcher",
+            "offered_apps": offeredApps
+        ])
+    }
+
+    /// Records that the one-time offer had nothing to import (or the source was unreadable).
+    func skipNativeDockImport(reason: String) {
+        updateSettings { $0.nativeDockImportOffered = true }
+        logger.log("native_dock_import_skipped", ["role": "launcher", "reason": reason])
+    }
+
+    private func nativeDockImportTarget() -> (displayUUID: String, dockID: UUID)? {
+        if let primary = displays.first(where: { $0.isPrimary }) ?? displays.first,
+           let dock = config.displays[primary.uuid]?.docks.first {
+            return (primary.uuid, dock.id)
+        }
+        // Fallback when no screen geometry is available (e.g. a headless launch).
+        for uuid in config.displays.keys.sorted() {
+            if let dock = config.displays[uuid]?.docks.first {
+                return (uuid, dock.id)
+            }
+        }
+        return nil
     }
 
     // MARK: Icons
@@ -785,15 +870,17 @@ final class AppModel: ObservableObject {
         updateSettings { $0.docksVisible = visible }
     }
 
-    func setLanguage(_ language: AppLanguage) {
-        guard config.settings.language != language else { return }
+    func setLanguage(_ preference: LanguagePreference) {
+        guard config.settings.language != preference else { return }
+        let resolved = preference.resolved()
         var next = config
-        next.settings.language = language
-        let renamed = AppDisplayName.updateLibraryNames(&next.library, language: language)
+        next.settings.language = preference
+        let renamed = AppDisplayName.updateLibraryNames(&next.library, language: resolved)
         commit(next)
         logger.log("language_changed", [
             "role": "launcher",
-            "language": language.rawValue,
+            "language": preference.rawValue,
+            "resolved_language": resolved.rawValue,
             "renamed_apps": renamed
         ])
     }
@@ -968,14 +1055,14 @@ final class AppModel: ObservableObject {
         ])
     }
 
-    /// Inserts a dragged app/folder at a specific position in the pinned strip. Unique items
-    /// (apps, folders, launcher) are ignored when already pinned; spacers are repeatable.
+    /// Inserts a dragged app/folder/trash at a specific position in the pinned strip. Unique
+    /// items (apps, folders, launcher, trash) are ignored when already pinned; spacers are repeatable.
     func insertPin(item: PinnedItem, at index: Int, displayUUID: String, dockID: UUID) {
         guard let dock = config.displays[displayUUID]?.docks.first(where: { $0.id == dockID }) else { return }
         switch item {
         case .launcher:
             if dock.pinned.contains(.launcher) { return }
-        case .app, .folder:
+        case .app, .folder, .trash:
             if dock.pinned.contains(item) { return }
         case .separator:
             break
@@ -999,6 +1086,7 @@ final class AppModel: ObservableObject {
         case .folder: return "folder"
         case .launcher: return "launcher"
         case .separator: return "separator"
+        case .trash: return "trash"
         }
     }
 
@@ -1032,6 +1120,70 @@ final class AppModel: ObservableObject {
             "dock_id": dockID.uuidString,
             "already_pinned": alreadyPinned
         ])
+    }
+
+    func pinTrashToDock(displayUUID: String, dockID: UUID) {
+        guard let dock = config.displays[displayUUID]?.docks.first(where: { $0.id == dockID }) else { return }
+        let alreadyPinned = dock.pinned.contains(.trash)
+        addPin(displayUUID: displayUUID, dockID: dockID, item: .trash)
+        logger.log("pin_added", [
+            "role": "launcher",
+            "kind": "trash",
+            "display_uuid": displayUUID,
+            "dock_id": dockID.uuidString,
+            "already_pinned": alreadyPinned
+        ])
+    }
+
+    // MARK: Trash
+
+    /// The user's Trash directory (public FileManager lookup; ~/.Trash as fallback).
+    var trashURL: URL {
+        FileManager.default.urls(for: .trashDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".Trash", isDirectory: true)
+    }
+
+    /// Opens the Trash in Finder. Logs the outcome and surfaces a status message on failure.
+    @discardableResult
+    func openTrash() -> Bool {
+        let opened = NSWorkspace.shared.open(trashURL)
+        logger.log("trash_opened", ["role": "launcher", "success": opened])
+        if !opened {
+            statusMessage = L10n.t(.statusTrashOpenFailed)
+        }
+        return opened
+    }
+
+    /// Native Trash icon; shows the full-can version only when the system lets us list the
+    /// Trash directory (no extra permission is requested; without access the empty icon shows).
+    func trashIcon() -> NSImage {
+        let hasItems = trashHasItems()
+        if let cached = trashIcons[hasItems] { return cached }
+        let name = hasItems ? "FullTrashIcon" : "TrashIcon"
+        let path = "/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/\(name).icns"
+        let image = NSImage(contentsOfFile: path)
+            ?? NSImage(systemSymbolName: "trash", accessibilityDescription: L10n.t(.trash))
+            ?? NSImage(size: NSSize(width: 128, height: 128))
+        trashIcons[hasItems] = image
+        return image
+    }
+
+    private func trashHasItems() -> Bool {
+        let now = Date()
+        if let last = trashFullnessCheck, now.timeIntervalSince(last.date) < 2 {
+            return last.hasItems
+        }
+        let hasItems: Bool
+        do {
+            let items = try FileManager.default.contentsOfDirectory(atPath: trashURL.path)
+            hasItems = !items.isEmpty
+        } catch {
+            // Reading ~/.Trash requires Full Disk Access on modern macOS; stay with the
+            // empty-state icon instead of asking for another permission.
+            hasItems = false
+        }
+        trashFullnessCheck = (now, hasItems)
+        return hasItems
     }
 
     // MARK: Library drag & drop mutations

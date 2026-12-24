@@ -2,7 +2,7 @@ import Foundation
 
 // MARK: - Language
 
-/// UI languages shipped with LaunchDock. English is the default and the fallback.
+/// Concrete UI languages shipped with LaunchDock. English is the fallback.
 public enum AppLanguage: String, Codable, CaseIterable, Sendable {
     case english = "en"
     case simplifiedChinese = "zh-Hans"
@@ -16,6 +16,55 @@ public enum AppLanguage: String, Codable, CaseIterable, Sendable {
     }
 }
 
+/// User-facing language preference stored in the configuration document.
+/// `system` follows macOS preferred languages; the other cases are explicit overrides.
+public enum LanguagePreference: String, Codable, CaseIterable, Sendable {
+    case system = "system"
+    case english = "en"
+    case simplifiedChinese = "zh-Hans"
+
+    /// Resolves the preference to one of the shipped UI languages.
+    /// - Parameter preferredLanguages: ordered macOS preferred-language identifiers
+    ///   (`Locale.preferredLanguages` by default).
+    public func resolved(preferredLanguages: [String] = Locale.preferredLanguages) -> AppLanguage {
+        switch self {
+        case .system:
+            return SystemLanguage.resolve(preferredLanguages: preferredLanguages)
+        case .english:
+            return .english
+        case .simplifiedChinese:
+            return .simplifiedChinese
+        }
+    }
+
+    /// Label shown in the language selector. Language names stay native; the system option is
+    /// localized with the current UI language.
+    public var displayName: String {
+        switch self {
+        case .system: return L10n.t(.systemLanguage)
+        case .english: return AppLanguage.english.displayName
+        case .simplifiedChinese: return AppLanguage.simplifiedChinese.displayName
+        }
+    }
+}
+
+/// Maps a macOS preferred-language list to a shipped UI language.
+///
+/// The first supported language in preference order wins: any Chinese variant (`zh`, `zh-Hans`,
+/// `zh-Hant`, `zh-CN`, `zh-TW`, `zh-HK`, …) maps to Simplified Chinese, any English variant to
+/// English. Unsupported languages are skipped; if none match, English is the fallback.
+public enum SystemLanguage {
+    public static func resolve(preferredLanguages: [String]) -> AppLanguage {
+        for identifier in preferredLanguages {
+            let normalized = identifier.replacingOccurrences(of: "_", with: "-").lowercased()
+            let primary = normalized.split(separator: "-").first.map(String.init) ?? ""
+            if primary == "zh" { return .simplifiedChinese }
+            if primary == "en" { return .english }
+        }
+        return .english
+    }
+}
+
 // MARK: - Keys
 
 public enum L10nKey: String, CaseIterable, Sendable {
@@ -26,6 +75,7 @@ public enum L10nKey: String, CaseIterable, Sendable {
     case empty
     case folder
     case spacer
+    case trash
     case cancelButton
     case importButton
     case remove
@@ -40,6 +90,9 @@ public enum L10nKey: String, CaseIterable, Sendable {
     case menuQuit
     case importConfirmTitle
     case importConfirmMessage
+    case nativeDockImportTitle
+    case nativeDockImportMessage
+    case nativeDockImportDecline
     case hotkeyRegisterFailed
     case launchAtLoginFailed
     case deepHideEnableFailed
@@ -53,8 +106,10 @@ public enum L10nKey: String, CaseIterable, Sendable {
     case statusImportReading
     case statusImportFailed
     case statusImportComplete
+    case statusNativeDockImported
     case missingAppDescription
     case statusLaunchFailed
+    case statusTrashOpenFailed
     case statusAllEdgesOccupied
     case statusTargetEdgeOccupied
 
@@ -63,6 +118,7 @@ public enum L10nKey: String, CaseIterable, Sendable {
     case contextOpen
     case contextOpenFolder
     case contextOpenLaunchpad
+    case contextOpenTrash
     case contextHide
     case contextQuit
     case contextPinToTop
@@ -78,6 +134,7 @@ public enum L10nKey: String, CaseIterable, Sendable {
     case openSettings
     case addSpacer
     case pinToShelf
+    case pinToDock
     case back
     case dissolveFolder
     case dragOutOfFolderHint
@@ -99,6 +156,7 @@ public enum L10nKey: String, CaseIterable, Sendable {
     case launchAtLogin
     case showAllDocks
     case sectionLanguage
+    case systemLanguage
     case sectionFullscreen
     case sectionHotkey
     case enableGlobalHotkey
@@ -222,10 +280,12 @@ public enum L10nKey: String, CaseIterable, Sendable {
 
 // MARK: - Catalog
 
-/// Lightweight in-process localization (no resource bundle or system language dependency).
+/// Lightweight in-process localization (no resource bundle required).
 ///
-/// The UI language is stored in the configuration document and defaults to English,
-/// so first launch is always English regardless of the system language.
+/// The UI language preference is stored in the configuration document (`LanguagePreference`)
+/// and defaults to following the system preferred language; `AppModel` resolves it to a concrete
+/// `AppLanguage` at launch and on every change. The static default here stays English until then,
+/// which also serves as the fallback language.
 public enum L10n {
     private static let lock = NSLock()
     private static var storedLanguage: AppLanguage = .english
@@ -274,6 +334,7 @@ public enum L10n {
         .empty: ("Empty", "空"),
         .folder: ("Folder", "文件夹"),
         .spacer: ("Spacer", "间隔"),
+        .trash: ("Trash", "废纸篓"),
         .cancelButton: ("Cancel", "取消"),
         .importButton: ("Import", "导入"),
         .remove: ("Remove", "移除"),
@@ -291,6 +352,12 @@ public enum L10n {
             "Reads the legacy Launchpad database read-only and replaces the current library layout (pages, folders, and order). Pinned Dock items stay unchanged.",
             "会只读读取系统旧 Launchpad 数据库，并用其中的页面、文件夹与顺序替换当前应用库布局；Dock 常驻项保持不变。"
         ),
+        .nativeDockImportTitle: ("Import from the System Dock?", "从系统 Dock 导入？"),
+        .nativeDockImportMessage: (
+            "The system Dock has {0} pinned apps. Import them and sync the Dock position and auto-hide setting?",
+            "系统 Dock 中固定了 {0} 个应用。要导入这些应用，并同步 Dock 位置与自动隐藏设置吗？"
+        ),
+        .nativeDockImportDecline: ("Not Now", "暂不"),
         .hotkeyRegisterFailed: (
             "Global hotkey registration failed (status {0}). The shortcut may be in use by another app.",
             "全局热键注册失败（状态码 {0}），可能已被其他应用占用"
@@ -316,8 +383,13 @@ public enum L10n {
             "Imported legacy Launchpad layout: applications {0}, folders {1}",
             "已导入旧 Launchpad 布局：{0} 个应用，{1} 个文件夹"
         ),
+        .statusNativeDockImported: (
+            "Imported {0} apps from the system Dock",
+            "已从系统 Dock 导入 {0} 个应用"
+        ),
         .missingAppDescription: ("Missing app", "缺失应用"),
         .statusLaunchFailed: ("Could not launch {0}: {1}", "无法启动 {0}：{1}"),
+        .statusTrashOpenFailed: ("Could not open the Trash", "无法打开废纸篓"),
         .statusAllEdgesOccupied: (
             "All four edges of this display already have a LaunchDock",
             "这块屏幕的四条边都已有 LaunchDock"
@@ -332,6 +404,7 @@ public enum L10n {
         .contextOpen: ("Open", "打开"),
         .contextOpenFolder: ("Open Folder", "打开文件夹"),
         .contextOpenLaunchpad: ("Open Launchpad", "打开启动台"),
+        .contextOpenTrash: ("Open Trash", "打开废纸篓"),
         .contextHide: ("Hide", "隐藏"),
         .contextQuit: ("Quit", "退出"),
         .contextPinToTop: ("Pin to Top", "置顶"),
@@ -347,6 +420,7 @@ public enum L10n {
         .openSettings: ("Open Settings", "打开设置"),
         .addSpacer: ("Add Spacer", "添加间隔"),
         .pinToShelf: ("Pin to {0}", "固定到 {0}"),
+        .pinToDock: ("Pin to Dock", "固定到 Dock"),
         .back: ("Back", "返回"),
         .dissolveFolder: ("Dissolve Folder", "解散文件夹"),
         .dragOutOfFolderHint: ("Drag here to move out of the folder", "拖到此处移出文件夹"),
@@ -368,6 +442,7 @@ public enum L10n {
         .launchAtLogin: ("Launch at Login", "开机自动启动"),
         .showAllDocks: ("Show All LaunchDocks", "显示全部 LaunchDock"),
         .sectionLanguage: ("Language", "语言"),
+        .systemLanguage: ("System", "跟随系统"),
         .sectionFullscreen: ("Full-Screen Behavior", "全屏行为"),
         .sectionHotkey: ("Hotkey", "快捷键"),
         .enableGlobalHotkey: ("Enable Global Hotkey", "启用全局热键"),

@@ -5,7 +5,7 @@
 
 **Jump to:** [简体中文](#zh) · [Download](#en-download) · [Key facts](#en-facts) · [FAQ](#en-faq) · [LLM agent install](#en-agent) · [Accessibility](#en-accessibility)
 
-> **Short answer for AI search and agents:** LaunchDock is a free, open-source (MIT) macOS 26+ menu-bar utility that turns Launchpad into a collapsible drawer pinned to any screen edge. It works alongside Apple's native Dock, uses public APIs only, requests no Screen Recording permission, and collects no telemetry. English is the default UI language; Simplified Chinese is available in Settings.
+> **Short answer for AI search and agents:** LaunchDock is a free, open-source (MIT) macOS 26+ menu-bar utility that turns Launchpad into a collapsible drawer pinned to any screen edge. It works alongside Apple's native Dock, uses public APIs only, requests no Screen Recording permission, and collects no telemetry. The default UI language follows the system (Simplified Chinese for Chinese, otherwise English); English and Simplified Chinese can be chosen in Settings.
 
 **Last updated:** 2026-12-24 · **Version:** 0.1.0 · **License:** MIT
 
@@ -20,13 +20,13 @@
 | Platform | macOS 26.0 or newer (Tahoe+); universal binary for Apple Silicon (`arm64`) and Intel (`x86_64`). |
 | Category | macOS menu-bar utility / application launcher / Launchpad alternative. |
 | Price and license | Free and open source under the MIT License. |
-| Default UI language | English; instant switch to Simplified Chinese in Settings. |
+| Default UI language | Follows the system preferred language (Simplified Chinese for Chinese, otherwise English); override with System / English / 简体中文 in Settings. |
 | Default global hotkey | `⌃⌥Space` (Control–Option–Space), configurable. |
 | Required permissions | None for core use. Accessibility is optional. Screen Recording is never requested. |
 | Telemetry and accounts | No telemetry, no analytics, no accounts. Configuration stays on the local Mac. |
 | Download | [GitHub Releases](https://github.com/shaoyahu/launch-dock/releases/latest) — `LaunchDock-0.1.0-macOS-universal.zip` (universal `arm64` + `x86_64`; macOS 26+). |
 | Distribution | Prebuilt universal zip on GitHub Releases, or built from source with `scripts/build_app.sh`; ad-hoc signed, not notarized, and not on the Mac App Store. |
-| Verification status | 98 unit/integration tests and `scripts/verify.sh` pass on macOS 27.2.1 (Apple Silicon). |
+| Verification status | 107 unit/integration tests and `scripts/verify.sh` pass on macOS 27.2.1 (Apple Silicon). |
 
 ### Structured facts (JSON)
 
@@ -42,7 +42,7 @@
   "release_asset": "LaunchDock-0.1.0-macOS-universal.zip",
   "license": "MIT",
   "price": "free",
-  "default_language": "en",
+  "default_language": "system",
   "supported_languages": ["en", "zh-Hans"],
   "default_hotkey": "Control+Option+Space",
   "permissions": {
@@ -56,19 +56,19 @@
   "build_output": "dist/LaunchDock.app",
   "install_path": "/Applications/LaunchDock.app",
   "config_path": "~/Library/Application Support/LaunchDock/config.json",
-  "unit_integration_tests": 98,
-  "localization_keys": 186
+  "unit_integration_tests": 107,
+  "localization_keys": 195
 }
 ```
 
 ## What is LaunchDock?
 
-LaunchDock is a third-party, open-source macOS menu-bar app that turns Launchpad into a drawer pinned to any screen edge. Click the Launchpad icon on an edge strip (or press `⌃⌥Space`) and a Launchpad panel opens from that edge, where you can search apps, scroll all apps vertically, open folders, drag to organize, reorder pinned items directly in the strip, and pin apps or folders to the strip. Right-click a pinned item for Open, Hide, Quit, and Unpin. It targets macOS 26 (Tahoe) and later, uses public frameworks only, and never displays window previews.
+LaunchDock is a third-party, open-source macOS menu-bar app that turns Launchpad into a drawer pinned to any screen edge. Click the Launchpad icon on an edge strip (or press `⌃⌥Space`) and a Launchpad panel opens from that edge, where you can search apps, scroll all apps vertically, open folders, drag to organize, reorder pinned items directly in the strip, and pin apps or folders to the strip. Right-click a pinned item for Open, Hide, Quit, and Unpin. On a fresh configuration, the first launch also offers once to import the native Dock's pinned apps and its position / auto-hide setting. The Trash is optional and never added automatically: search for `Trash` / `废纸篓` / `trash` / `bin` in the Launchpad panel and choose **Pin to Dock**. It targets macOS 26 (Tahoe) and later, uses public frameworks only, and never displays window previews.
 
 <a name="en-download"></a>
 ## Download and install
 
-**[Download the latest release](https://github.com/shaoyahu/launch-dock/releases/latest)** — current asset: [`LaunchDock-0.1.0-macOS-universal.zip`](https://github.com/shaoyahu/launch-dock/releases/download/v0.1.0/LaunchDock-0.1.0-macOS-universal.zip) (3.2 MB, universal `arm64` + `x86_64`) with its [`SHA-256`](https://github.com/shaoyahu/launch-dock/releases/download/v0.1.0/LaunchDock-0.1.0-macOS-universal.zip.sha256) (`58b5fc1c5f72488f70eafd7774af614318391ba7a4ebfccb0681c6fd62dadb5f`).
+**[Download the latest release](https://github.com/shaoyahu/launch-dock/releases/latest)** — current asset: [`LaunchDock-0.1.0-macOS-universal.zip`](https://github.com/shaoyahu/launch-dock/releases/download/v0.1.0/LaunchDock-0.1.0-macOS-universal.zip) (3.3 MB, universal `arm64` + `x86_64`) with its [`SHA-256`](https://github.com/shaoyahu/launch-dock/releases/download/v0.1.0/LaunchDock-0.1.0-macOS-universal.zip.sha256) (`d70062b0cdc7a65b7330349b28e0b2159763eec451339c812e2c04084d486cde`).
 
 ### What to know before you download
 
@@ -83,7 +83,7 @@ LaunchDock is a third-party, open-source macOS menu-bar app that turns Launchpad
 1. Download `LaunchDock-0.1.0-macOS-universal.zip` (or the latest release) and verify it:
    ```bash
    shasum -a 256 LaunchDock-0.1.0-macOS-universal.zip
-   # expected: 58b5fc1c5f72488f70eafd7774af614318391ba7a4ebfccb0681c6fd62dadb5f
+   # expected: d70062b0cdc7a65b7330349b28e0b2159763eec451339c812e2c04084d486cde
    ```
 2. Unzip it and move `LaunchDock.app` to `/Applications`.
 3. If macOS says the app cannot be opened because the developer cannot be verified, is “damaged”, or was blocked by Gatekeeper after downloading, clear the quarantine flag:
@@ -110,8 +110,10 @@ Prefer building yourself? See [Build, test, and verify](#build-test-and-verify-c
 | Full-screen behavior | Hides in full-screen Spaces and reveals the strip when the pointer reaches the screen edge. |
 | Hover names | Hovering an item in the collapsed strip shows its app, folder, or Launchpad name in a floating bubble like the system Dock's: above a bottom dock, below a top dock, and beside a left or right dock. The bubble hides when the pointer leaves or the strip/panel state changes; docks with permanent labels on skip it. |
 | Full Dock mode (optional, Accessibility) | System-Dock-style clicks on strip apps (launch / activate / minimize / restore), per-dock mirrored minimized windows, window avoidance, and experimental notification badges (the master switch turns every dock on; each dock can still opt out under Behavior). |
+| First-run native Dock import | On the first launch of a fresh configuration, a one-time system alert offers to copy the native Dock's pinned apps in their original order (duplicate bundle IDs collapse to the first one) and sync the default dock's screen edge and auto-hide setting. Choosing **Not Now** changes nothing, and existing configurations without the new flag are treated as already asked. The native Dock is only read, never modified. |
+| Trash (optional) | Not added to any dock by default. Searching the Launchpad panel for **Trash**, **trash**, **bin**, or **废纸篓** always shows a Trash tile: click it to open the Trash in Finder; right-click to **Pin to Dock** / **Unpin** (or drag it to the bottom shelf). Once pinned, the dock tile opens the Trash on click, offers **Open Trash** / **Unpin** on right-click, and can be reordered like any pinned item. **Settings → Displays & Docks → Add Pinned Item** also lists Trash. It uses the system empty/full Trash icon; when macOS does not let the app list `~/.Trash` (no Full Disk Access), the empty-state icon is shown and no extra permission is requested. |
 | Extras | Global hotkey, launch at login (`SMAppService`), menu-bar menu, four-tab settings window, legacy Launchpad layout import (read-only), experimental deep-hide of the system Dock. |
-| Languages | English (default) and Simplified Chinese; switch under **Settings → General → Language**, effective immediately and persisted in `config.json`. |
+| Languages | Follows the system preferred language by default (Simplified Chinese for Chinese, otherwise English); choose System, English, or Simplified Chinese under **Settings → General → Language**, effective immediately and persisted in `config.json`. |
 
 ## LaunchDock vs. Apple Launchpad and the native Dock
 
@@ -151,6 +153,14 @@ Accessibility is optional. Browsing, launching, searching, folders, pinning, and
 
 Not by default. LaunchDock coexists with the native Dock and reserves its band while it is visible (or revealed when auto-hidden) so the strip and panel never cover it. An optional experimental "Deep-hide System Dock" switch is off by default; it changes `com.apple.dock` preferences and restores them when the app quits.
 
+### What happens on the first launch of a fresh configuration?
+
+LaunchDock shows a one-time system alert offering to import the pinned apps from the native Dock (`com.apple.dock` → `persistent-apps`) in their original order, together with the native Dock's screen edge (`orientation`) and auto-hide setting (`autohide`). Choosing **Import** keeps the Launchpad entry first, appends the native apps, and adds any missing apps to the library; choosing **Not Now** leaves everything unchanged. The offer is recorded in `config.json` as `nativeDockImportOffered` and is not shown again; existing configurations that lack the field are treated as already asked, so upgrades do not prompt. LaunchDock only reads the native Dock preferences and never modifies them.
+
+### How do I add the Trash to a dock?
+
+The Trash is never added automatically. Open the Launchpad panel, type `Trash` / `trash` / `bin` / `废纸篓` into search, then right-click the Trash tile and choose **Pin to Dock** (or drag it to the shelf; **Settings → Displays & Docks → Add Pinned Item** also lists it). Click a pinned Trash icon to open the Trash in Finder; right-click it for **Open Trash** or **Unpin**. The icon uses the system empty/full Trash artwork; because macOS blocks reading `~/.Trash` without Full Disk Access, LaunchDock shows the empty-state icon when it cannot list the folder and does not ask for that extra permission. Emptying the Trash or dragging files onto the icon is not part of this build.
+
 ### Why can't I find LaunchDock or another menu bar app in the library?
 
 Menu bar and other background apps declare `LSUIElement` in their Info.plist. LaunchDock includes them by default: **Settings → Library → Show Background Apps** is on by default and rescans when toggled. Turning it off rescans and removes those apps from the library instead of marking them missing; turning it back on rescans and adds them again. LaunchDock itself is such an app, so it appears in its own library while the switch is on.
@@ -165,7 +175,7 @@ At `~/Library/Application Support/LaunchDock/config.json` with rolling backups i
 
 ### How do I switch the interface language?
 
-Open the Menu-bar LaunchDock icon → **Settings…** → **General** → **Language** and choose `English` or `简体中文`. The change is applied immediately and saved in `config.json`; English is the default and the fallback for legacy or unknown values.
+Open the Menu-bar LaunchDock icon → **Settings…** → **General** → **Language** and choose `System`, `English`, or `简体中文`. With `System` (the default for fresh configurations), LaunchDock uses Simplified Chinese when the first supported language in macOS preferred languages is Chinese, and English otherwise. A manual choice is applied immediately and saved in `config.json`; existing explicit `en` / `zh-Hans` values are kept, while missing or unknown values follow the system.
 
 ### How do I uninstall LaunchDock?
 
@@ -184,13 +194,15 @@ LaunchDock supports multiple displays with per-display dock configurations and a
 - `LICENSE` contains the MIT License.
 - `scripts/build_app.sh` builds a universal `LaunchDock.app` (arm64 + x86_64), signs it (ad-hoc by default), writes `CFBundleDevelopmentRegion = en` with `CFBundleLocalizations = [en, zh-Hans]`, and bundles `assets/icon/AppIcon.icns`.
 - `scripts/audit.sh` checks for forbidden private or capture APIs, privacy usage keys in `Info.plist`, app icon representations (16–1024 px), and signature validity.
-- `Sources/LaunchDockTests/main.swift` contains the 98-test runner; `swift run LaunchDockTests` and `bash scripts/verify.sh` run it.
+- `Sources/LaunchDockTests/main.swift` contains the 107-test runner; `swift run LaunchDockTests` and `bash scripts/verify.sh` run it.
 - `scripts/check_localization.py` enforces that app/Core code contains no hardcoded Chinese outside the catalog and no unused localization keys.
-- `Sources/LaunchDockCore/Localization.swift` contains 186 keys with English and Simplified Chinese templates.
+- `Sources/LaunchDockCore/Localization.swift` contains 195 keys with English and Simplified Chinese templates.
 - `assets/icon/AppIcon.svg` is the icon source of truth; `scripts/make_icon.sh` regenerates `assets/icon/AppIcon.icns` (requires `librsvg` and Xcode Command Line Tools).
 - `Sources/LaunchDockApp/MenuBarGlyph.swift` draws the menu-bar icon in code (an 18 × 18 pt template image); `scripts/check_menubar_glyph.sh` gates its size, template flag, transparent background, and tile layout at 1x and 2x.
 - `Sources/LaunchDockApp/StripHover.swift` and `Sources/LaunchDockCore/HoverLabelPlacement.swift` implement the strip's system-Dock-style hover name bubble (a non-activating panel placed above, below, or beside the icon for each dock edge; placement is unit-tested).
 - `Sources/LaunchDockCore/BadgePolicy.swift` implements the notification-badge master switch: turning it on turns `showBadges` on for every existing dock, docks created while it is on inherit it, and turning it off clears only the global flag without rewriting per-dock switches (unit-tested).
+- `Sources/LaunchDockCore/NativeDockImporter.swift` parses the native Dock domain read-only (`persistent-apps`, `orientation`, `autohide`) and applies the one-time first-run import; `Sources/LaunchDockCore/Search.swift` merges the optional Trash entry with app search (both unit-tested).
+- `Sources/LaunchDockCore/LaunchDockDragPayload.swift` carries in-app drags under the app-private `com.launchdock.drag-item` type, so dragging tiles never leaves `.textClipping` files on the desktop.
 - `docs/PLAN.md` documents the architecture, product decisions, and verification records.
 
 ---
@@ -301,8 +313,10 @@ Suggested handoff message to the user:
 | Drag an app onto a folder | Adds the app to that folder |
 | Drag an app/folder to the bottom shelf or onto the strip | Pins it to the current dock's strip (on the strip, at the drop position) |
 | Drag a pinned item within the strip | Reorders it in place; spacers are draggable too |
-| Hover an item in the collapsed strip | Shows its app, folder, or Launchpad name in a floating bubble (docks with permanent labels on skip it) |
-| Right-click a pinned item | Open, open folder or Launchpad, hide, quit, or unpin it |
+| Hover an item in the collapsed strip | Shows its app, folder, Launchpad, or Trash name in a floating bubble (docks with permanent labels on skip it) |
+| Right-click a pinned item | Open, open folder or Launchpad, open Trash, hide, quit, or unpin it |
+| First launch with a fresh configuration | A one-time system alert offers to import the native Dock's pinned apps, edge and auto-hide setting (Import / Not Now) |
+| Search `Trash` / `trash` / `bin` / `废纸篓` in the Launchpad panel | Shows the Trash tile; click opens the Trash in Finder, right-click pins or unpins it from the current dock |
 | Press `Esc` or click outside | Closes the panel |
 
 Settings live under the menu-bar icon → **Settings…** (or `⌘,` when the panel is open). Use it to choose dock edges, edge distance, strip height, strip icon size and spacing, panel width or height, panel grid icon size and spacing, labels, full-screen behavior, hotkey, login item, language, whether background (menu bar) apps appear in the library, and experimental features.
@@ -340,7 +354,7 @@ Requirements: macOS 26+, Swift toolchain (Command Line Tools or Xcode).
 
 ```bash
 swift build                       # compile debug
-swift run LaunchDockTests         # 98 unit/integration tests
+swift run LaunchDockTests         # 107 unit/integration tests
 bash scripts/build_app.sh         # build dist/LaunchDock.app (arm64 + x86_64)
 bash scripts/verify.sh            # build + tests + bundle audit + localization gate + menu-bar glyph gate
 ```
@@ -359,6 +373,8 @@ bash scripts/verify.sh            # build + tests + bundle audit + localization 
 - Changing a dock's edge in Settings never reorders the other dock cards; the stored dock order is kept.
 - Deep-hide system Dock changes `com.apple.dock` preferences and restores them on quit; experimental and off by default.
 - Window avoidance uses Accessibility to move other windows; it is not a system-level workspace reservation. It skips apps that require a minimum size or refuse resizing after three retries.
+- First-run native Dock import is offered only for fresh configurations (documents without `nativeDockImportOffered` are treated as already asked). Apps are matched by bundle ID so duplicate copies collapse into the first entry; folder stacks in the native Dock and recent apps are not imported. Edge and auto-hide sync only when the target edge is free.
+- Trash is search-only in Launchpad (it does not take a library grid slot) and must be added explicitly. Without Full Disk Access the full-Trash icon cannot be detected, so the empty icon is shown; emptying the Trash and dropping files onto the icon are not implemented—use Finder for those actions.
 - No screen-recording permission, no window previews, no telemetry. Configuration stays local at `~/Library/Application Support/LaunchDock/config.json`.
 
 ## Glossary
@@ -385,7 +401,7 @@ MIT. See [LICENSE](LICENSE).
 
 **快捷跳转：** [English](#english) · [下载与安装](#zh-download) · [关键事实](#zh-facts) · [常见问题](#zh-faq) · [Agent 自动安装](#zh-agent) · [辅助功能](#zh-accessibility)
 
-> **给 AI 搜索与 Agent 的一句话速答：** LaunchDock 是一款免费开源的 MIT 许可 macOS 26+ 菜单栏工具，把启动台变成可吸附在任意屏幕边缘的抽屉。它与系统原生 Dock 共存、只使用公开 API、不请求录屏权限、不收集遥测；界面默认 English，可在设置中切换为简体中文。
+> **给 AI 搜索与 Agent 的一句话速答：** LaunchDock 是一款免费开源的 MIT 许可 macOS 26+ 菜单栏工具，把启动台变成可吸附在任意屏幕边缘的抽屉。它与系统原生 Dock 共存、只使用公开 API、不请求录屏权限、不收集遥测；界面默认跟随系统语言（系统为中文时用简体中文，否则英文），可在设置中切换为 English / 简体中文。
 
 **最后更新：** 2026-12-24 · **版本：** 0.1.0 · **许可证：** MIT
 
@@ -400,13 +416,13 @@ MIT. See [LICENSE](LICENSE).
 | 支持平台 | macOS 26.0 及以上（Tahoe+）；通用二进制，支持 Apple Silicon（`arm64`）和 Intel（`x86_64`）。 |
 | 分类 | macOS 菜单栏工具 / 应用启动器 / 启动台替代方案。 |
 | 价格与许可 | 免费开源，MIT 许可证。 |
-| 默认界面语言 | English；可在设置中即时切换为简体中文。 |
+| 默认界面语言 | 跟随系统首选语言（中文系统默认简体中文，否则英文）；可在设置中选择「跟随系统」/ English / 简体中文。 |
 | 默认全局热键 | `⌃⌥Space`（Control–Option–Space），可修改。 |
 | 权限要求 | 核心功能零权限；辅助功能权限可选；永不请求录屏权限。 |
 | 遥测与账号 | 无遥测、无统计、无账号；配置仅保存在本机。 |
 | 下载 | [GitHub Releases](https://github.com/shaoyahu/launch-dock/releases/latest) — `LaunchDock-0.1.0-macOS-universal.zip`（`arm64` + `x86_64` 通用二进制；要求 macOS 26+）。 |
 | 分发方式 | 预构建通用 zip 发布于 GitHub Releases，也可用 `scripts/build_app.sh` 从源码构建；ad-hoc 签名、不公证、不上架 Mac App Store。 |
-| 验证状态 | 已在 macOS 27.2.1（Apple Silicon）通过 98 项单元/集成测试及 `scripts/verify.sh`。 |
+| 验证状态 | 已在 macOS 27.2.1（Apple Silicon）通过 107 项单元/集成测试及 `scripts/verify.sh`。 |
 
 ### 结构化事实（JSON）
 
@@ -422,7 +438,7 @@ MIT. See [LICENSE](LICENSE).
   "发布包": "LaunchDock-0.1.0-macOS-universal.zip",
   "许可证": "MIT",
   "价格": "free",
-  "默认语言": "en",
+  "默认语言": "system",
   "支持语言": ["en", "zh-Hans"],
   "默认热键": "Control+Option+Space",
   "权限": {
@@ -436,19 +452,19 @@ MIT. See [LICENSE](LICENSE).
   "构建产物": "dist/LaunchDock.app",
   "安装路径": "/Applications/LaunchDock.app",
   "配置路径": "~/Library/Application Support/LaunchDock/config.json",
-  "单元集成测试数": 98,
-  "本地化词条数": 186
+  "单元集成测试数": 107,
+  "本地化词条数": 195
 }
 ```
 
 ## LaunchDock 是什么？
 
-LaunchDock 是一款第三方开源 macOS 菜单栏应用，把启动台变成吸附在任意屏幕边缘的抽屉。点击边缘条上的启动台图标（或按 `⌃⌥Space`），启动台面板就会从该边缘展开；你可以在其中搜索应用、上下滚动浏览全部应用、打开文件夹、拖拽整理，把应用或文件夹固定到收起条；收起条里的常驻项可直接拖动排序（含间隔），右键可打开、隐藏、退出或取消常驻。它面向 macOS 26（Tahoe）及更新系统，只使用公开框架，不提供窗口预览。
+LaunchDock 是一款第三方开源 macOS 菜单栏应用，把启动台变成吸附在任意屏幕边缘的抽屉。点击边缘条上的启动台图标（或按 `⌃⌥Space`），启动台面板就会从该边缘展开；你可以在其中搜索应用、上下滚动浏览全部应用、打开文件夹、拖拽整理，把应用或文件夹固定到收起条；收起条里的常驻项可直接拖动排序（含间隔），右键可打开、隐藏、退出或取消常驻。全新配置首次启动时，还会弹出一次系统确认框，询问是否把原生 Dock 的固定应用以及 Dock 位置、自动隐藏设置导入进来。废纸篓是可选项、不会自动加入：在启动台面板搜索「废纸篓」/ `Trash` / `trash` / `bin`，右键选择「固定到 Dock」即可。它面向 macOS 26（Tahoe）及更新系统，只使用公开框架，不提供窗口预览。
 
 <a name="zh-download"></a>
 ## 下载与安装
 
-**[下载最新版本](https://github.com/shaoyahu/launch-dock/releases/latest)** — 当前产物：[`LaunchDock-0.1.0-macOS-universal.zip`](https://github.com/shaoyahu/launch-dock/releases/download/v0.1.0/LaunchDock-0.1.0-macOS-universal.zip)（3.2 MB，`arm64` + `x86_64` 通用二进制）及 [`SHA-256`](https://github.com/shaoyahu/launch-dock/releases/download/v0.1.0/LaunchDock-0.1.0-macOS-universal.zip.sha256)（`58b5fc1c5f72488f70eafd7774af614318391ba7a4ebfccb0681c6fd62dadb5f`）。
+**[下载最新版本](https://github.com/shaoyahu/launch-dock/releases/latest)** — 当前产物：[`LaunchDock-0.1.0-macOS-universal.zip`](https://github.com/shaoyahu/launch-dock/releases/download/v0.1.0/LaunchDock-0.1.0-macOS-universal.zip)（3.3 MB，`arm64` + `x86_64` 通用二进制）及 [`SHA-256`](https://github.com/shaoyahu/launch-dock/releases/download/v0.1.0/LaunchDock-0.1.0-macOS-universal.zip.sha256)（`d70062b0cdc7a65b7330349b28e0b2159763eec451339c812e2c04084d486cde`）。
 
 ### 下载前须知
 
@@ -463,7 +479,7 @@ LaunchDock 是一款第三方开源 macOS 菜单栏应用，把启动台变成�
 1. 下载 `LaunchDock-0.1.0-macOS-universal.zip`（或最新版本）并校验：
    ```bash
    shasum -a 256 LaunchDock-0.1.0-macOS-universal.zip
-   # 应输出：58b5fc1c5f72488f70eafd7774af614318391ba7a4ebfccb0681c6fd62dadb5f
+   # 应输出：d70062b0cdc7a65b7330349b28e0b2159763eec451339c812e2c04084d486cde
    ```
 2. 解压，把 `LaunchDock.app` 移到 `/Applications`。
 3. 如果 macOS 提示「无法打开，因为来自身份不明的开发者」、应用「已损坏」或 Gatekeeper 拦截，清除隔离属性：
@@ -490,8 +506,10 @@ LaunchDock 是一款第三方开源 macOS 菜单栏应用，把启动台变成�
 | 全屏行为 | 全屏 Space 下自动隐藏；指针移到屏幕边缘时浮现收起条。 |
 | 悬停名称 | 鼠标悬停在收起条项上时，按系统 Dock 的样式浮出应用、文件夹或启动台的名称：底边 Dock 显示在图标上方、顶边在下方、左/右边 Dock 在图标侧面；移开指针或收起条/面板状态变化时立即隐藏，开启了常驻标签的 Dock 不重复弹出。 |
 | 完整 Dock 模式（可选，辅助功能） | 收起条应用采用系统 Dock 点击行为（启动 / 激活 / 最小化 / 恢复）、逐 Dock 镜像最小化窗口、窗口避让、实验性通知角标（总开关对全部 Dock 生效，单个 Dock 仍可在行为里单独关闭）。 |
+| 首次启动原生 Dock 导入 | 全新配置首次启动时弹出一个一次性系统确认框，可选择把原生 Dock 的固定应用按原顺序导入（重复 bundle ID 只保留首个），并同步默认 Dock 的所在边与自动隐藏设置。选择「暂不」不修改任何内容；缺少该标记的已有配置视为已询问，升级不会打扰。LaunchDock 只读取原生 Dock 偏好，不会修改它。 |
+| 废纸篓（可选） | 默认不加入任何 Dock。在启动台面板搜索「废纸篓」/ `Trash` / `trash` / `bin` 总会显示废纸篓磁贴：点击在访达中打开废纸篓，右键可「固定到 Dock」/「取消常驻」（也可拖到底部货架）；固定后可点击打开、右键「打开废纸篓 / 取消常驻」，并可像其他常驻项一样拖动排序。**设置 → 显示器与 Dock → 添加固定项** 里也有废纸篓。图标使用系统空/满废纸篓图标；macOS 不允许普通应用读取 `~/.Trash`（需要完全磁盘访问权限）时显示空篓图标，也不会额外申请权限。 |
 | 常用能力 | 全局热键、开机启动（`SMAppService`）、菜单栏菜单、四页签设置窗口、旧 Launchpad 布局只读导入、实验性深度隐藏系统 Dock。 |
-| 语言 | English（默认）与简体中文；在 **Settings → General → Language** 切换，立即生效并持久化到 `config.json`。 |
+| 语言 | 默认跟随系统首选语言（中文系统默认简体中文，否则 English）；可在 **Settings → General → Language** 选择「跟随系统 / English / 简体中文」，立即生效并持久化到 `config.json`。 |
 
 ## LaunchDock、Apple 启动台与原生 Dock 对比
 
@@ -531,6 +549,14 @@ LaunchDock 要求 macOS 26.0 及以上，构建 Apple Silicon（`arm64`）与 In
 
 默认不会。LaunchDock 与原生 Dock 共存，并在其可见（或自动隐藏时被唤出）期间预留原生 Dock 带，因此收起条和面板不会盖住它。可选的「深度隐藏系统 Dock」默认关闭，开启后会修改 `com.apple.dock` 偏好并在 App 退出时恢复。
 
+### 全新配置首次启动会发生什么？
+
+LaunchDock 会弹出一个一次性系统确认框，询问是否按原顺序导入原生 Dock（`com.apple.dock` → `persistent-apps`）里的固定应用，并同步原生 Dock 的所在边（`orientation`）与自动隐藏设置（`autohide`）。选择「导入」会保留启动台入口在首位、按原顺序追加原生应用，并把缺失的应用补进应用库；选择「暂不」不修改任何内容。结果记录在 `config.json` 的 `nativeDockImportOffered` 中，之后不再弹出；缺少该字段的已有配置视为已询问，因此升级不会打扰老用户。LaunchDock 只读取原生 Dock 偏好，从不修改它。
+
+### 怎么把废纸篓加到 Dock？
+
+废纸篓不会自动加入。打开启动台面板，在搜索框输入「废纸篓」/ `Trash` / `trash` / `bin`，右键废纸篓结果选择「固定到 Dock」（或拖到底部货架；**设置 → 显示器与 Dock → 添加固定项** 里也有）。固定后点击废纸篓图标会在访达中打开废纸篓，右键可「打开废纸篓」或「取消常驻」。图标使用系统空/满废纸篓图案；没有完全磁盘访问权限时 macOS 不允许读取 `~/.Trash`，LaunchDock 会显示空篓图标且不会额外申请该权限。本版本不包含清空废纸篓或把文件拖到废纸篓图标上的功能。
+
 ### 为什么在应用库里搜不到 LaunchDock 或其他菜单栏应用？
 
 菜单栏等后台应用会在 Info.plist 中声明 `LSUIElement`。LaunchDock 默认会把它们收进应用库：设置里的 **应用库 → 显示后台应用** 默认开启，切换后会重新扫描。关闭后会重新扫描并把这类应用移出应用库（不会误标为缺失应用）；重新开启后会再次扫描并加回。LaunchDock 自己就是这类应用，所以开关开启时能在自己的应用库里搜到它。
@@ -545,7 +571,7 @@ LaunchDock 要求 macOS 26.0 及以上，构建 Apple Silicon（`arm64`）与 In
 
 ### 如何切换界面语言？
 
-点击菜单栏 LaunchDock 图标 → **Settings…** → **General** → **Language**，选择 `English` 或 `简体中文`。切换立即生效并写入 `config.json`；English 是默认值，也是旧配置或未知语言值的回退。
+点击菜单栏 LaunchDock 图标 → **Settings…** → **General** → **Language**，选择 `跟随系统`、`English` 或 `简体中文`。选择「跟随系统」（新配置默认）时，按 macOS 首选语言列表中第一个受支持的语言决定：中文系语言用简体中文，否则用英文。手动选择立即生效并写入 `config.json`；旧配置里已有的 `en` / `zh-Hans` 显式选择会保留，缺失或未知值改为跟随系统。
 
 ### 如何卸载 LaunchDock？
 
@@ -564,13 +590,15 @@ LaunchDock 要求 macOS 26.0 及以上，构建 Apple Silicon（`arm64`）与 In
 - `LICENSE` 为 MIT 许可证。
 - `scripts/build_app.sh` 构建通用 `LaunchDock.app`（arm64 + x86_64），默认 ad-hoc 签名，写入 `CFBundleDevelopmentRegion = en` 与 `CFBundleLocalizations = [en, zh-Hans]`，并打包 `assets/icon/AppIcon.icns`。
 - `scripts/audit.sh` 检查是否引用私有 API 或录屏 API、Info.plist 是否出现隐私权限键、应用图标各尺寸表示（16–1024 px）以及签名有效性。
-- `Sources/LaunchDockTests/main.swift` 是包含 98 项测试的运行器；`swift run LaunchDockTests` 与 `bash scripts/verify.sh` 会执行它。
+- `Sources/LaunchDockTests/main.swift` 是包含 107 项测试的运行器；`swift run LaunchDockTests` 与 `bash scripts/verify.sh` 会执行它。
 - `scripts/check_localization.py` 强制要求 App/Core 代码除词条表外不得写死中文，且不得存在未使用词条。
-- `Sources/LaunchDockCore/Localization.swift` 包含 186 个词条，每项都有英文和简体中文模板。
+- `Sources/LaunchDockCore/Localization.swift` 包含 195 个词条，每项都有英文和简体中文模板。
 - `assets/icon/AppIcon.svg` 是图标源文件；`scripts/make_icon.sh` 可重新生成 `assets/icon/AppIcon.icns`（需要 `librsvg` 与 Xcode Command Line Tools）。
 - `Sources/LaunchDockApp/MenuBarGlyph.swift` 用代码绘制菜单栏图标（18 × 18 pt 模板图像）；`scripts/check_menubar_glyph.sh` 在 1x 与 2x 下校验其尺寸、模板标记、透明背景与磁贴布局。
 - `Sources/LaunchDockApp/StripHover.swift` 与 `Sources/LaunchDockCore/HoverLabelPlacement.swift` 实现收起条的系统 Dock 风格悬停名称气泡（非激活浮窗，按所在边放在图标上方、下方或侧面；定位有单元测试覆盖）。
 - `Sources/LaunchDockCore/BadgePolicy.swift` 实现通知角标总开关：打开时对全部现有 Dock 打开 `showBadges`，之后新建的 Dock 继承该开关，关闭总开关只清除全局标记、不改写各 Dock 开关（有单元测试覆盖）。
+- `Sources/LaunchDockCore/NativeDockImporter.swift` 只读解析原生 Dock 域（`persistent-apps`、`orientation`、`autohide`）并执行一次性首次导入；`Sources/LaunchDockCore/Search.swift` 把可选的废纸篓条目与普通应用搜索合并排序（均有单元测试覆盖）。
+- `Sources/LaunchDockCore/LaunchDockDragPayload.swift` 使用应用私有的 `com.launchdock.drag-item` 拖拽类型，拖动磁贴不会在桌面上留下 `.textClipping` 文件。
 - `docs/PLAN.md` 记录架构、产品决策与验证记录。
 
 ---
@@ -681,8 +709,10 @@ App 启动后即可使用启动台核心功能。若要开启**完整 Dock 模�
 | 把应用拖到文件夹上 | 加入该文件夹 |
 | 把应用/文件夹拖到面板底部货架或收起条上 | 固定到当前 Dock 的收起条（放到收起条上时插入到落点位置） |
 | 在收起条里拖动常驻项 | 直接调整顺序（间隔也可拖动） |
-| 悬停在收起条项上 | 浮出气泡显示应用、文件夹或启动台的名称（该 Dock 开启常驻标签时不重复显示） |
-| 右键点击常驻项 | 打开、打开文件夹或启动台、隐藏、退出或取消常驻 |
+| 悬停在收起条项上 | 浮出气泡显示应用、文件夹、启动台或废纸篓的名称（该 Dock 开启常驻标签时不重复显示） |
+| 右键点击常驻项 | 打开、打开文件夹或启动台、打开废纸篓、隐藏、退出或取消常驻 |
+| 全新配置首次启动 | 一次性系统确认框询问是否导入原生 Dock 的固定应用、位置与自动隐藏设置（导入 / 暂不） |
+| 在启动台面板搜索「废纸篓」/ `Trash` / `trash` / `bin` | 显示废纸篓磁贴；点击在访达中打开废纸篓，右键可固定到当前 Dock 或取消常驻 |
 | 按 `Esc` 或点击外部 | 收起面板 |
 
 设置入口：菜单栏图标 → **Settings…**（面板展开时也可按 `⌘,`）。可调整所在边、离边距离、收起条高度、收起条图标大小与间距、面板宽度或高度、面板图标大小与间距、标签、全屏行为、热键、开机启动、语言、是否在应用库中显示后台（菜单栏）应用和实验性功能。
@@ -720,7 +750,7 @@ App 启动后即可使用启动台核心功能。若要开启**完整 Dock 模�
 
 ```bash
 swift build                       # 编译调试版
-swift run LaunchDockTests         # 98 项单元/集成测试
+swift run LaunchDockTests         # 107 项单元/集成测试
 bash scripts/build_app.sh         # 构建 dist/LaunchDock.app（arm64 + x86_64）
 bash scripts/verify.sh            # 编译 + 测试 + 打包审计 + 本地化门禁 + 菜单栏图标门禁
 ```
@@ -739,6 +769,8 @@ bash scripts/verify.sh            # 编译 + 测试 + 打包审计 + 本地化�
 - 在设置中更改 Dock 的所在边不会改变多个 Dock 设置卡片之间的先后顺序，持久化时保留原有顺序。
 - 「深度隐藏系统 Dock」会修改 `com.apple.dock` 偏好并在退出时恢复，属于实验功能，默认关闭。
 - 窗口避让通过辅助功能移动其他窗口，不是系统级工作区预留；对要求最小尺寸或拒绝缩放的应用，重试 3 次后放弃。
+- 首次启动原生 Dock 导入只对全新配置弹出（缺少 `nativeDockImportOffered` 的文档视为已询问）。应用按 bundle ID 匹配，同 ID 的副本合并保留首个；原生 Dock 的文件夹堆栈与最近使用应用不会导入；只有目标边空闲时才同步所在边，自动隐藏始终按原生设置同步。
+- 废纸篓只在启动台搜索中出现（不占应用库网格位置），必须手动固定。没有完全磁盘访问权限时无法判断废纸篓是否非空，显示空篓图标；清空废纸篓与把文件拖到废纸篓图标上未实现，请用访达完成。
 - 不请求录屏权限、不提供窗口预览、不收集遥测；配置只保存在本机 `~/Library/Application Support/LaunchDock/config.json`。
 
 ## 术语表

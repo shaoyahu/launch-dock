@@ -329,6 +329,26 @@ let tests: [(String, () throws -> Void)] = [
         try equal(BadgePolicy.defaultShowBadges(masterEnabled: true), true, "new docks inherit an enabled master switch")
     }),
 
+    ("dragPayload.roundTripsOverPrivateNonTextType", {
+        let payload = "launchdock-app:com.example.a:-"
+        let provider = LaunchDockDragPayload.provider(for: payload)
+        try check(provider.registeredTypeIdentifiers.contains(LaunchDockDragPayload.typeIdentifier), "provider registers the private LaunchDock drag type")
+        try check(provider.registeredTypeIdentifiers.allSatisfy { !$0.contains("text") && !$0.contains("data") }, "the private drag type must not look like text/data to Finder")
+        var loaded: String?
+        LaunchDockDragPayload.load(from: [provider]) { loaded = $0 }
+        let deadline = Date().addingTimeInterval(2)
+        while loaded == nil && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        try equal(loaded, payload, "private drag payload round-trips")
+
+        var ignored = false
+        let foreign = NSItemProvider(object: "plain text" as NSString)
+        LaunchDockDragPayload.load(from: [foreign]) { _ in ignored = true }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        try check(!ignored, "foreign text drags are ignored by LaunchDock drop targets")
+    }),
+
     ("hoverPlacement.anchorsBubbleLikeSystemDockAndClamps", {
         let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
         let icon = CGRect(x: 100, y: 100, width: 48, height: 48)
@@ -922,6 +942,30 @@ let tests: [(String, () throws -> Void)] = [
         try check(LibrarySearch.search(library: library, query: "notes").first?.appID == "com.apple.Notes", "bundle id match for Notes")
     }),
 
+    ("search.includesTrashByNameAndCrossLanguageAliases", {
+        var library = AppLibrary.empty
+        library.apps["com.apple.Safari"] = AppItem(bundleID: "com.apple.Safari", name: "Safari", path: "/Safari.app")
+        library.apps["com.example.TrashCan"] = AppItem(bundleID: "com.example.TrashCan", name: "TrashCan", path: "/T.app")
+
+        let exactChinese = LibrarySearch.searchEntries(library: library, query: "废纸篓", trashName: "废纸篓")
+        try equal(exactChinese.first, .trash(name: "废纸篓"), "exact localized name ranks first")
+        try equal(exactChinese.first?.id, "trash", "trash entry has a stable id")
+        let prefixChinese = LibrarySearch.searchEntries(library: library, query: "废纸", trashName: "废纸篓")
+        try equal(prefixChinese.first, .trash(name: "废纸篓"), "localized prefix finds Trash")
+        let englishAliasInChineseUI = LibrarySearch.searchEntries(library: library, query: "trash", trashName: "废纸篓")
+        try equal(englishAliasInChineseUI.first, .trash(name: "废纸篓"), "English alias works under Chinese UI")
+        let chineseAliasInEnglishUI = LibrarySearch.searchEntries(library: library, query: "废纸篓", trashName: "Trash")
+        try equal(chineseAliasInEnglishUI.first, .trash(name: "Trash"), "Chinese alias works under English UI")
+        let exactEnglish = LibrarySearch.searchEntries(library: library, query: "trash", trashName: "Trash")
+        try equal(exactEnglish.first, .trash(name: "Trash"), "exact English name ranks ahead of an app containing trash")
+        try check(exactEnglish.contains(.app(LibrarySearchResult(appID: "com.example.TrashCan", name: "TrashCan"))), "matching apps still appear alongside Trash")
+        let unrelated = LibrarySearch.searchEntries(library: library, query: "safari", trashName: "废纸篓")
+        try equal(unrelated.map(\.id), ["app:com.apple.Safari"], "unrelated queries do not show Trash")
+        try equal(LibrarySearch.searchEntries(library: library, query: "  ", trashName: "废纸篓"), [], "blank query returns nothing")
+        try equal(LibrarySearch.searchEntries(library: library, query: "saf", trashName: "废纸篓", limit: 1).count, 1, "limit applies to combined entries")
+        try equal(LibrarySearch.searchEntries(library: library, query: "trash", trashName: "废纸篓", limit: 1).map(\.id), ["trash"], "trash can survive a one-result limit")
+    }),
+
     // MARK: Geometry
 
     ("geometry.primaryScreenInsetsAndNativeDockMeasured", {
@@ -1312,27 +1356,63 @@ let tests: [(String, () throws -> Void)] = [
     ("geometry.mirroredMinimizedWindowsExtendStripOnEveryEdge", {
         let primary = ScreenGeometry(uuid: "p", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
         let base = DockStripCalculator.metrics(edge: .left, iconSize: 48, spacing: 10, showLabels: false, pinned: [.launcher])
+        try equal(base.thickness, 76)
         let none = DockStripCalculator.metrics(edge: .left, iconSize: 48, spacing: 10, showLabels: false, pinned: [.launcher], mirroredWindowCount: 0)
         try equal(none, base, "zero mirrored windows leaves metrics unchanged")
 
-        // Vertical: launcher 48 + divider 16 + title tile (48 + 4 + 13 = 65) + 2 gaps 20 + padding 24 = 173pt;
-        // thickness: icon + 18pt label width = 66 + 24 padding + 4 breathing = 94pt.
+        // Labels OFF: mirrored windows are icon-only, exactly like pinned app tiles, so the
+        // strip grows along its axis but keeps the same thickness (no window band growth).
+        // Vertical: launcher 48 + divider 16 + icon-only mirror 48 + 2 gaps 20 + padding 24 = 156pt.
         let one = DockStripCalculator.metrics(edge: .left, iconSize: 48, spacing: 10, showLabels: false, pinned: [.launcher], mirroredWindowCount: 1)
-        try equal(one.length, 173, "one mirrored window adds a divider and a titled tile along a vertical strip")
-        try equal(one.thickness, 94, "titled tile widens a vertical strip like a folder label")
+        try equal(one.length, 156, "icon-only mirrored window adds a divider and an icon tile along a vertical strip")
+        try equal(one.thickness, 76, "labels off: mirroring a minimized window does not change strip thickness")
 
-        // Two windows: 4 segments (launcher, divider, 2 tiles) -> 3 gaps = 30; 48+16+65+65+30+24 = 248.
+        // Two windows: 4 segments (launcher, divider, 2 icon tiles) -> 3 gaps = 30; 48+16+48+48+30+24 = 214.
         let two = DockStripCalculator.metrics(edge: .left, iconSize: 48, spacing: 10, showLabels: false, pinned: [.launcher], mirroredWindowCount: 2)
-        try equal(two.length, 248)
+        try equal(two.length, 214)
+        try equal(two.thickness, 76, "labels off: any number of mirrored windows keeps thickness constant")
 
-        // No divider without pinned items: 65 + 24 = 89pt.
+        // No divider without pinned items: 48 + 24 = 72pt.
         let mirrorsOnly = DockStripCalculator.metrics(edge: .left, iconSize: 48, spacing: 10, showLabels: false, pinned: [], mirroredWindowCount: 1)
-        try equal(mirrorsOnly.length, 89, "no divider when there are no pinned items")
+        try equal(mirrorsOnly.length, 72, "no divider when there are no pinned items")
+        try equal(mirrorsOnly.thickness, 76)
 
-        // Horizontal bottom: 48 + 16 + tile width 66 + 2 gaps 20 + 24 = 174pt; thickness 65 + 24 + 4 = 93pt.
+        // Horizontal bottom, labels off: 48 + 16 + 48 + 2 gaps 20 + 24 = 156pt; thickness stays 76pt.
         let bottom = DockStripCalculator.metrics(edge: .bottom, iconSize: 48, spacing: 10, showLabels: false, pinned: [.launcher], mirroredWindowCount: 1)
-        try equal(bottom.length, 174)
-        try equal(bottom.thickness, 93)
+        try equal(bottom.length, 156)
+        try equal(bottom.thickness, 76, "labels off: bottom strip height does not grow for a mirrored window")
+
+        // The window-avoidance band is derived from the strip's outer edge: with labels off it
+        // must be byte-for-byte identical before/after a window is minimized into the dock.
+        let bottomDock = DockConfig(
+            edge: .bottom,
+            pinned: [.launcher],
+            appearance: DockAppearance(iconSize: 48, spacing: 10, showLabels: false, edgeMargin: 0),
+            behavior: DockBehavior(showMinimizedWindows: true)
+        )
+        let bandBefore = DockLayoutCalculator.layout(screen: primary, dock: bottomDock, nativeFootprint: nil, mirroredWindowCount: 0)
+        let bandAfter = DockLayoutCalculator.layout(screen: primary, dock: bottomDock, nativeFootprint: nil, mirroredWindowCount: 1)
+        try equal(SpaceReservationBuilder.band(edge: .bottom, layout: bandBefore), SpaceReservationBuilder.band(edge: .bottom, layout: bandAfter), "labels off: mirroring a minimized window never moves the reserved band")
+        try equal(bandAfter.stripFrame.height, 76, "labels off: strip height stays 76pt when a minimized window appears")
+
+        // Labels ON: mirrored tiles show their title (folder-like label metrics), matching pinned tiles.
+        // Vertical: launcher 48 + divider 16 + titled mirror (48 + 4 + 13 = 65) + 20 + 24 = 173pt;
+        // thickness: icon + 18pt label width = 66 + 24 padding + 4 breathing = 94pt.
+        let oneLabeled = DockStripCalculator.metrics(edge: .left, iconSize: 48, spacing: 10, showLabels: true, pinned: [.launcher], mirroredWindowCount: 1)
+        try equal(oneLabeled.length, 173)
+        try equal(oneLabeled.thickness, 94)
+        let bottomLabeled = DockStripCalculator.metrics(edge: .bottom, iconSize: 48, spacing: 10, showLabels: true, pinned: [.launcher], mirroredWindowCount: 1)
+        try equal(bottomLabeled.length, 174)
+        try equal(bottomLabeled.thickness, 93)
+
+        // Labels ON + an existing app tile: the app tile already reserves the label row, so a
+        // mirrored minimized window does not grow the thickness either.
+        let labeledPins: [PinnedItem] = [.launcher, .app("a")]
+        let labeledNoMirror = DockStripCalculator.metrics(edge: .bottom, iconSize: 48, spacing: 10, showLabels: true, pinned: labeledPins, mirroredWindowCount: 0)
+        let labeledWithMirror = DockStripCalculator.metrics(edge: .bottom, iconSize: 48, spacing: 10, showLabels: true, pinned: labeledPins, mirroredWindowCount: 1)
+        try equal(labeledNoMirror.thickness, 97)
+        try equal(labeledWithMirror.thickness, 97, "labels on + app tile: mirrored window shares the existing label row height")
+        try check(labeledWithMirror.length > labeledNoMirror.length, "mirrored window still adds its tile along the strip")
 
         let dock = DockConfig(
             edge: .left,
@@ -1341,8 +1421,48 @@ let tests: [(String, () throws -> Void)] = [
             behavior: DockBehavior(showMinimizedWindows: true)
         )
         let layout = DockLayoutCalculator.layout(screen: primary, dock: dock, nativeFootprint: nil, mirroredWindowCount: 1)
-        try equal(layout.stripFrame.height, 173, "DockCoordinator path carries mirrored windows into the strip frame")
-        try equal(layout.stripFrame.width, 94)
+        try equal(layout.stripFrame.height, 156, "DockCoordinator path carries mirrored windows into the strip frame")
+        try equal(layout.stripFrame.width, 76, "labels off: mirrored window leaves strip thickness at 76pt")
+    }),
+
+    ("geometry.trashUsesPinnedAppFootprintAndNormalizesOnce", {
+        let primary = ScreenGeometry(uuid: "p", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+
+        for edge in Edge.allCases {
+            for labels in [false, true] {
+                let trashMetrics = DockStripCalculator.metrics(
+                    edge: edge, iconSize: 48, spacing: 10, showLabels: labels,
+                    pinned: [.launcher, .trash]
+                )
+                let appMetrics = DockStripCalculator.metrics(
+                    edge: edge, iconSize: 48, spacing: 10, showLabels: labels,
+                    pinned: [.launcher, .app("com.example")]
+                )
+                try equal(trashMetrics, appMetrics, "trash shares the pinned app tile metrics on every edge (labels \(labels))")
+            }
+        }
+        let labelsOff = DockStripCalculator.metrics(edge: .bottom, iconSize: 48, spacing: 10, showLabels: false, pinned: [.launcher, .trash])
+        try equal(labelsOff.thickness, 76, "labels off: trash does not grow strip thickness")
+
+        let dock = DockConfig(
+            edge: .bottom,
+            pinned: [.launcher, .trash],
+            appearance: DockAppearance(iconSize: 48, spacing: 10, showLabels: false, edgeMargin: 0)
+        )
+        let layout = DockLayoutCalculator.layout(screen: primary, dock: dock, nativeFootprint: nil)
+        try equal(layout.stripFrame.width, 130, "dock layout reserves one icon slot for the trash tile")
+        try equal(layout.stripFrame.height, 76)
+
+        var doc = ConfigDocument()
+        doc.displays["d"] = DisplayProfile(
+            displayUUID: "d",
+            docks: [DockConfig(edge: .left, pinned: [.launcher, .trash, .trash])]
+        )
+        doc = ConfigValidator.normalized(doc)
+        try equal(doc.displays["d"]?.docks.first?.pinned, [.launcher, .trash], "duplicate trash pins normalize to a single entry")
+        let encoded = try JSONEncoder().encode(doc)
+        let decoded = try JSONDecoder().decode(ConfigDocument.self, from: encoded)
+        try equal(decoded.displays["d"]?.docks.first?.pinned, [.launcher, .trash], "trash pin persists through JSON round-trip")
     }),
 
     ("geometry.dockConfigOverloadMatchesPinnedContent", {
@@ -2241,6 +2361,271 @@ let tests: [(String, () throws -> Void)] = [
         try equal(GlobalSettings().showBackgroundApps, true, "fresh settings default background apps on")
     }),
 
+    ("config.nativeDockImportOfferedDefaultsFalseForFreshAndTrueForLegacy", {
+        try equal(GlobalSettings().nativeDockImportOffered, false, "fresh settings still need the first-run offer")
+        let dir = tempDirectory("native-dock-flag")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let store = ConfigStore(directory: dir)
+        try equal(store.load().settings.nativeDockImportOffered, false, "a missing config file is a fresh first launch")
+
+        let legacy = """
+        {
+          "schemaVersion": 1,
+          "settings": {"language": "en"},
+          "library": {"apps": {}, "folders": {}, "pages": [[]]},
+          "displays": {}
+        }
+        """
+        try legacy.write(to: store.configURL, atomically: true, encoding: .utf8)
+        try equal(store.load().settings.nativeDockImportOffered, true, "legacy configs without the key are treated as already offered")
+
+        let minimal = "{\"schemaVersion\": 1}"
+        try minimal.write(to: store.configURL, atomically: true, encoding: .utf8)
+        try equal(store.load().settings.nativeDockImportOffered, true, "an existing minimal document without settings is treated as already offered")
+
+        let unanswered = """
+        {
+          "schemaVersion": 1,
+          "settings": {"nativeDockImportOffered": false},
+          "library": {"apps": {}, "folders": {}, "pages": [[]]},
+          "displays": {}
+        }
+        """
+        try unanswered.write(to: store.configURL, atomically: true, encoding: .utf8)
+        try equal(store.load().settings.nativeDockImportOffered, false, "an explicit false keeps the offer pending after an interrupted first run")
+        var doc = store.load()
+        doc.settings.nativeDockImportOffered = true
+        try store.save(doc)
+        try equal(store.load().settings.nativeDockImportOffered, true, "answered flag persists as true")
+    }),
+
+    ("nativeDock.snapshotReadsPersistentAppsLayoutAndSkipsInvalidEntries", {
+        let root = tempDirectory("native-dock-parse")
+        defer { try? FileManager.default.removeItem(at: root) }
+        makeAppBundle(in: root, name: "Fallback", bundleID: "com.example.fallback")
+        let fallbackURL = root.appendingPathComponent("Fallback.app", isDirectory: true)
+
+        let domain: [String: Any] = [
+            "orientation": "bottom",
+            "autohide": NSNumber(value: true),
+            "persistent-apps": [
+                [
+                    "tile-type": "file-tile",
+                    "tile-data": [
+                        "bundle-identifier": "com.apple.systempreferences",
+                        "file-label": "System Settings",
+                        "file-data": [
+                            "_CFURLString": "file:///System/Applications/System%20Settings.app/",
+                            "_CFURLStringType": 15
+                        ]
+                    ]
+                ],
+                ["tile-type": "spacer-tile"],
+                [
+                    "tile-type": "file-tile",
+                    "tile-data": [
+                        "bundle-identifier": "com.tencent.qq",
+                        "file-label": "QQ",
+                        "file-data": ["_CFURLString": "file:///Applications/QQ.app/"]
+                    ]
+                ],
+                // Duplicate bundle ID (a copied .app) keeps the first occurrence.
+                [
+                    "tile-type": "file-tile",
+                    "tile-data": [
+                        "bundle-identifier": "com.tencent.qq",
+                        "file-label": "QQ Copy",
+                        "file-data": ["_CFURLString": "file:///Applications/QQ%202.app/"]
+                    ]
+                ],
+                // Missing bundle-identifier falls back to Bundle(url:) of the .app.
+                [
+                    "tile-type": "file-tile",
+                    "tile-data": [
+                        "file-label": "Fallback Label",
+                        "file-data": ["_CFURLString": fallbackURL.absoluteString]
+                    ]
+                ],
+                // Missing bundle id and unresolvable path -> skipped.
+                [
+                    "tile-type": "file-tile",
+                    "tile-data": [
+                        "file-label": "Broken",
+                        "file-data": ["_CFURLString": "file:///Applications/NoSuchApp.app/"]
+                    ]
+                ],
+                ["tile-type": "file-tile"],
+                "garbage",
+                // Bundle ID without file-data still migrates, with an empty path.
+                [
+                    "tile-type": "file-tile",
+                    "tile-data": ["bundle-identifier": "com.example.nopath"]
+                ]
+            ]
+        ]
+
+        let snapshot = NativeDockImporter.snapshot(fromDomain: domain)
+        try equal(snapshot.edge, .bottom, "native orientation maps to the bottom edge")
+        try equal(snapshot.autoHide, true, "NSNumber autohide parses as Bool")
+        try equal(snapshot.appCount, 4, "duplicates, spacers and invalid entries are not counted as apps")
+        try equal(snapshot.pinned.count, 5, "4 apps + 1 spacer")
+        try equal(snapshot.pinned[0], .app(NativeDockPinnedApp(
+            bundleID: "com.apple.systempreferences",
+            name: "System Settings",
+            path: "/System/Applications/System Settings.app"
+        )), "percent-escaped file URL is decoded")
+        try equal(snapshot.pinned[1], .separator, "spacer tiles are preserved in order")
+        try equal(snapshot.pinned[2], .app(NativeDockPinnedApp(
+            bundleID: "com.tencent.qq",
+            name: "QQ",
+            path: "/Applications/QQ.app"
+        )))
+        try equal(snapshot.pinned[3], .app(NativeDockPinnedApp(
+            bundleID: "com.example.fallback",
+            name: "Fallback Label",
+            path: fallbackURL.path
+        )), "missing bundle-identifier resolves from the bundle on disk")
+        try equal(snapshot.pinned[4], .app(NativeDockPinnedApp(
+            bundleID: "com.example.nopath",
+            name: "com.example.nopath",
+            path: ""
+        )), "a missing path falls back to the bundle ID as its name")
+    }),
+
+    ("nativeDock.snapshotHandlesEmptyAndMalformedLayout", {
+        let empty = NativeDockImporter.snapshot(fromDomain: [:])
+        try equal(empty, NativeDockSnapshot(), "an empty domain yields an empty snapshot")
+        try equal(empty.appCount, 0)
+
+        let malformed = NativeDockImporter.snapshot(fromDomain: [
+            "orientation": "diagonal",
+            "autohide": "yes",
+            "persistent-apps": "not-an-array"
+        ])
+        try equal(malformed.edge, nil, "unknown orientation is ignored")
+        try equal(malformed.autoHide, nil, "non-boolean autohide is ignored")
+        try equal(malformed.pinned, [], "non-array persistent-apps is ignored")
+
+        let uppercase = NativeDockImporter.snapshot(fromDomain: ["orientation": "LEFT", "autohide": false])
+        try equal(uppercase.edge, .left, "orientation matching is case-insensitive")
+        try equal(uppercase.autoHide, false, "Bool autohide parses")
+        let numeric = NativeDockImporter.snapshot(fromDomain: ["orientation": "right", "autohide": NSNumber(value: 0)])
+        try equal(numeric.edge, .right)
+        try equal(numeric.autoHide, false, "NSNumber autohide parses")
+    }),
+
+    ("nativeDock.migrationAddsAppsKeepsExistingPinsAndSyncsLayout", {
+        let root = tempDirectory("native-dock-apply")
+        defer { try? FileManager.default.removeItem(at: root) }
+        makeAppBundle(in: root, name: "ImportedApp", bundleID: "com.example.imported")
+        let importedURL = root.appendingPathComponent("ImportedApp.app", isDirectory: true)
+
+        let dockID = UUID()
+        let display = "display-main"
+        var doc = ConfigDocument()
+        doc.library.apps["com.example.existing"] = AppItem(
+            bundleID: "com.example.existing",
+            name: "Existing Custom Name",
+            path: "/tmp/existing.app",
+            isSystem: false,
+            isMissing: true
+        )
+        doc.displays[display] = DisplayProfile(displayUUID: display, displayName: "Main", docks: [
+            DockConfig(
+                id: dockID,
+                edge: .left,
+                pinned: [.launcher],
+                appearance: DockAppearance(),
+                behavior: DockBehavior(autoHide: true)
+            )
+        ])
+
+        let snapshot = NativeDockSnapshot(pinned: [
+            .app(NativeDockPinnedApp(bundleID: "com.example.existing", name: "Native Existing", path: "/Applications/NativeExisting.app")),
+            .separator,
+            .app(NativeDockPinnedApp(bundleID: "com.example.imported", name: "Imported Label", path: importedURL.path)),
+            .app(NativeDockPinnedApp(bundleID: "com.example.missing", name: "Missing Label", path: ""))
+        ], edge: .bottom, autoHide: false)
+
+        let result = NativeDockMigration.apply(
+            snapshot,
+            to: &doc,
+            displayUUID: display,
+            dockID: dockID,
+            language: .english
+        )
+        try check(result != nil, "applying to an existing dock returns a result")
+        try equal(result?.importedAppIDs ?? [], ["com.example.existing", "com.example.imported", "com.example.missing"], "apps keep native order")
+        try equal(result?.addedLibraryAppIDs ?? [], ["com.example.imported", "com.example.missing"], "only missing apps are added to the library")
+        try equal(result?.skippedDuplicateAppIDs ?? [], [], "fresh pins have no duplicates")
+        try equal(result?.separatorCount, 1, "spacer import is reported")
+        try equal(result?.appliedEdge, .bottom, "native position is synced")
+        try equal(result?.appliedAutoHide, false, "native auto-hide is synced")
+
+        let dock = doc.displays[display]?.docks.first
+        try equal(dock?.edge, .bottom, "dock moves to the native edge")
+        try equal(dock?.behavior.autoHide, false, "dock auto-hide follows the native setting")
+        try equal(dock?.pinned, [.launcher, .app("com.example.existing"), .separator, .app("com.example.imported"), .app("com.example.missing")], "launcher stays first, native entries follow in order")
+
+        try equal(doc.library.apps["com.example.existing"]?.name, "Existing Custom Name", "existing library metadata is not overwritten")
+        try equal(doc.library.apps["com.example.existing"]?.path, "/tmp/existing.app", "existing library path is not overwritten")
+        try equal(doc.library.apps["com.example.imported"]?.name, "ImportedApp", "new library app name resolves from the bundle")
+        try equal(doc.library.apps["com.example.imported"]?.path, importedURL.path)
+        try equal(doc.library.apps["com.example.imported"]?.isMissing, false, "existing bundle is not marked missing")
+        try equal(doc.library.apps["com.example.missing"]?.name, "Missing Label", "missing bundle keeps the native label")
+        try equal(doc.library.apps["com.example.missing"]?.isMissing, true, "unresolvable bundle is marked missing")
+
+        doc = ConfigValidator.normalized(doc)
+        try equal(doc.displays[display]?.docks.first?.pinned.count, 5, "normalization keeps every migrated pin because the library now has the apps")
+        let pageApps = doc.library.pages.flatMap { $0 }.compactMap { node -> String? in
+            if case .app(let id) = node { return id }
+            return nil
+        }
+        try check(pageApps.contains("com.example.imported") && pageApps.contains("com.example.missing"), "newly added library apps are filed into the Launchpad pages")
+    }),
+
+    ("nativeDock.migrationSkipsDuplicatesAndOccupiedEdges", {
+        let leftID = UUID()
+        let bottomID = UUID()
+        let display = "display-multi"
+        var doc = ConfigDocument()
+        doc.library.apps["com.example.a"] = AppItem(bundleID: "com.example.a", name: "A", path: "/Applications/A.app", isSystem: false, isMissing: false)
+        doc.displays[display] = DisplayProfile(displayUUID: display, displayName: "Main", docks: [
+            DockConfig(id: leftID, edge: .left, pinned: [.launcher]),
+            DockConfig(id: bottomID, edge: .bottom, pinned: [.launcher, .app("com.example.a")], behavior: DockBehavior(autoHide: true))
+        ])
+
+        let snapshot = NativeDockSnapshot(pinned: [
+            .app(NativeDockPinnedApp(bundleID: "com.example.a", name: "A", path: "/Applications/A.app")),
+            .separator,
+            .app(NativeDockPinnedApp(bundleID: "com.example.b", name: "B", path: "/Applications/B.app"))
+        ], edge: .left, autoHide: false)
+
+        let result = NativeDockMigration.apply(
+            snapshot,
+            to: &doc,
+            displayUUID: display,
+            dockID: bottomID,
+            language: .english
+        )
+        try equal(result?.importedAppIDs ?? [], ["com.example.b"], "already pinned apps are not duplicated")
+        try equal(result?.skippedDuplicateAppIDs ?? [], ["com.example.a"], "duplicate pin is reported")
+        try equal(result?.appliedEdge, nil, "an edge occupied by another dock is not stolen")
+        try equal(result?.appliedAutoHide, false, "auto-hide still syncs when the edge is occupied")
+        let bottomDock = doc.displays[display]?.docks.first(where: { $0.id == bottomID })
+        try equal(bottomDock?.edge, .bottom, "dock stays on its free edge")
+        try equal(bottomDock?.behavior.autoHide, false)
+        try equal(bottomDock?.pinned, [.launcher, .app("com.example.a"), .separator, .app("com.example.b")])
+
+        let before = doc
+        let missingDock = NativeDockMigration.apply(snapshot, to: &doc, displayUUID: "unknown", dockID: bottomID, language: .english)
+        try check(missingDock == nil, "unknown display returns nil")
+        let missingDisplay = NativeDockMigration.apply(snapshot, to: &doc, displayUUID: display, dockID: UUID(), language: .english)
+        try check(missingDisplay == nil, "unknown dock returns nil")
+        try equal(doc, before, "failed applies leave the document untouched")
+    }),
+
     ("avoidance.bandBuilderUsesFarSideOfStripOnEveryEdge", {
         let primary = ScreenGeometry(uuid: "p", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
         let bottomNative = NativeDockFootprint(edge: .bottom, thickness: 67, estimated: false, measuredVisible: true)
@@ -2555,19 +2940,48 @@ let tests: [(String, () throws -> Void)] = [
 
     // MARK: Localization
 
-    ("localization.defaultIsEnglishAndConfigPersistsLanguage", {
+    ("localization.systemLanguageResolutionFollowsPreferredOrder", {
+        try equal(LanguagePreference.system.resolved(preferredLanguages: ["zh-Hans-CN", "en-US"]), .simplifiedChinese)
+        try equal(LanguagePreference.system.resolved(preferredLanguages: ["en-US", "zh-Hans-CN"]), .english)
+        try equal(LanguagePreference.system.resolved(preferredLanguages: ["zh-Hant-TW", "en-US"]), .simplifiedChinese, "all Chinese variants map to the shipped Simplified Chinese UI")
+        try equal(LanguagePreference.system.resolved(preferredLanguages: ["zh_CN"]), .simplifiedChinese, "legacy underscore tags are recognized")
+        try equal(LanguagePreference.system.resolved(preferredLanguages: ["ja-JP", "en-GB"]), .english, "unsupported first language falls through to the next preferred one")
+        try equal(LanguagePreference.system.resolved(preferredLanguages: ["fr-FR"]), .english, "unsupported-only list falls back to English")
+        try equal(LanguagePreference.system.resolved(preferredLanguages: []), .english)
+        try equal(LanguagePreference.english.resolved(preferredLanguages: ["zh-Hans-CN"]), .english, "explicit English overrides a Chinese system")
+        try equal(LanguagePreference.simplifiedChinese.resolved(preferredLanguages: ["en-US"]), .simplifiedChinese, "explicit Chinese overrides an English system")
+        try equal(LanguagePreference.system.rawValue, "system")
+        try equal(LanguagePreference.english.rawValue, "en")
+        try equal(LanguagePreference.simplifiedChinese.rawValue, "zh-Hans")
+
         L10n.language = .english
         defer { L10n.language = .english }
-        try equal(ConfigDocument().settings.language, .english, "fresh config defaults to English")
-        try equal(GlobalSettings().language, .english)
+        try equal(LanguagePreference.system.displayName, "System")
+        try equal(LanguagePreference.english.displayName, "English")
+        try equal(LanguagePreference.simplifiedChinese.displayName, "简体中文")
+        L10n.language = .simplifiedChinese
+        try equal(LanguagePreference.system.displayName, "跟随系统")
+    }),
+
+    ("localization.defaultFollowsSystemAndConfigPersistsLanguage", {
+        L10n.language = .english
+        defer { L10n.language = .english }
+        try equal(ConfigDocument().settings.language, .system, "fresh config follows the system language")
+        try equal(GlobalSettings().language, .system)
 
         let legacy = "{\"schemaVersion\": 1, \"settings\": {\"fullscreenMode\": \"auto\"}}"
         let legacyDoc = try JSONDecoder().decode(ConfigDocument.self, from: Data(legacy.utf8))
-        try equal(legacyDoc.settings.language, .english, "legacy config without language falls back to English")
+        try equal(legacyDoc.settings.language, .system, "legacy config without language follows the system")
 
         let unknown = "{\"schemaVersion\": 1, \"settings\": {\"language\": \"fr\"}}"
         let unknownDoc = try JSONDecoder().decode(ConfigDocument.self, from: Data(unknown.utf8))
-        try equal(unknownDoc.settings.language, .english, "unknown language falls back to English")
+        try equal(unknownDoc.settings.language, .system, "unknown language falls back to following the system")
+
+        // Existing explicit values remain explicit overrides.
+        let explicitEnglish = "{\"schemaVersion\": 1, \"settings\": {\"language\": \"en\"}}"
+        try equal(try JSONDecoder().decode(ConfigDocument.self, from: Data(explicitEnglish.utf8)).settings.language, .english)
+        let explicitChinese = "{\"schemaVersion\": 1, \"settings\": {\"language\": \"zh-Hans\"}}"
+        try equal(try JSONDecoder().decode(ConfigDocument.self, from: Data(explicitChinese.utf8)).settings.language, .simplifiedChinese)
 
         let dir = tempDirectory("localization")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -2575,9 +2989,13 @@ let tests: [(String, () throws -> Void)] = [
         var doc = ConfigDocument()
         doc.settings.language = .simplifiedChinese
         try store.save(doc)
-        try equal(store.load().settings.language, .simplifiedChinese, "language persists in config.json")
+        try equal(store.load().settings.language, .simplifiedChinese, "explicit language persists in config.json")
         let raw = try String(contentsOf: store.configURL, encoding: .utf8)
         try check(raw.contains("\"zh-Hans\""), "language value written to config.json")
+
+        doc.settings.language = .system
+        try store.save(doc)
+        try equal(store.load().settings.language, .system, "system preference persists in config.json")
     }),
 
     ("localization.catalogCoversEveryKeyWithBothLanguagesAndMatchingPlaceholders", {

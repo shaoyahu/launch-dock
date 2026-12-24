@@ -65,6 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             "dock_count": model.config.displays.values.reduce(0) { $0 + $1.docks.count }
         ])
         logger.log("displays", ["role": "launcher", "displays": displayDictionaries()])
+        offerNativeDockImportIfNeeded()
         if options.showSettings {
             openSettings()
         }
@@ -266,6 +267,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         toggleDocksMenuItem?.title = model.config.settings.docksVisible
             ? L10n.t(.menuHideAllDocks)
             : L10n.t(.menuShowAllDocks)
+    }
+
+    // MARK: First-run native Dock import
+
+    private func offerNativeDockImportIfNeeded() {
+        guard !model.config.settings.nativeDockImportOffered else { return }
+        let snapshot = model.nativeDockMigrationSnapshot()
+        guard snapshot.appCount > 0 else {
+            model.skipNativeDockImport(reason: "empty")
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = L10n.t(.nativeDockImportTitle)
+        alert.informativeText = L10n.t(.nativeDockImportMessage, "\(snapshot.appCount)")
+        alert.addButton(withTitle: L10n.t(.importButton))
+        alert.addButton(withTitle: L10n.t(.nativeDockImportDecline))
+        alert.buttons.last?.keyEquivalent = "\u{1b}"
+        var fields: [String: Any] = [
+            "role": "launcher",
+            "apps": snapshot.appCount
+        ]
+        if let edge = snapshot.edge { fields["edge"] = edge.rawValue }
+        if let autoHide = snapshot.autoHide { fields["auto_hide"] = autoHide }
+        logger.log("native_dock_import_prompted", fields)
+        NSApp.activate(ignoringOtherApps: true)
+        let response = alert.runModal()
+        if response == .alertFirstButtonReturn {
+            model.applyNativeDockImport(snapshot)
+        } else {
+            model.declineNativeDockImport(offeredApps: snapshot.appCount)
+        }
     }
 
     @objc private func openSettings() {

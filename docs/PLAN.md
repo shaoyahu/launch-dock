@@ -80,7 +80,7 @@
 | 数据 | 全局唯一应用库；每屏可固定不同 App 与文件夹；复制 Dock 只复制配置 |
 | 形态 | 每屏允许多个 Dock，每边最多一个（每屏最多 4 个） |
 | 展开 | 从所在边展开贴边大面板，不切桌面、不挤压其他窗口 |
-| 界面语言 | 支持 English 与简体中文，默认 English；选择存配置并在设置中即时切换 |
+| 界面语言 | 默认跟随系统首选语言（中文系→简体中文，否则 English）；设置中可选 跟随系统 / English / 简体中文，选择存配置并即时切换 |
 | 分发 | MIT、开源、免费；不公证、不上架；README 提供移除隔离命令；发布用固定自签证书（【待验】授权延续） |
 | 私有 API | 不使用 |
 
@@ -209,7 +209,7 @@ struct GlobalSettings: Codable {
     var fullscreenMode: FullscreenMode   // auto / alwaysPinned / edgeOnly
     var nativeDockPolicy: NativeDockPolicy
     var launchpadImport: ImportState
-    var language: AppLanguage            // en（默认）/ zh-Hans
+    var language: LanguagePreference     // system（默认）/ en / zh-Hans
 }
 
 struct ConfigDocument: Codable {
@@ -470,6 +470,7 @@ stateDiagram-v2
 | Q5 | 设置中修改一个 Dock 的所在边是否重排 Dock 卡片 | 否：`ConfigValidator.normalized` 不再按边排序，保留存储顺序（即 Dock 卡片顺序），改边只更新该 Dock 的 `edge` | 2026-12-24 |
 | Q6 | 原生 Dock 自动隐藏时 LaunchDock 何时上移让位 | 观测到 Dock 条窗口 `isOnscreen=true`（原生 Dock 真正显示）后才上移；观测不可用时保持上次确认状态，绝不凭指针触边预判 | 2026-12-24 |
 | Q7 | 双击窗口边缘铺满是否算全屏隐藏 | 不算：辅助功能可用时用公开绿色按钮 AX 子角色核验——`AXFullScreenButton` 剔除、仅 `AXZoomButton` 视为原生全屏 Space；未授权辅助功能时保留几何回退 | 2026-12-24 |
+| Q8 | 默认界面语言是否固定 English | 否：新配置默认 `system`（跟随 macOS 首选语言：中文系→简体中文，其余→English），设置中可显式选 System / English / 简体中文；旧配置里显式 `en` / `zh-Hans` 保留，缺失或未知值按 `system` 处理 | 2026-12-24 |
 
 后续新增决策追加到本表，不改写历史行。
 
@@ -527,6 +528,7 @@ caffeinate -d -u -t 90 bash prototype/run_validation.sh
 - 桌面交互补全：`LibraryNodeTile` 拖拽悬停高亮（应用→应用显示 `＋`、→文件夹显示 `↓`，放大 1.06 与背景高亮）；`AppModel.handleLibraryDrop` 合并区扩大到横向 15%–85%（两端 15% 仍为重排），并记录 `library_folder_created` / `library_folder_app_added`；`AppModel.addPin` 允许重复 `.separator`，新增 `addSeparator`、`pinFolderToDock` 与 `pin_added(kind=separator|folder|app)`；`LaunchpadPanelView` 底部改为 `dockShelf`（左：`显示器名 · 边`；中：本 dock 常驻图标/间隔；右：`＋间隔`；货架是应用/文件夹投放目标，只影响当前 dock）；`LaunchpadGridMetrics.footerHeight` 改为 70（页码 16 + 间距 8 + 货架 46）；设置页「添加固定项 → 间隔」同步改名。
 - 桌面界面与分页（本轮重设计）：`PanelViews.swift` 改为 Liquid Glass 风格（`glassEffect(.regular, in:)`，旧系统 `.regularMaterial`）：玻璃药丸收起条 + 彩色九宫格 Launchpad 图标；面板为半透明玻璃（`panelShape` 贴边圆角），标题「启动台」+ 胶囊搜索框 + 齿轮设置入口（`⌘,`，回调 `AppModel.onOpenSettings`）+ 紧凑页码点 + 底部固定胶囊；`LaunchpadGridMetrics` 与 `LibraryOps.reflowPages` 按实际网格容量重排分页（`AppLibrary.pageCapacity` 24→45；`ConfigValidator.normalized` 不再按固定容量硬切页）。
 - 深度隐藏引擎：`DeepDockHiderEngine`（Core，依赖注入命令与备份读写）——备份失败/损坏阻止启用且不覆盖原备份、偏好写入失败回滚、恢复失败保留备份并保持待重试、`defaults delete` 仅容忍键不存在的非零退出（按本机 CLI 实测同时识别 `Could not find key` 与旧版 `does not exist` 文案）、重启 Dock 失败回滚；App 层 `DeepDockHider` 仅封装真实 `defaults`/`killall` 与日志。
+- 界面语言：`LanguagePreference`（`system` / `en` / `zh-Hans`，默认 `system`）与 `SystemLanguage.resolve(preferredLanguages:)`（按 macOS 首选语言顺序取第一个受支持语言：任何 `zh*` → 简体中文，任何 `en*` → English，全不支持 → English）；`GlobalSettings.language` 存偏好，`AppModel` 在启动/提交时解析为具体 `AppLanguage` 设置 `L10n.language`，扫描、导入与应用显示名更新均使用解析后的语言；设置页 `LanguageChips` 显示「跟随系统 / English / 简体中文」三芯片（`systemLanguage` 词条），`AppModel.setLanguage` 记录 `language` 与 `resolved_language` 日志并持久化。已有配置的 `en` / `zh-Hans` 保持显式覆盖；缺失或未知值解码为 `system`。
 - 最小化窗口镜像：`MinimizedWindows.swift`（Core：`MinimizedWindowCandidate<Element>` / `MinimizedWindowEntry` / `MinimizedWindowTracker<Element>` 稳定 ID 追踪与标题归一化）；`MinimizedWindowMonitor.swift`（App：AXObserver 应用级最小化/恢复通知、`CGWindowListCopyWindowInfo` 发现、15s 安全重扫、私有串行队列、恢复写 `kAXMinimizedAttribute=false`）；`AppModel.minimizedWindows` 发布后经 `onMinimizedWindowsChanged` 通知 `DockCoordinator` 重算含 `mirroredWindowCount` 的布局；`DockStripView` 在常驻项后渲染细分隔线 + `MinimizedWindowTileView`（应用图标 + 小窗口角标 + 单行标题，无实时缩略图）；设置页每个 Dock 的 Behavior 增加 `Minimized Windows` 芯片（`ChipFlowLayout` 自动换行），`DockBehavior.showMinimizedWindows` 默认 false；Dock 卡片顺序改为保留配置数组顺序（`ConfigValidator.normalized` 移除按边排序），改边不再重排其它 Dock 设置卡片。
 - App 层：`AppDelegate`（菜单栏、显示器/唤醒观察、热键、登录项、深度隐藏失败状态提示与重试）、`AppModel`（状态与配置变更、扫描、导入、启动/激活/最小化意图、FSEvents 目录监听、`pin_added` 日志）、`DockCoordinator`（1 秒轮询原生 Dock 偏好与 `NSScreen.visibleFrame` 并重排，Dock 尺寸/位置/放大选项变化后整体退开；重复显示 UUID 去重；热键优先鼠标所在屏且含启动台的 Dock）、`DockInstance`（三面板 NSPanel、全局/本地点击与 Esc 监听、展开时成为 key 的非激活面板、日志）、`DockStripView` / `LaunchpadPanelView`（底部固定投放区「把应用拖到这里，固定到收起条」）/ `FolderOverlayView`（SwiftUI，`@StateObject` 本地状态；角标按各 Dock `showBadges` 开关）、`SettingsView`（通用 / 显示器与 Dock / 应用库 / 关于；热键预设 `⌃⌥Space`、`⌘⌥Space`、`⌃⌥L`、`⌘⌥L`；已改版为自绘侧边栏 + 卡片布局：暖纸 `#F6F2E9` / 墨色 `#171A1F` / 朱红 `#B93A20`（AA 5.1:1）、衬线标题与超大页码、点阵纸纹、硬偏移阴影、自绘开关/分段/快捷键芯片/滑块刻度尺，隐藏式标题栏，移除解释性说明）、`AccessibilityService`（最小化/恢复、实验性 `AXStatusLabel` 角标）。
 - 权限口径：不请求录屏、输入监控、自动化、完全磁盘访问；辅助功能仅在开启完整 Dock 模式功能时按需提示；应用不自签/不公证/不上架，README 提供移除隔离命令与固定自签证书的升级建议。
@@ -559,6 +561,9 @@ caffeinate -d -u -t 90 bash prototype/run_validation.sh
 - 本轮 `swift run LaunchDockTests`：97 项全部通过（新增 3 项：`config.dockAppearanceSizeDefaultsClampAndDecodeLegacy`、`geometry.customStripHeightAndPanelSizeApplyPerDock`、`launchpad.gridMetricsHonorCustomIconSizeAndSpacing`）；`scripts/verify.sh` 全 7 步通过；本地化门禁 186 个词条、36 个 Swift 文件 0 越界中文。变异测试（全部 exit 1，随后还原全绿）：收起条忽略 `stripHeight`（期望 112 得 76）、布局忽略 per-dock 面板宽高（期望 680 得 580）、网格忽略自定义图标大小（期望 80 得 58）、`LibraryGridGeometry` 回退静态间距（期望 20 得 12）、`DockAppearance` 去掉高度夹紧（期望 160 得 999）。
 - 外观尺寸设置实机验证（隔离配置 `--show-settings`，英文与中文界面均查看）：Dock 卡片渲染「收起条 / 启动台面板」两组滑块（英文 Dock Strip / Launchpad Panel；高度 76pt、图标 48pt、间距 10pt；面板宽 580pt、图标 58pt、间距 12pt），AX 树 7 个滑块范围/默认值正确；AXIncrement 把高度调到 96、图标间距 20、面板宽 680、面板图标 70、面板间距 20 后 `config.json` 落盘且 `layout_updated` 的 `strip_frame_appkit` 宽由 76→96、`panel_frame_appkit` 宽由 580→680；展开面板截图确认 5 列、更大图标与间距生效。
 
+- 本轮界面语言默认跟随系统：`swift run LaunchDockTests` 当前工作区 99 项测试全部通过（本次新增/改写 2 项：`localization.systemLanguageResolutionFollowsPreferredOrder` 覆盖 zh-Hans/en 顺序、zh-Hant→简体、zh_CN、跳过不支持语言、空列表与显式覆盖、System 词条本地化；`localization.defaultFollowsSystemAndConfigPersistsLanguage` 覆盖新配置/旧配置缺省/未知值的 `system` 默认、显式 `en`/`zh-Hans` 兼容与 `system` 持久化）；本机 `Locale.preferredLanguages = ["zh-Hans-CN"]` 解析为简体中文；本地化门禁 187 个词条、37 个 Swift 文件 0 越界中文。
+- 本轮语言变异测试（随后还原）：把 `SystemLanguage.resolve` 的 `zh` 分支删掉（中文系统回退英文，测试失败）、把 `GlobalSettings` 默认值改回 `.english` 与把未知值回退改成 `.english`（默认跟随系统测试失败）——均 exit 1。
+
 ### D.3 未验证 / 已知缺口
 
 - 辅助功能相关运行时：镜像最小化窗口已通过直接启动继承信任完成真实 AX 实测（最小化 → 镜像 → AXPress 恢复）；收起条点击最小化/恢复与实验性角标读取仍未逐一实测（仅点击意图纯逻辑有测试）；窗口避让已通过直接启动继承信任完成真实 AX 实测（拖拽 + 缩放）；通过 `open`/Finder 启动的 ad-hoc 构建仍需用户在系统设置中手动授予辅助功能权限后才生效。
@@ -569,6 +574,7 @@ caffeinate -d -u -t 90 bash prototype/run_validation.sh
 - 窗口避让未在以下场景逐一实测：右/上/左边缘的实时拖拽与缩放、多显示器/外接屏上的边带、有最小尺寸或拒绝 AX 改尺寸的真实第三方应用、全屏 Space 进出时边带启停（单测覆盖但未真机全屏切换验证窗口边缘）、面板/弹窗等非标准窗口的排除（只做了逻辑过滤）、辅助功能权限在拖拽中途被撤销（每个 AX 写入口前有 `ensureTrusted` 二次检查，但未做真机撤销测试）；全屏启发式为既有近似判定，无边框铺满的普通窗口可能被误判为全屏使该屏避让暂时失效。
 - 其余边缘（右/上）、外接屏 UI、macOS 26、x86_64 运行、跨屏拖拽、设置里的复制 Dock 对话框、文件夹拖拽与设置内常驻项拖拽排序未逐一自动化验证。
 - 全屏检测：已加入公开绿色按钮 AX 子角色核验，但依赖辅助功能授权且窗口需暴露标准绿色按钮；未授权或读不到子角色时，自动隐藏原生 Dock 下铺满的缩放窗口仍会被几何误判为全屏（已写入 README 已知限制）。绿色按钮子角色已用自建 AppKit 窗口与系统 TextEdit 验证；Electron/自定义标题栏应用仅抽查了铺满态（Dia 为 `AXFullScreenButton`），未逐一实测其原生全屏态。
+- 界面语言：已有配置文件若在旧版本中保存过 `"en"`（包括从未手动改过语言的旧默认值），升级后仍按显式 English 保留，不会自动切回跟随系统；需要时可在设置中改选「跟随系统」。
 - 原生 Dock 真实显隐观测：窗口列表探针字段已用本机 Dock（pid 51812）实测翻转，纯策略/探针由单测覆盖；完整 App 级「触边—原生 Dock 出现—LaunchDock 上移」连续 E2E 受本机指针被用户输入打断影响未完整采到日志，仅验证了快速触边不上移与真值字段。
 - FSEvents 自动重扫已接入但未做真实安装/卸载应用的端到端验证。
 - 开发环境限制：CLT 缺少 XCTest、Swift Testing 宏插件与 SwiftUIMacros，故测试为可执行运行器，界面层用 `@StateObject` 替代 `@State`。
