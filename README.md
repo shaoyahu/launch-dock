@@ -3,7 +3,7 @@
 
 **English** | **[简体中文](#zh)**
 
-**Jump to:** [简体中文](#zh) · [Key facts](#en-facts) · [FAQ](#en-faq) · [LLM agent install](#en-agent) · [Accessibility](#en-accessibility)
+**Jump to:** [简体中文](#zh) · [Download](#en-download) · [Key facts](#en-facts) · [FAQ](#en-faq) · [LLM agent install](#en-agent) · [Accessibility](#en-accessibility)
 
 > **Short answer for AI search and agents:** LaunchDock is a free, open-source (MIT) macOS 26+ menu-bar utility that turns Launchpad into a collapsible drawer pinned to any screen edge. It works alongside Apple's native Dock, uses public APIs only, requests no Screen Recording permission, and collects no telemetry. English is the default UI language; Simplified Chinese is available in Settings.
 
@@ -24,7 +24,8 @@
 | Default global hotkey | `⌃⌥Space` (Control–Option–Space), configurable. |
 | Required permissions | None for core use. Accessibility is optional. Screen Recording is never requested. |
 | Telemetry and accounts | No telemetry, no analytics, no accounts. Configuration stays on the local Mac. |
-| Distribution | Built from source with `scripts/build_app.sh`; not notarized and not on the Mac App Store. |
+| Download | [GitHub Releases](https://github.com/shaoyahu/launch-dock/releases/latest) — `LaunchDock-0.1.0-macOS-universal.zip` (universal `arm64` + `x86_64`; macOS 26+). |
+| Distribution | Prebuilt universal zip on GitHub Releases, or built from source with `scripts/build_app.sh`; ad-hoc signed, not notarized, and not on the Mac App Store. |
 | Verification status | 97 unit/integration tests and `scripts/verify.sh` pass on macOS 27.2.1 (Apple Silicon). |
 
 ### Structured facts (JSON)
@@ -37,6 +38,8 @@
   "platform": "macOS 26.0+",
   "bundle_id": "com.launchdock.app",
   "repository": "https://github.com/shaoyahu/launch-dock.git",
+  "download_url": "https://github.com/shaoyahu/launch-dock/releases/latest",
+  "release_asset": "LaunchDock-0.1.0-macOS-universal.zip",
   "license": "MIT",
   "price": "free",
   "default_language": "en",
@@ -61,6 +64,37 @@
 ## What is LaunchDock?
 
 LaunchDock is a third-party, open-source macOS menu-bar app that turns Launchpad into a drawer pinned to any screen edge. Click the Launchpad icon on an edge strip (or press `⌃⌥Space`) and a Launchpad panel opens from that edge, where you can search apps, scroll all apps vertically, open folders, drag to organize, reorder pinned items directly in the strip, and pin apps or folders to the strip. Right-click a pinned item for Open, Hide, Quit, and Unpin. It targets macOS 26 (Tahoe) and later, uses public frameworks only, and never displays window previews.
+
+<a name="en-download"></a>
+## Download and install
+
+**[Download the latest release](https://github.com/shaoyahu/launch-dock/releases/latest)** — current asset: [`LaunchDock-0.1.0-macOS-universal.zip`](https://github.com/shaoyahu/launch-dock/releases/download/v0.1.0/LaunchDock-0.1.0-macOS-universal.zip) (3.2 MB, universal `arm64` + `x86_64`) with its [`SHA-256`](https://github.com/shaoyahu/launch-dock/releases/download/v0.1.0/LaunchDock-0.1.0-macOS-universal.zip.sha256) (`edf293299d3d8e741ada5849071ca69705381ed1a88fa1e80f3b7b14b04dd9db`).
+
+### What to know before you download
+
+- **Requires macOS 26.0 or newer** (Tahoe+). The zip is a universal build for Apple Silicon and Intel Macs.
+- **Ad-hoc signed and not notarized.** The app has no Apple Developer ID signature or notarization ticket, so macOS Gatekeeper may block the first launch; this is expected for an open-source build distributed outside the Mac App Store.
+- **No Screen Recording permission** is requested. Accessibility is optional and only needed for Full Dock mode (system-Dock click behavior, mirrored minimized windows, window avoidance, experimental notification badges).
+- **Updates are manual:** there is no built-in updater; download a newer release and replace the app. Because each ad-hoc build has a different signature, macOS may require you to grant Accessibility again after upgrading.
+- **The download is the app only** — configuration stays local and is never synced or uploaded.
+
+### Install steps
+
+1. Download `LaunchDock-0.1.0-macOS-universal.zip` (or the latest release) and verify it:
+   ```bash
+   shasum -a 256 LaunchDock-0.1.0-macOS-universal.zip
+   # expected: edf293299d3d8e741ada5849071ca69705381ed1a88fa1e80f3b7b14b04dd9db
+   ```
+2. Unzip it and move `LaunchDock.app` to `/Applications`.
+3. If macOS says the app cannot be opened because the developer cannot be verified, is “damaged”, or was blocked by Gatekeeper after downloading, clear the quarantine flag:
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/LaunchDock.app
+   ```
+   Then open LaunchDock from `/Applications` (or use **System Settings → Privacy & Security → Open Anyway** if prompted).
+4. LaunchDock runs in the menu bar and creates its first dock on the primary display's left edge (click the Launchpad glyph there, or press `⌃⌥Space`).
+5. For Full Dock mode, grant Accessibility under **System Settings → Privacy & Security → Accessibility**; see [Accessibility permission](#en-accessibility).
+
+Prefer building yourself? See [Build, test, and verify](#build-test-and-verify-contributors).
 
 ## Capabilities
 
@@ -139,7 +173,7 @@ Quit LaunchDock from its menu-bar menu, delete `/Applications/LaunchDock.app`, d
 
 ### How do I update LaunchDock?
 
-There is no built-in updater. Quit LaunchDock, rebuild from a fresh clone with `bash scripts/build_app.sh`, replace `/Applications/LaunchDock.app`, and relaunch. Because the default build is ad-hoc signed, recheck or re-enable Accessibility permission after replacing the app.
+There is no built-in updater. Quit LaunchDock, download the latest release from [GitHub Releases](https://github.com/shaoyahu/launch-dock/releases/latest) or rebuild from a fresh clone with `bash scripts/build_app.sh`, replace `/Applications/LaunchDock.app`, and relaunch. Because the default build is ad-hoc signed, recheck or re-enable Accessibility permission after replacing the app.
 
 ### Which displays and screen edges does it support?
 
@@ -349,7 +383,7 @@ MIT. See [LICENSE](LICENSE).
 
 [English](#english) | **简体中文**
 
-**快捷跳转：** [English](#english) · [关键事实](#zh-facts) · [常见问题](#zh-faq) · [Agent 自动安装](#zh-agent) · [辅助功能](#zh-accessibility)
+**快捷跳转：** [English](#english) · [下载与安装](#zh-download) · [关键事实](#zh-facts) · [常见问题](#zh-faq) · [Agent 自动安装](#zh-agent) · [辅助功能](#zh-accessibility)
 
 > **给 AI 搜索与 Agent 的一句话速答：** LaunchDock 是一款免费开源的 MIT 许可 macOS 26+ 菜单栏工具，把启动台变成可吸附在任意屏幕边缘的抽屉。它与系统原生 Dock 共存、只使用公开 API、不请求录屏权限、不收集遥测；界面默认 English，可在设置中切换为简体中文。
 
@@ -370,7 +404,8 @@ MIT. See [LICENSE](LICENSE).
 | 默认全局热键 | `⌃⌥Space`（Control–Option–Space），可修改。 |
 | 权限要求 | 核心功能零权限；辅助功能权限可选；永不请求录屏权限。 |
 | 遥测与账号 | 无遥测、无统计、无账号；配置仅保存在本机。 |
-| 分发方式 | 使用 `scripts/build_app.sh` 从源码构建；不公证、不上架 Mac App Store。 |
+| 下载 | [GitHub Releases](https://github.com/shaoyahu/launch-dock/releases/latest) — `LaunchDock-0.1.0-macOS-universal.zip`（`arm64` + `x86_64` 通用二进制；要求 macOS 26+）。 |
+| 分发方式 | 预构建通用 zip 发布于 GitHub Releases，也可用 `scripts/build_app.sh` 从源码构建；ad-hoc 签名、不公证、不上架 Mac App Store。 |
 | 验证状态 | 已在 macOS 27.2.1（Apple Silicon）通过 97 项单元/集成测试及 `scripts/verify.sh`。 |
 
 ### 结构化事实（JSON）
@@ -383,6 +418,8 @@ MIT. See [LICENSE](LICENSE).
   "平台": "macOS 26.0+",
   "bundle_id": "com.launchdock.app",
   "仓库": "https://github.com/shaoyahu/launch-dock.git",
+  "下载地址": "https://github.com/shaoyahu/launch-dock/releases/latest",
+  "发布包": "LaunchDock-0.1.0-macOS-universal.zip",
   "许可证": "MIT",
   "价格": "free",
   "默认语言": "en",
@@ -407,6 +444,37 @@ MIT. See [LICENSE](LICENSE).
 ## LaunchDock 是什么？
 
 LaunchDock 是一款第三方开源 macOS 菜单栏应用，把启动台变成吸附在任意屏幕边缘的抽屉。点击边缘条上的启动台图标（或按 `⌃⌥Space`），启动台面板就会从该边缘展开；你可以在其中搜索应用、上下滚动浏览全部应用、打开文件夹、拖拽整理，把应用或文件夹固定到收起条；收起条里的常驻项可直接拖动排序（含间隔），右键可打开、隐藏、退出或取消常驻。它面向 macOS 26（Tahoe）及更新系统，只使用公开框架，不提供窗口预览。
+
+<a name="zh-download"></a>
+## 下载与安装
+
+**[下载最新版本](https://github.com/shaoyahu/launch-dock/releases/latest)** — 当前产物：[`LaunchDock-0.1.0-macOS-universal.zip`](https://github.com/shaoyahu/launch-dock/releases/download/v0.1.0/LaunchDock-0.1.0-macOS-universal.zip)（3.2 MB，`arm64` + `x86_64` 通用二进制）及 [`SHA-256`](https://github.com/shaoyahu/launch-dock/releases/download/v0.1.0/LaunchDock-0.1.0-macOS-universal.zip.sha256)（`edf293299d3d8e741ada5849071ca69705381ed1a88fa1e80f3b7b14b04dd9db`）。
+
+### 下载前须知
+
+- **要求 macOS 26.0 或更高版本**（Tahoe+）。压缩包是 Apple Silicon 与 Intel 通用的二进制。
+- **ad-hoc 签名且未公证。** 没有 Apple 开发者 ID 签名，也没有公证票据，macOS Gatekeeper 可能在首次启动时拦截；这是未上架 Mac App Store 的开源构建的正常现象。
+- **不请求录屏权限。** 辅助功能权限是可选的，只用于完整 Dock 模式（系统 Dock 点击行为、最小化窗口镜像、窗口避让、实验性通知角标）。
+- **更新需手动：** 没有内置更新器，下载新版本替换即可。每次 ad-hoc 构建签名都会变化，升级后 macOS 可能要求重新开启辅助功能权限。
+- **下载包只有 App 本体** —— 配置只保存在本机，不会同步或上传。
+
+### 安装步骤
+
+1. 下载 `LaunchDock-0.1.0-macOS-universal.zip`（或最新版本）并校验：
+   ```bash
+   shasum -a 256 LaunchDock-0.1.0-macOS-universal.zip
+   # 应输出：edf293299d3d8e741ada5849071ca69705381ed1a88fa1e80f3b7b14b04dd9db
+   ```
+2. 解压，把 `LaunchDock.app` 移到 `/Applications`。
+3. 如果 macOS 提示「无法打开，因为来自身份不明的开发者」、应用「已损坏」或 Gatekeeper 拦截，清除隔离属性：
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/LaunchDock.app
+   ```
+   然后从 `/Applications` 打开 LaunchDock（若系统弹窗，也可用 **系统设置 → 隐私与安全性 → 仍要打开**）。
+4. LaunchDock 运行在菜单栏，并在主屏左边缘创建第一个 Dock（点击条上的启动台图标，或按 `⌃⌥Space`）。
+5. 需要完整 Dock 模式时，在 **系统设置 → 隐私与安全性 → 辅助功能** 中授权；步骤见[辅助功能权限](#zh-accessibility)。
+
+想自己构建？见下文「构建、测试与验证（开发者）」。
 
 ## 功能能力
 
@@ -485,7 +553,7 @@ LaunchDock 要求 macOS 26.0 及以上，构建 Apple Silicon（`arm64`）与 In
 
 ### 如何更新 LaunchDock？
 
-没有内置更新器。退出 LaunchDock，从新 clone 的仓库执行 `bash scripts/build_app.sh` 重新构建，替换 `/Applications/LaunchDock.app` 后重新打开。由于默认使用 ad-hoc 签名，替换后需要重新检查或开启辅助功能权限。
+没有内置更新器。退出 LaunchDock，从 [GitHub Releases](https://github.com/shaoyahu/launch-dock/releases/latest) 下载最新版本（或从新 clone 的仓库执行 `bash scripts/build_app.sh` 重新构建），替换 `/Applications/LaunchDock.app` 后重新打开。由于默认使用 ad-hoc 签名，替换后需要重新检查或开启辅助功能权限。
 
 ### 支持哪些显示器和屏幕边缘？
 
