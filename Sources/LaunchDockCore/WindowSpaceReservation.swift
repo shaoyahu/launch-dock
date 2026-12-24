@@ -99,6 +99,7 @@ public enum WindowAvoidancePlanner {
         windowFrame: CGRect,
         previousFrame: CGRect?,
         bands: [ReservedBand],
+        displayBounds: CGRect? = nil,
         limits: WindowAvoidanceLimits = WindowAvoidanceLimits()
     ) -> CGRect? {
         guard !bands.isEmpty, windowFrame.width > 0, windowFrame.height > 0 else { return nil }
@@ -117,19 +118,88 @@ public enum WindowAvoidancePlanner {
             return sameSize && moved
         }()
 
+        // Display bounds join an axis only when a band on that axis actually affects the
+        // window (it overlaps the band) or when the window is already overflowing the display
+        // while such a band exists. Windows unrelated to any band are left untouched.
+        let horizontalActive: Bool = {
+            guard left != nil || right != nil else { return false }
+            if let left, windowFrame.minX < left - tolerance { return true }
+            if let right, windowFrame.maxX > right + tolerance { return true }
+            if let bounds = displayBounds {
+                if windowFrame.minX < bounds.minX - tolerance || windowFrame.maxX > bounds.maxX + tolerance {
+                    return true
+                }
+            }
+            return false
+        }()
+        let verticalActive: Bool = {
+            guard bottom != nil || top != nil else { return false }
+            if let bottom, windowFrame.minY < bottom - tolerance { return true }
+            if let top, windowFrame.maxY > top + tolerance { return true }
+            if let bounds = displayBounds {
+                if windowFrame.minY < bounds.minY - tolerance || windowFrame.maxY > bounds.maxY + tolerance {
+                    return true
+                }
+            }
+            return false
+        }()
+
+        // The display edge on the far side of a band only joins when the window cannot fit in
+        // the band-free span anyway (wider/taller than the work area). A normal window dragged
+        // off that edge toward a neighbouring display must be left free to cross.
+        let lowerX: CGFloat?
+        let upperX: CGFloat?
+        if horizontalActive {
+            var lo = maxOptional(left, displayBounds?.minX)
+            var hi = minOptional(right, displayBounds?.maxX)
+            if left == nil, let dMin = displayBounds?.minX, let hi,
+               windowFrame.width <= hi - dMin + tolerance {
+                lo = nil
+            }
+            if right == nil, let dMax = displayBounds?.maxX, let lo,
+               windowFrame.width <= dMax - lo + tolerance {
+                hi = nil
+            }
+            lowerX = lo
+            upperX = hi
+        } else {
+            lowerX = nil
+            upperX = nil
+        }
+
+        let lowerY: CGFloat?
+        let upperY: CGFloat?
+        if verticalActive {
+            var lo = maxOptional(bottom, displayBounds?.minY)
+            var hi = minOptional(top, displayBounds?.maxY)
+            if bottom == nil, let dMin = displayBounds?.minY, let hi,
+               windowFrame.height <= hi - dMin + tolerance {
+                lo = nil
+            }
+            if top == nil, let dMax = displayBounds?.maxY, let lo,
+               windowFrame.height <= dMax - lo + tolerance {
+                hi = nil
+            }
+            lowerY = lo
+            upperY = hi
+        } else {
+            lowerY = nil
+            upperY = nil
+        }
+
         let vertical = fitAxis(
             origin: windowFrame.minY,
             length: windowFrame.height,
-            lower: bottom,
-            upper: top,
+            lower: lowerY,
+            upper: upperY,
             minimum: limits.minHeight,
             pureMove: pureMove
         )
         let horizontal = fitAxis(
             origin: windowFrame.minX,
             length: windowFrame.width,
-            lower: left,
-            upper: right,
+            lower: lowerX,
+            upper: upperX,
             minimum: limits.minWidth,
             pureMove: pureMove
         )
@@ -147,6 +217,24 @@ public enum WindowAvoidancePlanner {
             return nil
         }
         return target
+    }
+
+    private static func maxOptional(_ a: CGFloat?, _ b: CGFloat?) -> CGFloat? {
+        switch (a, b) {
+        case (let a?, let b?): return max(a, b)
+        case (let a?, nil): return a
+        case (nil, let b?): return b
+        case (nil, nil): return nil
+        }
+    }
+
+    private static func minOptional(_ a: CGFloat?, _ b: CGFloat?) -> CGFloat? {
+        switch (a, b) {
+        case (let a?, let b?): return min(a, b)
+        case (let a?, nil): return a
+        case (nil, let b?): return b
+        case (nil, nil): return nil
+        }
     }
 
     private static func fitAxis(
@@ -269,7 +357,6 @@ public final class WindowAvoidanceEngine {
     private var lastFrames: [Int64: CGRect] = [:]
     private var pending: [Int64: (observed: CGRect, target: CGRect)] = [:]
     private var rejected: [Int64: (observed: CGRect, target: CGRect)] = [:]
-    private var attemptCounts: [Int64: Int] = [:]
 
     public init(limits: WindowAvoidanceLimits = WindowAvoidanceLimits()) {
         self.limits = limits
@@ -280,7 +367,6 @@ public final class WindowAvoidanceEngine {
         // Reservation changes invalidate previous refusal bookkeeping so windows are retried.
         pending.removeAll()
         rejected.removeAll()
-        attemptCounts.removeAll()
     }
 
     public func evaluate(_ windows: [WindowAvoidanceWindowState], reason: String) -> [WindowAvoidanceAdjustment] {
@@ -295,27 +381,24 @@ public final class WindowAvoidanceEngine {
                 lastFrames[window.key] = window.frame
                 pending[window.key] = nil
                 rejected[window.key] = nil
-                attemptCounts[window.key] = nil
                 continue
             }
 
-            if let inFlight = pending[window.key], approxEqual(window.frame, inFlight.observed) {
-                // Wait for the in-flight write to be confirmed before emitting again.
-                continue
-            }
-            pending[window.key] = nil
+            // While an AX write is in flight, ignore notifications from intermediate frames
+            // (for example a window that resized but has not applied its new origin yet).
+            if pending[window.key] != nil { continue }
 
             let target = WindowAvoidancePlanner.adjustedFrame(
                 windowFrame: window.frame,
                 previousFrame: lastFrames[window.key],
                 bands: display.bands,
+                displayBounds: display.frame,
                 limits: limits
             )
 
             guard let target else {
                 lastFrames[window.key] = window.frame
                 rejected[window.key] = nil
-                attemptCounts[window.key] = nil
                 continue
             }
 
@@ -340,7 +423,7 @@ public final class WindowAvoidanceEngine {
         return adjustments
     }
 
-    /// Reports the frame read back after the AX write for `key`.
+    /// Reports the frame read back after the AX write for `key` has settled.
     public func confirm(key: Int64, actualFrame: CGRect) {
         guard let inFlight = pending[key] else { return }
         pending[key] = nil
@@ -348,21 +431,19 @@ public final class WindowAvoidanceEngine {
 
         if approxEqual(actualFrame, inFlight.target, tolerance: Self.confirmTolerance) {
             rejected[key] = nil
-            attemptCounts[key] = nil
             return
         }
-        let attempts = (attemptCounts[key] ?? 0) + 1
-        attemptCounts[key] = attempts
-        if attempts >= Self.maxAttempts || approxEqual(actualFrame, inFlight.observed, tolerance: 1.0) {
-            rejected[key] = (observed: actualFrame, target: inFlight.target)
-        }
+        // Any non-target result is treated as a refusal or a partial application. Re-planning
+        // from an intermediate frame would compound the correction (for example shrinking a
+        // side Dock's window width a second time), so keep backing off until the window changes
+        // to a genuinely new frame.
+        rejected[key] = (observed: actualFrame, target: inFlight.target)
     }
 
     public func forget(_ key: Int64) {
         lastFrames[key] = nil
         pending[key] = nil
         rejected[key] = nil
-        attemptCounts[key] = nil
     }
 
     /// Drops state for windows that no longer exist.
@@ -370,18 +451,22 @@ public final class WindowAvoidanceEngine {
         for key in lastFrames.keys where !keys.contains(key) { lastFrames[key] = nil }
         for key in pending.keys where !keys.contains(key) { pending[key] = nil }
         for key in rejected.keys where !keys.contains(key) { rejected[key] = nil }
-        for key in attemptCounts.keys where !keys.contains(key) { attemptCounts[key] = nil }
     }
 
     public func reset() {
         lastFrames.removeAll()
         pending.removeAll()
         rejected.removeAll()
-        attemptCounts.removeAll()
     }
 
     public func hasPending(_ key: Int64) -> Bool {
         pending[key] != nil
+    }
+
+    /// True only while `key` is still awaiting confirmation of `target`. A delayed callback
+    /// from a superseded correction must not confirm or retry the replacement in flight.
+    public func isPending(key: Int64, target: CGRect) -> Bool {
+        pending[key]?.target == target
     }
 
     public func isRejected(_ key: Int64) -> Bool {

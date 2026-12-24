@@ -26,7 +26,7 @@
 | Telemetry and accounts | No telemetry, no analytics, no accounts. Configuration stays on the local Mac. |
 | Download | [GitHub Releases](https://github.com/shaoyahu/launch-dock/releases/latest) — `LaunchDock-0.2.0-macOS-universal.zip` (universal `arm64` + `x86_64`; macOS 26+). |
 | Distribution | Prebuilt universal zip on GitHub Releases, or built from source with `scripts/build_app.sh`; ad-hoc signed, not notarized, and not on the Mac App Store. |
-| Verification status | 111 unit/integration tests and `scripts/verify.sh` pass on macOS 27.2.1 (Apple Silicon). |
+| Verification status | 113 unit/integration tests and `scripts/verify.sh` pass on macOS 27.2.1 (Apple Silicon). |
 
 ### Structured facts (JSON)
 
@@ -56,7 +56,7 @@
   "build_output": "dist/LaunchDock.app",
   "install_path": "/Applications/LaunchDock.app",
   "config_path": "~/Library/Application Support/LaunchDock/config.json",
-  "unit_integration_tests": 111,
+  "unit_integration_tests": 113,
   "localization_keys": 195
 }
 ```
@@ -194,7 +194,7 @@ LaunchDock supports multiple displays with per-display dock configurations and a
 - `LICENSE` contains the MIT License.
 - `scripts/build_app.sh` builds a universal `LaunchDock.app` (arm64 + x86_64), signs it (ad-hoc by default), writes `CFBundleDevelopmentRegion = en` with `CFBundleLocalizations = [en, zh-Hans]`, and bundles `assets/icon/AppIcon.icns`.
 - `scripts/audit.sh` checks for forbidden private or capture APIs, privacy usage keys in `Info.plist`, app icon representations (16–1024 px), and signature validity.
-- `Sources/LaunchDockTests/main.swift` contains the 111-test runner; `swift run LaunchDockTests` and `bash scripts/verify.sh` run it.
+- `Sources/LaunchDockTests/main.swift` contains the 113-test runner; `swift run LaunchDockTests` and `bash scripts/verify.sh` run it.
 - `scripts/check_localization.py` enforces that app/Core code contains no hardcoded Chinese outside the catalog and no unused localization keys.
 - `Sources/LaunchDockCore/Localization.swift` contains 195 keys with English and Simplified Chinese templates.
 - `assets/icon/AppIcon.svg` is the icon source of truth; `scripts/make_icon.sh` regenerates `assets/icon/AppIcon.icns` (requires `librsvg` and Xcode Command Line Tools).
@@ -354,7 +354,7 @@ Requirements: macOS 26+, Swift toolchain (Command Line Tools or Xcode).
 
 ```bash
 swift build                       # compile debug
-swift run LaunchDockTests         # 111 unit/integration tests
+swift run LaunchDockTests         # 113 unit/integration tests
 bash scripts/build_app.sh         # build dist/LaunchDock.app (arm64 + x86_64)
 bash scripts/verify.sh            # build + tests + bundle audit + localization gate + menu-bar glyph gate
 ```
@@ -422,7 +422,7 @@ MIT. See [LICENSE](LICENSE).
 | 遥测与账号 | 无遥测、无统计、无账号；配置仅保存在本机。 |
 | 下载 | [GitHub Releases](https://github.com/shaoyahu/launch-dock/releases/latest) — `LaunchDock-0.2.0-macOS-universal.zip`（`arm64` + `x86_64` 通用二进制；要求 macOS 26+）。 |
 | 分发方式 | 预构建通用 zip 发布于 GitHub Releases，也可用 `scripts/build_app.sh` 从源码构建；ad-hoc 签名、不公证、不上架 Mac App Store。 |
-| 验证状态 | 已在 macOS 27.2.1（Apple Silicon）通过 111 项单元/集成测试及 `scripts/verify.sh`。 |
+| 验证状态 | 已在 macOS 27.2.1（Apple Silicon）通过 113 项单元/集成测试及 `scripts/verify.sh`。 |
 
 ### 结构化事实（JSON）
 
@@ -452,7 +452,7 @@ MIT. See [LICENSE](LICENSE).
   "构建产物": "dist/LaunchDock.app",
   "安装路径": "/Applications/LaunchDock.app",
   "配置路径": "~/Library/Application Support/LaunchDock/config.json",
-  "单元集成测试数": 111,
+  "单元集成测试数": 113,
   "本地化词条数": 195
 }
 ```
@@ -590,7 +590,7 @@ LaunchDock 会弹出一个一次性系统确认框，询问是否按原顺序导
 - `LICENSE` 为 MIT 许可证。
 - `scripts/build_app.sh` 构建通用 `LaunchDock.app`（arm64 + x86_64），默认 ad-hoc 签名，写入 `CFBundleDevelopmentRegion = en` 与 `CFBundleLocalizations = [en, zh-Hans]`，并打包 `assets/icon/AppIcon.icns`。
 - `scripts/audit.sh` 检查是否引用私有 API 或录屏 API、Info.plist 是否出现隐私权限键、应用图标各尺寸表示（16–1024 px）以及签名有效性。
-- `Sources/LaunchDockTests/main.swift` 是包含 111 项测试的运行器；`swift run LaunchDockTests` 与 `bash scripts/verify.sh` 会执行它。
+- `Sources/LaunchDockTests/main.swift` 是包含 113 项测试的运行器；`swift run LaunchDockTests` 与 `bash scripts/verify.sh` 会执行它。
 - `scripts/check_localization.py` 强制要求 App/Core 代码除词条表外不得写死中文，且不得存在未使用词条。
 - `Sources/LaunchDockCore/Localization.swift` 包含 195 个词条，每项都有英文和简体中文模板。
 - `assets/icon/AppIcon.svg` 是图标源文件；`scripts/make_icon.sh` 可重新生成 `assets/icon/AppIcon.icns`（需要 `librsvg` 与 Xcode Command Line Tools）。
@@ -750,7 +750,7 @@ App 启动后即可使用启动台核心功能。若要开启**完整 Dock 模�
 
 ```bash
 swift build                       # 编译调试版
-swift run LaunchDockTests         # 111 项单元/集成测试
+swift run LaunchDockTests         # 113 项单元/集成测试
 bash scripts/build_app.sh         # 构建 dist/LaunchDock.app（arm64 + x86_64）
 bash scripts/verify.sh            # 编译 + 测试 + 打包审计 + 本地化门禁 + 菜单栏图标门禁
 ```

@@ -418,7 +418,7 @@ final class WindowAvoidanceService {
     private func apply(_ adjustments: [WindowAvoidanceAdjustment]) {
         guard !adjustments.isEmpty, active, ensureTrusted() else { return }
         for adjustment in adjustments where active {
-            execute(adjustment, depth: 0)
+            execute(adjustment)
         }
     }
 
@@ -449,8 +449,8 @@ final class WindowAvoidanceService {
         }
     }
 
-    private func process(tracked: TrackedWindow, observation: AppObservation, reason: String, depth: Int = 0) {
-        guard active, depth <= WindowAvoidanceEngine.maxAttempts + 1 else { return }
+    private func process(tracked: TrackedWindow, observation: AppObservation, reason: String) {
+        guard active else { return }
         guard isEligibleStandardWindow(tracked.element), let cgFrame = frameCG(of: tracked.element) else {
             engine.forget(tracked.key)
             return
@@ -465,7 +465,7 @@ final class WindowAvoidanceService {
         )
         let adjustments = engine.evaluate([state], reason: reason)
         for adjustment in adjustments where active {
-            execute(adjustment, depth: depth)
+            execute(adjustment)
         }
         if adjustments.isEmpty, engine.isRejected(tracked.key), !loggedRejections.contains(tracked.key) {
             loggedRejections.insert(tracked.key)
@@ -481,81 +481,144 @@ final class WindowAvoidanceService {
 
     // MARK: AX writes + read-back
 
-    private func execute(_ adjustment: WindowAvoidanceAdjustment, depth: Int) {
-        guard active, ensureTrusted(), depth <= WindowAvoidanceEngine.maxAttempts + 1 else { return }
-        guard let observation = observations[adjustment.pid],
-              let tracked = observation.windows.first(where: { $0.key == adjustment.key }),
-              let currentCG = frameCG(of: tracked.element) else {
-            engine.confirm(key: adjustment.key, actualFrame: adjustment.oldFrame)
-            return
-        }
+    /// Delay before reading back an AX write: apps often apply size and origin asynchronously,
+    /// so an immediate read-back observes an intermediate frame.
+    private static let settleDelay: TimeInterval = 0.15
 
-        let targetCG = cgRect(fromAppKit: adjustment.newFrame)
+    private struct WriteResult {
+        var wroteSize = false
+        var wroteOrigin = false
+    }
+
+    private func performWrite(targetFrameAppKit: CGRect, to element: AXUIElement) -> WriteResult {
+        guard let currentCG = frameCG(of: element) else { return WriteResult() }
+        let targetCG = cgRect(fromAppKit: targetFrameAppKit)
+        var result = WriteResult()
         let sizeChanged = abs(currentCG.width - targetCG.width) > 0.25
             || abs(currentCG.height - targetCG.height) > 0.25
         let originChanged = abs(currentCG.minX - targetCG.minX) > 0.25
             || abs(currentCG.minY - targetCG.minY) > 0.25
-
-        var wroteSize = false
-        var wroteOrigin = false
         if sizeChanged {
             var size = CGSize(width: targetCG.width, height: targetCG.height)
             if let value = AXValueCreate(.cgSize, &size) {
-                wroteSize = AXUIElementSetAttributeValue(tracked.element, kAXSizeAttribute as CFString, value) == .success
+                result.wroteSize = AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, value) == .success
             }
         }
         if originChanged {
             var origin = CGPoint(x: targetCG.minX, y: targetCG.minY)
             if let value = AXValueCreate(.cgPoint, &origin) {
-                wroteOrigin = AXUIElementSetAttributeValue(tracked.element, kAXPositionAttribute as CFString, value) == .success
+                result.wroteOrigin = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, value) == .success
             }
         }
+        return result
+    }
 
-        let readBackCG = frameCG(of: tracked.element) ?? currentCG
-        let readBackAppKit = appKitRect(fromCG: readBackCG)
-        engine.confirm(key: adjustment.key, actualFrame: readBackAppKit)
+    private func execute(
+        _ adjustment: WindowAvoidanceAdjustment,
+        attempt: Int = 0,
+        written: WriteResult = WriteResult()
+    ) {
+        guard active, ensureTrusted() else {
+            engine.confirm(key: adjustment.key, actualFrame: adjustment.oldFrame)
+            return
+        }
+        guard let observation = observations[adjustment.pid],
+              let tracked = observation.windows.first(where: { $0.key == adjustment.key }),
+              frameCG(of: tracked.element) != nil else {
+            engine.forget(adjustment.key)
+            return
+        }
+        var writes = written
+        let result = performWrite(targetFrameAppKit: adjustment.newFrame, to: tracked.element)
+        writes.wroteSize = writes.wroteSize || result.wroteSize
+        writes.wroteOrigin = writes.wroteOrigin || result.wroteOrigin
+        queue.asyncAfter(deadline: .now() + Self.settleDelay) { [weak self] in
+            self?.settle(adjustment, attempt: attempt, written: writes)
+        }
+    }
 
-        let now = ProcessInfo.processInfo.systemUptime
-        let shouldLog = now - (lastLogTimes[adjustment.key] ?? 0) > 0.12
-        if shouldLog {
-            lastLogTimes[adjustment.key] = now
-            logger.log("window_avoidance_adjusted", [
+    private func settle(_ adjustment: WindowAvoidanceAdjustment, attempt: Int, written: WriteResult) {
+        guard engine.isPending(key: adjustment.key, target: adjustment.newFrame) else { return }
+        guard active, ensureTrusted() else {
+            engine.confirm(key: adjustment.key, actualFrame: adjustment.oldFrame)
+            return
+        }
+        guard let observation = observations[adjustment.pid],
+              let tracked = observation.windows.first(where: { $0.key == adjustment.key }),
+              let currentCG = frameCG(of: tracked.element) else {
+            engine.forget(adjustment.key)
+            return
+        }
+        let actual = appKitRect(fromCG: currentCG)
+        if framesApproxEqual(actual, adjustment.newFrame, tolerance: 1.5) {
+            engine.confirm(key: adjustment.key, actualFrame: actual)
+            logAdjustment(adjustment, actual: actual, written: written, attempts: attempt + 1)
+            return
+        }
+        // Keep retrying the SAME target while the window sits in an intermediate state between
+        // the observed frame and the target. A frame that moved elsewhere belongs to the app or
+        // the user; report it rather than snapping back to a stale target.
+        let partial = isBetween(actual: actual, old: adjustment.oldFrame, target: adjustment.newFrame)
+        if partial, attempt + 1 < WindowAvoidanceEngine.maxAttempts {
+            execute(adjustment, attempt: attempt + 1, written: written)
+            return
+        }
+        engine.confirm(key: adjustment.key, actualFrame: actual)
+        logAdjustment(adjustment, actual: actual, written: written, attempts: attempt + 1)
+        if engine.isRejected(adjustment.key), !loggedRejections.contains(adjustment.key) {
+            loggedRejections.insert(adjustment.key)
+            logger.log("window_avoidance_rejected", [
                 "role": "launcher",
                 "pid": Int(adjustment.pid),
                 "bundle_id": adjustment.bundleID,
-                "display_uuid": adjustment.displayUUID,
                 "reason": adjustment.reason,
-                "old_frame_appkit": rectArray(adjustment.oldFrame),
                 "target_frame_appkit": rectArray(adjustment.newFrame),
-                "actual_frame_appkit": rectArray(readBackAppKit),
-                "size_write_ok": wroteSize,
-                "origin_write_ok": wroteOrigin
+                "actual_frame_appkit": rectArray(actual)
             ])
         }
+    }
 
-        if engine.isRejected(adjustment.key) {
-            if !loggedRejections.contains(adjustment.key) {
-                loggedRejections.insert(adjustment.key)
-                logger.log("window_avoidance_rejected", [
-                    "role": "launcher",
-                    "pid": Int(adjustment.pid),
-                    "bundle_id": adjustment.bundleID,
-                    "reason": adjustment.reason,
-                    "target_frame_appkit": rectArray(adjustment.newFrame),
-                    "actual_frame_appkit": rectArray(readBackAppKit)
-                ])
-            }
-            return
-        }
+    private func framesApproxEqual(_ a: CGRect, _ b: CGRect, tolerance: CGFloat) -> Bool {
+        abs(a.minX - b.minX) <= tolerance
+            && abs(a.minY - b.minY) <= tolerance
+            && abs(a.width - b.width) <= tolerance
+            && abs(a.height - b.height) <= tolerance
+    }
 
-        let stillOff = abs(readBackAppKit.minX - adjustment.newFrame.minX) > 1.5
-            || abs(readBackAppKit.minY - adjustment.newFrame.minY) > 1.5
-            || abs(readBackAppKit.width - adjustment.newFrame.width) > 1.5
-            || abs(readBackAppKit.height - adjustment.newFrame.height) > 1.5
-        if stillOff, !engine.hasPending(adjustment.key) {
-            // Read-back did not converge yet: retry through the normal evaluator (bounded by engine).
-            process(tracked: tracked, observation: observation, reason: "readback_retry", depth: depth + 1)
+    /// True when every component of `actual` stays between `old` and `target` (with slop), i.e.
+    /// the window is partially through our correction rather than moved elsewhere.
+    private func isBetween(actual: CGRect, old: CGRect, target: CGRect) -> Bool {
+        func within(_ value: CGFloat, _ a: CGFloat, _ b: CGFloat) -> Bool {
+            value >= min(a, b) - 2 && value <= max(a, b) + 2
         }
+        return within(actual.minX, old.minX, target.minX)
+            && within(actual.width, old.width, target.width)
+            && within(actual.minY, old.minY, target.minY)
+            && within(actual.height, old.height, target.height)
+    }
+
+    private func logAdjustment(
+        _ adjustment: WindowAvoidanceAdjustment,
+        actual: CGRect,
+        written: WriteResult,
+        attempts: Int
+    ) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - (lastLogTimes[adjustment.key] ?? 0) > 0.12 else { return }
+        lastLogTimes[adjustment.key] = now
+        logger.log("window_avoidance_adjusted", [
+            "role": "launcher",
+            "pid": Int(adjustment.pid),
+            "bundle_id": adjustment.bundleID,
+            "display_uuid": adjustment.displayUUID,
+            "reason": adjustment.reason,
+            "old_frame_appkit": rectArray(adjustment.oldFrame),
+            "target_frame_appkit": rectArray(adjustment.newFrame),
+            "actual_frame_appkit": rectArray(actual),
+            "size_write_ok": written.wroteSize,
+            "origin_write_ok": written.wroteOrigin,
+            "write_attempts": attempts
+        ])
     }
 
     // MARK: AX helpers
