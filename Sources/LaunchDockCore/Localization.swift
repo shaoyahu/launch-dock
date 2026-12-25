@@ -260,6 +260,7 @@ public enum L10nKey: String, CaseIterable, Sendable {
     case aboutRowNoNotarization
     case aboutRowUpgrade
     case aboutRowOpenSource
+    case checkForUpdates
 
     // Core
     case edgeLeft
@@ -618,10 +619,11 @@ public enum L10n {
             "不公证、不上架 Mac App Store；按 README 移除隔离标记后运行。"
         ),
         .aboutRowUpgrade: (
-            "To upgrade, replace the app and run the xattr command again.",
-            "升级请覆盖安装并重新执行 xattr 命令。"
+            "Updates come from GitHub Releases and are verified with Sparkle (EdDSA); re-enable Accessibility after updating if you had granted it.",
+            "更新从 GitHub Releases 下载并由 Sparkle（EdDSA 签名）校验；更新后如已开启辅助功能，需要重新授权。"
         ),
         .aboutRowOpenSource: ("Fully open source and free (MIT).", "完全开源免费（MIT）。"),
+        .checkForUpdates: ("Check for Updates…", "检查更新…"),
 
         // Core
         .edgeLeft: ("Left", "左边"),

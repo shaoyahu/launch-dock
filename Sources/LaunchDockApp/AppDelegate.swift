@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import Combine
 import LaunchDockCore
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -9,14 +10,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var coordinator: DockCoordinator!
     private var hotkeyCenter: HotkeyCenter!
     private var deepDockHider: DeepDockHider!
+    private var updateController: UpdateController!
 
     private var settingsWindowController: SettingsWindowController?
     private var statusItem: NSStatusItem?
     private var settingsMenuItem: NSMenuItem?
+    private var checkForUpdatesMenuItem: NSMenuItem?
     private var toggleDocksMenuItem: NSMenuItem?
     private var rescanMenuItem: NSMenuItem?
     private var importMenuItem: NSMenuItem?
     private var quitMenuItem: NSMenuItem?
+    private var updateCanCheckCancellable: AnyCancellable?
     private var appObservers: [NSObjectProtocol] = []
     private var workspaceObservers: [NSObjectProtocol] = []
 
@@ -34,6 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hotkeyCenter = HotkeyCenter()
         hotkeyCenter.onHotKey = { [weak self] in self?.coordinator.handleHotkey() }
         deepDockHider = DeepDockHider(configDirectory: options.configDirectory, logger: logger)
+        updateController = UpdateController()
 
         NSApp.setActivationPolicy(.accessory)
         setupStatusItem()
@@ -69,6 +74,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if options.showSettings {
             openSettings()
         }
+        updateController.start()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -233,6 +239,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(settingsItem)
         settingsMenuItem = settingsItem
 
+        if updateController.isAvailable {
+            let updateItem = NSMenuItem(title: L10n.t(.checkForUpdates), action: #selector(checkForUpdatesFromMenu), keyEquivalent: "")
+            updateItem.target = self
+            updateItem.isEnabled = updateController.canCheckForUpdates
+            menu.addItem(updateItem)
+            checkForUpdatesMenuItem = updateItem
+            updateCanCheckCancellable = updateController.$canCheckForUpdates
+                .receive(on: RunLoop.main)
+                .sink { [weak self] enabled in
+                    self?.checkForUpdatesMenuItem?.isEnabled = enabled
+                }
+        }
+
         let toggleItem = NSMenuItem(title: L10n.t(.menuHideAllDocks), action: #selector(toggleDocksVisible), keyEquivalent: "")
         toggleItem.target = self
         menu.addItem(toggleItem)
@@ -265,6 +284,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func updateStatusMenu() {
         guard let model else { return }
         settingsMenuItem?.title = L10n.t(.menuSettings)
+        checkForUpdatesMenuItem?.title = L10n.t(.checkForUpdates)
+        checkForUpdatesMenuItem?.isEnabled = updateController.canCheckForUpdates
         rescanMenuItem?.title = L10n.t(.menuRescanApps)
         importMenuItem?.title = L10n.t(.menuImportLaunchpad)
         quitMenuItem?.title = L10n.t(.menuQuit)
@@ -306,10 +327,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openSettings() {
         if settingsWindowController == nil {
-            settingsWindowController = SettingsWindowController(model: model)
+            settingsWindowController = SettingsWindowController(model: model, updater: updateController)
         }
         settingsWindowController?.show()
         logger.log("settings_opened", ["role": "launcher"])
+    }
+
+    @objc private func checkForUpdatesFromMenu() {
+        updateController.checkForUpdates()
     }
 
     @objc private func toggleDocksVisible() {

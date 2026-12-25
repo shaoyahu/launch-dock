@@ -54,6 +54,8 @@ final class AppModel: ObservableObject {
     @Published var config: ConfigDocument
     @Published var displays: [ScreenGeometry] = []
     @Published var runningBundleIDs: Set<String> = []
+    /// Snapshot of every running application used by each dock's transient strip section.
+    @Published private(set) var runningApps: [RunningAppSnapshot] = []
     @Published var frontmostBundleID: String?
     @Published var accessibilityTrusted: Bool = false
     @Published var badgeByAppName: [String: String] = [:]
@@ -74,6 +76,8 @@ final class AppModel: ObservableObject {
     let minimizedWindowMonitor: MinimizedWindowMonitor
 
     var onConfigChanged: (() -> Void)?
+    /// Fired on the main thread when the running-application snapshot changes (layout input).
+    var onRunningAppsChanged: (() -> Void)?
     /// True only after the deep-hide engine actually applied the system Dock preferences, so a
     /// failed enable never makes layout ignore a still-visible native Dock band.
     var deepHideApplied = false
@@ -86,6 +90,8 @@ final class AppModel: ObservableObject {
     var panelEscapeInterceptor: (() -> Bool)?
 
     private var iconCache: [String: NSImage] = [:]
+    /// Resolved display names for running apps outside the library (cleared on language change).
+    private var runningAppNameCache: [String: String] = [:]
     private var trashIcons: [Bool: NSImage] = [:]
     private var trashFullnessCheck: (date: Date, hasItems: Bool)?
     private var iconPrewarmGeneration = 0
@@ -309,11 +315,17 @@ final class AppModel: ObservableObject {
     }
 
     func syncRunningApps() {
-        let running = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleIdentifier })
+        let applications = NSWorkspace.shared.runningApplications
+        let running = Set(applications.compactMap { $0.bundleIdentifier })
         // Workspace notifications fire in bursts (activate/hide/unhide); publish only real changes
         // so every observing icon view is not rebuilt for each notification.
         if running != runningBundleIDs {
             runningBundleIDs = running
+        }
+        let snapshots = runningAppSnapshots(from: applications)
+        if snapshots != runningApps {
+            runningApps = snapshots
+            onRunningAppsChanged?()
         }
         let frontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         if frontmost != frontmostBundleID {
@@ -323,6 +335,82 @@ final class AppModel: ObservableObject {
 
     func isRunning(_ bundleID: String) -> Bool {
         runningBundleIDs.contains(bundleID)
+    }
+
+    /// Running regular apps not pinned in `dock`; each dock applies the same rule so every
+    /// Dock shows the transient app section while only the dock that pins it drops the duplicate.
+    func transientRunningApps(for dock: DockConfig) -> [RunningAppSnapshot] {
+        var excluded = SystemApps.excludedLibraryBundleIDs
+        if let ownBundleID = Bundle.main.bundleIdentifier {
+            excluded.insert(ownBundleID)
+        }
+        return RunningDockApps.transientApps(
+            running: runningApps,
+            pinned: dock.pinned,
+            excludedBundleIDs: excluded
+        )
+    }
+
+    /// Display name for a transient running app: library names (language-aware) win.
+    func displayName(forRunning app: RunningAppSnapshot) -> String {
+        config.library.apps[app.bundleID]?.name ?? app.name
+    }
+
+    private func runningAppSnapshots(from applications: [NSRunningApplication]) -> [RunningAppSnapshot] {
+        var byBundle: [String: RunningAppSnapshot] = [:]
+        for application in applications {
+            guard let bundleID = application.bundleIdentifier, !bundleID.isEmpty else { continue }
+            let bundleURL = application.bundleURL
+            let isRegular = application.activationPolicy == .regular
+            let name: String
+            if let item = config.library.apps[bundleID] {
+                name = item.name
+            } else if isRegular, let bundleURL {
+                if let cached = runningAppNameCache[bundleID] {
+                    name = cached
+                } else {
+                    let resolved = AppDisplayName.resolvedName(forBundleAt: bundleURL, language: L10n.language)
+                    runningAppNameCache[bundleID] = resolved
+                    name = resolved
+                }
+            } else {
+                name = application.localizedName ?? bundleID
+            }
+            let snapshot = RunningAppSnapshot(
+                bundleID: bundleID,
+                name: name,
+                path: bundleURL?.path ?? "",
+                launchDate: application.launchDate,
+                isRegular: isRegular
+            )
+            // Multiple running instances of one bundle share a single strip tile; keep the
+            // earliest-launched instance deterministically regardless of NSWorkspace order.
+            if let existing = byBundle[bundleID] {
+                if Self.runningApp(snapshot, launchedBefore: existing) {
+                    byBundle[bundleID] = snapshot
+                }
+            } else {
+                byBundle[bundleID] = snapshot
+            }
+        }
+        // Stable order for change detection; the strip sorts by launch date at render time.
+        return byBundle.values.sorted { $0.bundleID < $1.bundleID }
+    }
+
+    private static func runningApp(_ lhs: RunningAppSnapshot, launchedBefore rhs: RunningAppSnapshot) -> Bool {
+        switch (lhs.launchDate, rhs.launchDate) {
+        case let (left?, right?) where left != right:
+            return left < right
+        case (_?, nil):
+            return true
+        case (nil, _?):
+            return false
+        default:
+            break
+        }
+        let byName = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+        if byName != .orderedSame { return byName == .orderedAscending }
+        return lhs.path < rhs.path
     }
 
     // MARK: Accessibility & badges
@@ -775,14 +863,21 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// System-Dock-style click behavior for a strip icon.
+    /// System-Dock-style click behavior for a strip icon, including transient running apps
+    /// that are not in the library.
     func handleDockIconTap(_ bundleID: String) {
-        guard let app = config.library.apps[bundleID] else { return }
+        let libraryApp = config.library.apps[bundleID]
+        let running = runningApplication(for: bundleID)
+        guard libraryApp != nil || running != nil else { return }
         let axTrusted = accessibility.isTrusted
         if SystemApps.requiresReopen(bundleID) {
             // Always-running Finder has no launch/activate/minimize cycle for us to drive:
             // reopen through LaunchServices opens a window when none is visible.
-            openApp(app)
+            if let libraryApp {
+                openApp(libraryApp)
+            } else if let running {
+                running.activate(options: [])
+            }
             logger.log("dock_icon_clicked", [
                 "role": "launcher",
                 "bundle_id": bundleID,
@@ -791,12 +886,11 @@ final class AppModel: ObservableObject {
             ])
             return
         }
-        let running = runningApplication(for: bundleID)
         let isActive = running?.isActive ?? false
         let intent = DockClickResolver.intent(isRunning: running != nil, isActive: isActive, axTrusted: axTrusted)
         switch intent {
         case .launch:
-            openApp(app)
+            if let libraryApp { openApp(libraryApp) }
         case .activate:
             if let running {
                 if running.isHidden { running.unhide() }
@@ -886,6 +980,9 @@ final class AppModel: ObservableObject {
         next.settings.language = preference
         let renamed = AppDisplayName.updateLibraryNames(&next.library, language: resolved)
         commit(next)
+        // Refresh fallback names for running apps that are not in the library.
+        runningAppNameCache.removeAll()
+        syncRunningApps()
         logger.log("language_changed", [
             "role": "launcher",
             "language": preference.rawValue,

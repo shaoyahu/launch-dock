@@ -55,6 +55,29 @@ for key in \
   fi
 done
 
+# 4a) Sparkle update configuration: fixed GitHub feed, embedded EdDSA public key, signed feed.
+FEED_URL="$(/usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "$PLIST" 2>/dev/null || true)"
+EXPECTED_FEED="https://github.com/shaoyahu/launch-dock/releases/latest/download/appcast.xml"
+[ "$FEED_URL" = "$EXPECTED_FEED" ] || fail "SUFeedURL must be $EXPECTED_FEED (got: ${FEED_URL:-missing})"
+PUBLIC_ED_KEY="$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$PLIST" 2>/dev/null || true)"
+if ! printf '%s' "$PUBLIC_ED_KEY" | grep -Eq '^[A-Za-z0-9+/]{43}=$'; then
+  fail "SUPublicEDKey must be a base64 Ed25519 public key (got: ${PUBLIC_ED_KEY:-missing})"
+fi
+for key in SUEnableAutomaticChecks SUVerifyUpdateBeforeExtraction SURequireSignedFeed SURequireFeedBundleIdentifier; do
+  VALUE="$(/usr/libexec/PlistBuddy -c "Print :$key" "$PLIST" 2>/dev/null || true)"
+  [ "$VALUE" = "true" ] || fail "$key must be true in Info.plist (got: ${VALUE:-missing})"
+done
+
+# Sparkle.framework is embedded by scripts/build_app.sh and linked through the app's rpath.
+SPARKLE_FRAMEWORK="$APP/Contents/Frameworks/Sparkle.framework"
+[ -x "$SPARKLE_FRAMEWORK/Versions/B/Sparkle" ] || fail "Sparkle.framework missing from app bundle: $SPARKLE_FRAMEWORK"
+if ! otool -L "$BIN" | grep -q '@rpath/Sparkle.framework/Versions/B/Sparkle'; then
+  fail "app binary does not link Sparkle.framework"
+fi
+if ! otool -l "$BIN" | grep -A2 'LC_RPATH' | grep -q '@executable_path/../Frameworks'; then
+  fail "app binary is missing @executable_path/../Frameworks rpath"
+fi
+
 # 4b) Localization metadata: English is the development/default language and both ship.
 REGION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDevelopmentRegion' "$PLIST" 2>/dev/null || true)"
 [ "$REGION" = "en" ] || fail "CFBundleDevelopmentRegion must be en (got: $REGION)"

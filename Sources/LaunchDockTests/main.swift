@@ -1645,6 +1645,100 @@ let coreTests: [(String, () throws -> Void)] = [
         try equal(decoded.displays["d"]?.docks.first?.pinned, [.launcher, .trash], "trash pin persists through JSON round-trip")
     }),
 
+    ("runningDockApps.transientPolicyFiltersBackgroundPinnedAndExcluded", {
+        let base = Date(timeIntervalSince1970: 1000)
+        let running = [
+            RunningAppSnapshot(bundleID: "com.example.pinned", name: "Pinned", launchDate: base, isRegular: true),
+            RunningAppSnapshot(bundleID: "com.example.old", name: "Old Copy", launchDate: base + 30, isRegular: true),
+            RunningAppSnapshot(bundleID: "com.example.old", name: "Old", launchDate: base + 10, isRegular: true),
+            RunningAppSnapshot(bundleID: "com.example.new", name: "New", launchDate: base + 20, isRegular: true),
+            RunningAppSnapshot(bundleID: "com.example.bg", name: "Menu Bar Helper", launchDate: base + 5, isRegular: false),
+            RunningAppSnapshot(bundleID: "com.example.excluded", name: "Excluded", launchDate: base + 1, isRegular: true),
+            RunningAppSnapshot(bundleID: "", name: "Invalid", launchDate: base, isRegular: true)
+        ]
+        let apps = RunningDockApps.transientApps(
+            running: running,
+            pinned: [.launcher, .app("com.example.pinned")],
+            excludedBundleIDs: ["com.example.excluded"]
+        )
+        try equal(
+            apps.map(\.bundleID),
+            ["com.example.old", "com.example.new"],
+            "only regular, non-pinned, non-excluded apps remain; duplicate bundle IDs collapse"
+        )
+        try equal(apps.first?.name, "Old", "duplicate bundle IDs keep the earliest-launched instance regardless of input order")
+    }),
+
+    ("runningDockApps.transientAppearsInEveryDockWhereNotPinned", {
+        let alpha = RunningAppSnapshot(bundleID: "com.example.alpha", name: "Alpha")
+        let beta = RunningAppSnapshot(bundleID: "com.example.beta", name: "Beta")
+        let gamma = RunningAppSnapshot(bundleID: "com.example.gamma", name: "Gamma")
+        let running = [gamma, alpha, beta]
+
+        let left = RunningDockApps.transientApps(running: running, pinned: [.launcher, .app("com.example.alpha")])
+        try equal(left.map(\.bundleID), ["com.example.beta", "com.example.gamma"], "a dock hides only its own pinned app")
+        let right = RunningDockApps.transientApps(running: running, pinned: [.launcher, .app("com.example.beta")])
+        try equal(right.map(\.bundleID), ["com.example.alpha", "com.example.gamma"], "the next dock still shows the app pinned on the left")
+        let bare = RunningDockApps.transientApps(running: running, pinned: [.launcher])
+        try equal(bare.map(\.bundleID), ["com.example.alpha", "com.example.beta", "com.example.gamma"], "undated apps sort by name")
+    }),
+
+    ("geometry.transientRunningAppsExtendStripLikePinnedApps", {
+        let primary = ScreenGeometry(uuid: "p", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+
+        // A transient running app occupies exactly the same slot as a pinned app tile.
+        let pinnedEquivalent = DockStripCalculator.metrics(edge: .left, iconSize: 48, spacing: 10, showLabels: false, pinned: [.launcher, .app("x")])
+        try equal(pinnedEquivalent.length, 130)
+        try equal(pinnedEquivalent.thickness, 76)
+        let oneTransient = DockStripCalculator.metrics(edge: .left, iconSize: 48, spacing: 10, showLabels: false, pinned: [.launcher], transientAppCount: 1)
+        try equal(oneTransient, pinnedEquivalent, "one transient app matches one pinned app slot")
+        let twoTransient = DockStripCalculator.metrics(edge: .left, iconSize: 48, spacing: 10, showLabels: false, pinned: [.launcher], transientAppCount: 2)
+        try equal(twoTransient.length, 188, "launcher + 2 transient apps + 2 gaps + padding")
+        let zeroTransient = DockStripCalculator.metrics(edge: .left, iconSize: 48, spacing: 10, showLabels: false, pinned: [.launcher], transientAppCount: 0)
+        try equal(zeroTransient, DockStripCalculator.metrics(edge: .left, iconSize: 48, spacing: 10, showLabels: false, pinned: [.launcher]), "zero transient apps leaves metrics unchanged")
+
+        // Labels add the same row as pinned app tiles, on vertical and horizontal edges.
+        for edge in [Edge.left, .bottom] {
+            let pinnedLabeled = DockStripCalculator.metrics(edge: edge, iconSize: 48, spacing: 10, showLabels: true, pinned: [.launcher, .app("x")])
+            let transientLabeled = DockStripCalculator.metrics(edge: edge, iconSize: 48, spacing: 10, showLabels: true, pinned: [.launcher], transientAppCount: 1)
+            try equal(transientLabeled, pinnedLabeled, "labeled transient tile shares the app label footprint on \(edge)")
+        }
+
+        // The DockConfig layout path (used by DockCoordinator) grows the strip frame for transients.
+        let dock = DockConfig(
+            edge: .left,
+            pinned: [.launcher],
+            appearance: DockAppearance(iconSize: 48, spacing: 10, showLabels: false, edgeMargin: 0)
+        )
+        let layout = DockLayoutCalculator.layout(screen: primary, dock: dock, nativeFootprint: nil, transientAppCount: 1)
+        try equal(layout.stripFrame.width, 76)
+        try equal(layout.stripFrame.height, 130, "strip frame length includes the transient app")
+
+        // A transient app is content for the mirror divider: pinned-empty + transient + mirror
+        // gets the divider (156pt), unlike pinned-empty + mirror alone (72pt).
+        let transientAndMirror = DockStripCalculator.metrics(edge: .left, iconSize: 48, spacing: 10, showLabels: false, pinned: [], mirroredWindowCount: 1, transientAppCount: 1)
+        try equal(transientAndMirror.length, 156, "48 + divider 16 + 48 + gaps 20 + padding 24")
+        let mirrorOnly = DockStripCalculator.metrics(edge: .left, iconSize: 48, spacing: 10, showLabels: false, pinned: [], mirroredWindowCount: 1)
+        try equal(mirrorOnly.length, 72, "no divider without pinned or transient apps")
+
+        // Sequence order: pinned apps, transient apps, mirror divider, mirrored windows.
+        let orderedDock = DockConfig(
+            edge: .bottom,
+            pinned: [.launcher, .app("a")],
+            appearance: DockAppearance(iconSize: 48, spacing: 10, magnification: 1, showLabels: false),
+            behavior: DockBehavior(showMinimizedWindows: true)
+        )
+        let cells = DockMagnification.cells(for: orderedDock, mirroredWindowCount: 1, transientAppCount: 2)
+        try equal(cells.count, 6, "2 pinned + 2 transient + divider + 1 mirror")
+        try equal(cells[2].scales, true, "first transient app scales")
+        try equal(cells[3].scales, true, "second transient app scales")
+        try equal(cells[4].scales, false, "mirror divider follows transient apps and stays fixed")
+        try equal(cells[5].scales, true, "mirrored window comes after the divider")
+        let transientMagLayout = DockMagnification.layout(for: orderedDock, mirroredWindowCount: 1, transientAppCount: 2, pointer: 40)
+        try equal(transientMagLayout.scales.count, 6, "magnification layout covers transient apps too")
+        try equal(DockMagnification.stageHeadroom(for: orderedDock, mirroredWindowCount: 1, transientAppCount: 2), 20)
+    }),
+
     ("geometry.dockConfigOverloadMatchesPinnedContent", {
         let primary = ScreenGeometry(uuid: "p", name: "P", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
         let pins: [PinnedItem] = [.launcher] + (0..<8).map { .app("app.\($0)") }
@@ -1893,6 +1987,20 @@ let stateAndFullscreenTests: [(String, () throws -> Void)] = [
         )
     }),
 
+    ("stateMachine.edgeTriggerSuppressesStaleHoverUntilPointerExits", {
+        var gate = EdgeTriggerGate()
+        try check(gate.allowsEntry, "normal trigger allows edge entry")
+        gate.triggerShown(pointerInside: false)
+        try check(gate.allowsEntry, "showing the trigger with the pointer elsewhere keeps edge reveal armed")
+        gate.triggerShown(pointerInside: true)
+        try check(!gate.allowsEntry, "pointer already inside when the trigger appears is stale and must not reveal")
+        gate.pointerExited()
+        try check(gate.allowsEntry, "leaving the trigger re-arms edge reveal")
+        gate.triggerShown(pointerInside: true)
+        gate.triggerHidden()
+        try check(gate.allowsEntry, "hiding the trigger clears suppression")
+    }),
+
     // MARK: Fullscreen heuristic
 
     ("fullscreenHeuristic.matchesBuiltInFullscreenAndRejectsMaximized", {
@@ -1945,6 +2053,10 @@ let stateAndFullscreenTests: [(String, () throws -> Void)] = [
         let zoomVerdict = FullscreenWindowVerdict(ownerPID: 901, bounds: CGRect(x: 0, y: 40, width: 1800, height: 1129), nativeFullscreen: false)
         let vetoed = FullscreenHeuristic.verifyingNativeFullscreen(windows: [zoomed], verdicts: [zoomVerdict])
         try check(vetoed.isEmpty, "zoomed/filled window is dropped")
+        try check(
+            FullscreenHeuristic.verifyingNativeFullscreen(windows: [zoomed], verdicts: [zoomVerdict], displays: [primary]).isEmpty,
+            "zoomed/filled window stays vetoed when display geometry is supplied"
+        )
         try equal(FullscreenHeuristic.fullscreenDisplayUUIDs(windows: vetoed, displays: [primary], ownPID: 100), [], "zoomed/filled window no longer hides LaunchDock")
 
         // Native full-screen Space: AX says true -> retained and still marks fullscreen.
@@ -1966,6 +2078,36 @@ let stateAndFullscreenTests: [(String, () throws -> Void)] = [
             FullscreenWindowVerdict(ownerPID: 901, bounds: zoomed.bounds, nativeFullscreen: true)
         ])
         try equal(mixed, [zoomed], "mixed evidence keeps the window conservatively")
+    }),
+
+    ("fullscreenHeuristic.staleGreenButtonOnRealFullscreenWindowStillHides", {
+        let primary = ScreenGeometry(uuid: "primary", name: "Built-in", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 0, width: 1800, height: 1129), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        // Observed on Dia in a native full-screen Space: the window reaches the menu-bar band
+        // (top gap 39pt vs 40pt reservation), but its green-button AX subrole stays
+        // AXFullScreenButton instead of flipping to AXZoomButton.
+        let diaFullscreen = WindowSnapshot(ownerPID: 901, ownerName: "Dia", layer: 0, bounds: CGRect(x: 0, y: 39, width: 1800, height: 1130), isOnscreen: true)
+        let staleVerdict = FullscreenWindowVerdict(ownerPID: 901, bounds: diaFullscreen.bounds, nativeFullscreen: false)
+        let kept = FullscreenHeuristic.verifyingNativeFullscreen(windows: [diaFullscreen], verdicts: [staleVerdict], displays: [primary])
+        try equal(kept, [diaFullscreen], "full-screen window covering the menu-bar band survives a stale AXFullScreenButton verdict")
+        try equal(FullscreenHeuristic.fullscreenDisplayUUIDs(windows: kept, displays: [primary], ownPID: 100), ["primary"], "Dia full screen still hides LaunchDock")
+
+        // The same stale signal on a zoomed/fill window (below the menu bar) must still veto.
+        let zoomed = WindowSnapshot(ownerPID: 901, ownerName: "Dia", layer: 0, bounds: CGRect(x: 0, y: 40, width: 1800, height: 1129), isOnscreen: true)
+        let zoomVerdict = FullscreenWindowVerdict(ownerPID: 901, bounds: zoomed.bounds, nativeFullscreen: false)
+        try check(
+            FullscreenHeuristic.verifyingNativeFullscreen(windows: [zoomed], verdicts: [zoomVerdict], displays: [primary]).isEmpty,
+            "a zoomed window that stops at visibleFrame stays vetoed"
+        )
+
+        // Notchless/external full screen reaches the physical top edge (top gap 0) and is kept.
+        let external = ScreenGeometry(uuid: "external", name: "External", frame: CGRect(x: -437, y: 1169, width: 2560, height: 1440), visibleFrame: CGRect(x: -437, y: 1169, width: 2560, height: 1440), safeAreaTop: 0, isBuiltin: false, isPrimary: false, cgFrame: CGRect(x: -437, y: -1440, width: 2560, height: 1440))
+        let extFull = WindowSnapshot(ownerPID: 902, ownerName: "Game", layer: 0, bounds: CGRect(x: -437, y: -1440, width: 2560, height: 1440), isOnscreen: true)
+        let extVerdict = FullscreenWindowVerdict(ownerPID: 902, bounds: extFull.bounds, nativeFullscreen: false)
+        try equal(
+            FullscreenHeuristic.verifyingNativeFullscreen(windows: [extFull], verdicts: [extVerdict], displays: [external]),
+            [extFull],
+            "notchless full screen covering the physical top edge survives a stale verdict"
+        )
     }),
 
     ("fullscreenHeuristic.greenButtonSubroleSignal", {

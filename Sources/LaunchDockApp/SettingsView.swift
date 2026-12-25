@@ -457,8 +457,8 @@ struct IconActionButton: View {
 // MARK: - Window controller
 
 final class SettingsWindowController: NSWindowController {
-    init(model: AppModel) {
-        let root = SettingsView(model: model)
+    init(model: AppModel, updater: UpdateController) {
+        let root = SettingsView(model: model, updater: updater)
         let hosting = NSHostingController(rootView: root)
         let window = NSWindow(contentViewController: hosting)
         window.title = L10n.t(.settingsWindowTitle)
@@ -581,6 +581,7 @@ final class SettingsNavigationState: ObservableObject {
 
 struct SettingsView: View {
     @ObservedObject var model: AppModel
+    let updater: UpdateController
     @StateObject private var nav = SettingsNavigationState()
     @FocusState private var focusedTab: SettingsTab?
 
@@ -666,7 +667,7 @@ struct SettingsView: View {
                         .font(.system(size: 10, weight: .bold, design: .rounded))
                         .foregroundStyle(model.accessibilityTrusted ? LC.green : LC.amber)
                 }
-                Text("v0.3.0 · MIT")
+                Text("v\(AppVersion.short) · MIT")
                     .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(LC.inkSoft.opacity(0.85))
             }
@@ -794,7 +795,7 @@ struct SettingsView: View {
         case .library:
             LibrarySettingsTab(model: model)
         case .about:
-            AboutSettingsTab(model: model)
+            AboutSettingsTab(model: model, updater: updater)
         }
     }
 }
@@ -2231,6 +2232,7 @@ struct StatTile: View {
 
 struct AboutSettingsTab: View {
     @ObservedObject var model: AppModel
+    @ObservedObject var updater: UpdateController
 
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
@@ -2245,12 +2247,25 @@ struct AboutSettingsTab: View {
                             .font(.system(size: 13.5, weight: .medium))
                             .foregroundStyle(LC.inkSoft)
                         HStack(spacing: 6) {
-                            TagChip(text: "v0.3.0", filled: true)
+                            TagChip(text: "v\(AppVersion.short)", filled: true)
                             TagChip(text: "MIT", accent: true)
                             TagChip(text: "macOS 14+")
                         }
                     }
                     Spacer(minLength: 0)
+                    if updater.isAvailable {
+                        Button {
+                            updater.checkForUpdates()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .font(.system(size: 10.5, weight: .bold))
+                                Text(L10n.t(.checkForUpdates))
+                            }
+                        }
+                        .dockButton(.outline, compact: true)
+                        .disabled(!updater.canCheckForUpdates)
+                    }
                 }
                 .padding(22)
             }

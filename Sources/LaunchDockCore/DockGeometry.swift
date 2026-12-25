@@ -321,7 +321,11 @@ public enum DockStripCalculator {
     public static let folderLabelHeight: CGFloat = 13
     public static let folderLabelExtraWidth: CGFloat = 18
 
-    public static func metrics(for dock: DockConfig, mirroredWindowCount: Int = 0) -> DockStripMetrics {
+    public static func metrics(
+        for dock: DockConfig,
+        mirroredWindowCount: Int = 0,
+        transientAppCount: Int = 0
+    ) -> DockStripMetrics {
         metrics(
             edge: dock.edge,
             iconSize: CGFloat(dock.appearance.iconSize),
@@ -329,6 +333,7 @@ public enum DockStripCalculator {
             showLabels: dock.appearance.showLabels,
             pinned: dock.pinned,
             mirroredWindowCount: mirroredWindowCount,
+            transientAppCount: transientAppCount,
             stripHeight: CGFloat(dock.appearance.stripHeight)
         )
     }
@@ -341,19 +346,22 @@ public enum DockStripCalculator {
     ///
     /// `stripHeight` is the requested outer thickness of the collapsed strip. Content that needs
     /// more room (larger icons or labels) still grows the strip; 0 keeps the content-sized default.
-    /// Cell footprints in strip order (pinned items, optional mirror divider, mirrored windows).
-    /// Shared by metrics, rendering and pointer magnification so layout stays in lockstep.
+    /// Cell footprints in strip order (pinned items, transient running apps, optional mirror
+    /// divider, mirrored windows). Shared by metrics, rendering and pointer magnification so
+    /// layout stays in lockstep.
     public static func segments(
         edge: Edge,
         iconSize: CGFloat,
         showLabels: Bool,
         pinned: [PinnedItem],
-        mirroredWindowCount: Int = 0
+        mirroredWindowCount: Int = 0,
+        transientAppCount: Int = 0
     ) -> [DockStripSegment] {
         let icon = max(0, iconSize)
         let vertical = edge.isVertical
+        let transientCount = max(0, transientAppCount)
         var segments: [DockStripSegment] = []
-        segments.reserveCapacity(pinned.count + max(0, mirroredWindowCount) + 1)
+        segments.reserveCapacity(pinned.count + transientCount + max(0, mirroredWindowCount) + 1)
 
         for item in pinned {
             switch item {
@@ -393,11 +401,30 @@ public enum DockStripCalculator {
             }
         }
 
+        if transientCount > 0 {
+            // Running apps not pinned to this dock use the same footprint as pinned app tiles.
+            let labelLength = appLabelGap + appLabelHeight
+            let labelCross = max(icon, appLabelMinWidth)
+            for _ in 0..<transientCount {
+                if vertical {
+                    segments.append(DockStripSegment(
+                        along: icon + (showLabels ? labelLength : 0),
+                        cross: showLabels ? labelCross : icon
+                    ))
+                } else {
+                    segments.append(DockStripSegment(
+                        along: showLabels ? labelCross : icon,
+                        cross: icon + (showLabels ? labelLength : 0)
+                    ))
+                }
+            }
+        }
+
         let mirrorCount = max(0, mirroredWindowCount)
         if mirrorCount > 0 {
-            if !pinned.isEmpty {
+            if !pinned.isEmpty || transientCount > 0 {
                 // Decorative hairline (same extent as the draggable separator's grab slot)
-                // separating pinned items from transient mirrored windows.
+                // separating pinned/transient apps from mirrored windows.
                 segments.append(DockStripSegment(along: separatorGrabLength, cross: separatorCrossLength, magnifies: false))
             }
             let labelLength = folderLabelGap + folderLabelHeight
@@ -418,13 +445,18 @@ public enum DockStripCalculator {
         return segments
     }
 
-    public static func segments(for dock: DockConfig, mirroredWindowCount: Int = 0) -> [DockStripSegment] {
+    public static func segments(
+        for dock: DockConfig,
+        mirroredWindowCount: Int = 0,
+        transientAppCount: Int = 0
+    ) -> [DockStripSegment] {
         segments(
             edge: dock.edge,
             iconSize: CGFloat(dock.appearance.iconSize),
             showLabels: dock.appearance.showLabels,
             pinned: dock.pinned,
-            mirroredWindowCount: mirroredWindowCount
+            mirroredWindowCount: mirroredWindowCount,
+            transientAppCount: transientAppCount
         )
     }
 
@@ -435,6 +467,7 @@ public enum DockStripCalculator {
         showLabels: Bool,
         pinned: [PinnedItem],
         mirroredWindowCount: Int = 0,
+        transientAppCount: Int = 0,
         stripHeight: CGFloat = 0
     ) -> DockStripMetrics {
         let icon = max(0, iconSize)
@@ -443,7 +476,8 @@ public enum DockStripCalculator {
             iconSize: iconSize,
             showLabels: showLabels,
             pinned: pinned,
-            mirroredWindowCount: mirroredWindowCount
+            mirroredWindowCount: mirroredWindowCount,
+            transientAppCount: transientAppCount
         )
 
         let contentLength = segments.reduce(0) { $0 + $1.along }
@@ -499,12 +533,17 @@ public enum DockLayoutCalculator {
         dock: DockConfig,
         nativeFootprint: NativeDockFootprint?,
         nativeDockHidden: Bool = false,
-        mirroredWindowCount: Int = 0
+        mirroredWindowCount: Int = 0,
+        transientAppCount: Int = 0
     ) -> DockLayout {
         layout(
             screen: screen,
             edge: dock.edge,
-            strip: DockStripCalculator.metrics(for: dock, mirroredWindowCount: mirroredWindowCount),
+            strip: DockStripCalculator.metrics(
+                for: dock,
+                mirroredWindowCount: mirroredWindowCount,
+                transientAppCount: transientAppCount
+            ),
             edgeMargin: CGFloat(dock.appearance.edgeMargin),
             nativeFootprint: nativeFootprint,
             nativeDockHidden: nativeDockHidden,

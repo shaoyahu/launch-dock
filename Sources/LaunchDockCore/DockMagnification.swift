@@ -118,8 +118,16 @@ public enum DockMagnification {
         return CGFloat(0.5 * (1 + cos(Double.pi * Double(d / radius))))
     }
 
-    public static func cells(for dock: DockConfig, mirroredWindowCount: Int = 0) -> [DockMagnifyCell] {
-        DockStripCalculator.segments(for: dock, mirroredWindowCount: mirroredWindowCount).map {
+    public static func cells(
+        for dock: DockConfig,
+        mirroredWindowCount: Int = 0,
+        transientAppCount: Int = 0
+    ) -> [DockMagnifyCell] {
+        DockStripCalculator.segments(
+            for: dock,
+            mirroredWindowCount: mirroredWindowCount,
+            transientAppCount: transientAppCount
+        ).map {
             DockMagnifyCell(along: $0.along, cross: $0.cross, scales: $0.magnifies)
         }
     }
@@ -127,10 +135,15 @@ public enum DockMagnification {
     public static func layout(
         for dock: DockConfig,
         mirroredWindowCount: Int = 0,
+        transientAppCount: Int = 0,
         pointer: CGFloat?
     ) -> DockMagnifyLayout {
         layout(
-            cells: cells(for: dock, mirroredWindowCount: mirroredWindowCount),
+            cells: cells(
+                for: dock,
+                mirroredWindowCount: mirroredWindowCount,
+                transientAppCount: transientAppCount
+            ),
             spacing: CGFloat(dock.appearance.spacing),
             iconSize: CGFloat(dock.appearance.iconSize),
             strength: dock.appearance.magnification,
@@ -342,12 +355,24 @@ public enum DockMagnification {
         return ceil(overshoot) + stageSlack
     }
 
-    public static func stageHeadroom(for dock: DockConfig, mirroredWindowCount: Int = 0) -> CGFloat {
+    public static func stageHeadroom(
+        for dock: DockConfig,
+        mirroredWindowCount: Int = 0,
+        transientAppCount: Int = 0
+    ) -> CGFloat {
         guard dock.appearance.magnification > 0 else { return 0 }
-        let metrics = DockStripCalculator.metrics(for: dock, mirroredWindowCount: mirroredWindowCount)
+        let metrics = DockStripCalculator.metrics(
+            for: dock,
+            mirroredWindowCount: mirroredWindowCount,
+            transientAppCount: transientAppCount
+        )
         return stageHeadroom(
             stripThickness: metrics.thickness,
-            cells: cells(for: dock, mirroredWindowCount: mirroredWindowCount),
+            cells: cells(
+                for: dock,
+                mirroredWindowCount: mirroredWindowCount,
+                transientAppCount: transientAppCount
+            ),
             strength: dock.appearance.magnification
         )
     }

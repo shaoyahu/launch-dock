@@ -170,12 +170,20 @@ public enum FullscreenHeuristic {
     }
 
     /// Drops windows that Accessibility positively identifies as zoomed/filled (not a native
-    /// full-screen Space). A window is dropped only when every verdict matching its owner PID and
-    /// frame reports `nativeFullscreen == false`; windows without matching/known verdicts stay
-    /// so the geometry heuristic remains the fallback.
+    /// full-screen Space), unless the window still covers the menu-bar band.
+    ///
+    /// The green-button subrole is not reliable for every app: some custom-chrome apps (e.g.
+    /// Dia) keep exposing `AXFullScreenButton` even while their window is in a genuine native
+    /// full-screen Space. A zoomed/filled window stays below the menu bar, while a native
+    /// full-screen window intrudes into the reserved menu-bar band (on notched displays it
+    /// starts above the 40pt reservation, at 39pt; on notchless displays it reaches the top
+    /// edge). A window is dropped only when every verdict matching its owner PID and frame
+    /// reports `nativeFullscreen == false` AND it does not cover that band; windows without
+    /// matching/known verdicts stay so the geometry heuristic remains the fallback.
     public static func verifyingNativeFullscreen(
         windows: [WindowSnapshot],
         verdicts: [FullscreenWindowVerdict],
+        displays: [ScreenGeometry] = [],
         tolerance: CGFloat = 6
     ) -> [WindowSnapshot] {
         guard !verdicts.isEmpty else { return windows }
@@ -185,8 +193,33 @@ public enum FullscreenHeuristic {
                 framesNear(verdict.bounds, window.bounds, tolerance: tolerance)
             }
             guard !matches.isEmpty else { return true }
-            return !matches.allSatisfy { $0.nativeFullscreen == false }
+            let positivelyNonNative = matches.allSatisfy { $0.nativeFullscreen == false }
+            guard positivelyNonNative else { return true }
+            return coversMenuBarBand(window, displays: displays)
         }
+    }
+
+    /// Whether `window` reaches into the menu-bar area reserved on `display`. Used only to
+    /// override a stale `AXFullScreenButton` verdict: a plain zoomed/filled window sits exactly
+    /// at the top of `visibleFrame`, while a native full-screen window covers at least the
+    /// reserved band (1pt on notched built-in displays, 25pt on notchless external displays).
+    private static func coversMenuBarBand(_ window: WindowSnapshot, displays: [ScreenGeometry]) -> Bool {
+        let bounds = window.bounds
+        for display in displays {
+            let cg = display.cgFrame
+            guard cg.width > 0, cg.height > 0 else { continue }
+            guard bounds.width >= cg.width - 4,
+                  bounds.minX <= cg.minX + 2,
+                  bounds.maxX >= cg.maxX - 2 else { continue }
+            let topGap = bounds.minY - cg.minY
+            guard topGap >= -2 else { continue }
+            // Covers the physical top edge (notchless full screen).
+            if topGap <= 1 { return true }
+            // Intrudes above the menu-bar reservation (notched full screen, 39pt vs 40pt).
+            let menuBarReserved = max(0, display.frame.maxY - display.visibleFrame.maxY)
+            if menuBarReserved > 0.5, topGap < menuBarReserved - 0.5 { return true }
+        }
+        return false
     }
 
     private static func framesNear(_ a: CGRect, _ b: CGRect, tolerance: CGFloat) -> Bool {

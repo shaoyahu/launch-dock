@@ -305,7 +305,11 @@ final class FullscreenMonitor {
                 let verdicts = AccessibilityPermission.isTrusted()
                     ? Self.accessibilityVerdicts(for: regularPIDs)
                     : []
-                let verifiedWindows = FullscreenHeuristic.verifyingNativeFullscreen(windows: windows, verdicts: verdicts)
+                let verifiedWindows = FullscreenHeuristic.verifyingNativeFullscreen(
+                    windows: windows,
+                    verdicts: verdicts,
+                    displays: displays
+                )
                 found = FullscreenHeuristic.fullscreenDisplayUUIDs(
                     windows: verifiedWindows,
                     displays: displays,

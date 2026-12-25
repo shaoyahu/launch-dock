@@ -11,6 +11,9 @@ let package = Package(
         .executable(name: "LaunchDock", targets: ["LaunchDockApp"]),
         .executable(name: "LaunchDockTests", targets: ["LaunchDockTests"])
     ],
+    dependencies: [
+        .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.11.1")
+    ],
     targets: [
         .target(
             name: "LaunchDockCore",
@@ -24,7 +27,10 @@ let package = Package(
         ),
         .executableTarget(
             name: "LaunchDockApp",
-            dependencies: ["LaunchDockCore"],
+            dependencies: [
+                "LaunchDockCore",
+                .product(name: "Sparkle", package: "Sparkle")
+            ],
             path: "Sources/LaunchDockApp",
             linkerSettings: [
                 .linkedFramework("AppKit"),
@@ -34,7 +40,9 @@ let package = Package(
                 .linkedFramework("ServiceManagement"),
                 .linkedFramework("ColorSync"),
                 .linkedFramework("CoreServices"),
-                .linkedLibrary("sqlite3")
+                .linkedLibrary("sqlite3"),
+                // scripts/build_app.sh copies Sparkle.framework into Contents/Frameworks.
+                .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])
             ]
         ),
         .executableTarget(

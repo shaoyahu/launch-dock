@@ -132,6 +132,7 @@ final class DockInstance {
     private var triggerView: TriggerTrackingView!
     private var stripContainer: HoverTrackingContainer?
     private let magnify = StripMagnificationModel()
+    private let stripTapFeedback = StripTapFeedbackModel()
     private var magnificationHeadroom: CGFloat
 
     private var revealWork: DispatchWorkItem?
@@ -143,6 +144,10 @@ final class DockInstance {
     private var menuObservers: [NSObjectProtocol] = []
     private var stripInteractionActive = false
     private var menuTrackingActive = false
+    /// A trigger ordered in under a stationary pointer must not treat that stale hover as an
+    /// intentional edge entry (e.g. entering full screen while the pointer still rests at the
+    /// bottom strip): wait until the pointer leaves the trigger before revealing again.
+    private var edgeTriggerGate = EdgeTriggerGate()
     private var destroyed = false
 
     // Presence animation state for the SwiftUI content of the strip and expanded panel.
@@ -246,10 +251,16 @@ final class DockInstance {
         triggerView.wantsLayer = true
         triggerView.layer?.backgroundColor = NSColor(white: 0, alpha: 0.01).cgColor
         triggerView.onEnter = { [weak self] in
-            self?.dispatch(.edgeEntered, sourceEvent: "trigger_enter")
+            guard let self, self.edgeTriggerGate.allowsEntry else { return }
+            self.dispatch(.edgeEntered, sourceEvent: "trigger_enter")
         }
         triggerView.onExit = { [weak self] in
-            self?.dispatch(.edgeExited, sourceEvent: "trigger_exit")
+            guard let self else { return }
+            if self.edgeTriggerGate.isSuppressed {
+                self.edgeTriggerGate.pointerExited()
+                self.logger.log("trigger_reveal_rearmed", self.baseLogFields)
+            }
+            self.dispatch(.edgeExited, sourceEvent: "trigger_exit")
         }
         triggerPanel.contentView = triggerView
 
@@ -261,6 +272,7 @@ final class DockInstance {
             dockID: dockID,
             presentation: stripPresentation,
             magnify: magnify,
+            tapFeedback: stripTapFeedback,
             onLauncher: { [weak self] in self?.launcherClicked() },
             onAppTap: { [weak self] appID in self?.model.handleDockIconTap(appID) },
             onFolderTap: { [weak self] folderID in self?.folderClicked(folderID) },
@@ -315,7 +327,8 @@ final class DockInstance {
             displayUUID: displayUUID,
             dockID: dockID,
             presentation: stripPresentation,
-            magnify: magnify
+            magnify: magnify,
+            tapFeedback: stripTapFeedback
         )
         let overlayHosting = NSHostingView(rootView: overlayRoot)
         overlayHosting.frame = NSRect(origin: .zero, size: initialOverlayFrame.size)
@@ -428,6 +441,7 @@ final class DockInstance {
         logger.log("dock_ready", fields)
 
         if phase.isHidden {
+            edgeTriggerGate.triggerShown(pointerInside: pointerInsideTrigger())
             triggerPanel.setFrame(layout.triggerFrame, display: true)
             triggerPanel.orderFrontRegardless()
         } else {
@@ -586,6 +600,7 @@ final class DockInstance {
         destroyed = true
         magnify.onActiveChange = nil
         magnify.reset()
+        stripTapFeedback.reset()
         revealWork?.cancel()
         hideWork?.cancel()
         stripShowWork?.cancel()
@@ -648,10 +663,17 @@ final class DockInstance {
                 hideWork = nil
 
             case .showTrigger:
+                // If the pointer is already resting inside the newly shown trigger (e.g. the
+                // user clicked the bottom strip right before the app entered full screen), the
+                // tracking-area enter fired by ordering the panel in is stale, not a gesture.
+                if phase.isHidden {
+                    edgeTriggerGate.triggerShown(pointerInside: pointerInsideTrigger())
+                }
                 triggerPanel.setFrame(layout.triggerFrame, display: true)
                 triggerPanel.orderFrontRegardless()
 
             case .hideTrigger:
+                edgeTriggerGate.triggerHidden()
                 triggerPanel.orderOut(nil)
 
             case .showStrip:
@@ -670,6 +692,7 @@ final class DockInstance {
 
             case .hideStrip:
                 resetMagnification()
+                stripTapFeedback.reset()
                 hideHoverLabel()
                 let wasVisible = stripPanel.isVisible
                 dismissStripContent(wasVisible: wasVisible)
@@ -903,6 +926,10 @@ final class DockInstance {
             break
         }
         logger.log(sourceEvent, fields)
+    }
+
+    private func pointerInsideTrigger() -> Bool {
+        layout.triggerFrame.contains(NSEvent.mouseLocation)
     }
 
     private func pointerInsideEdgeTargets() -> Bool {

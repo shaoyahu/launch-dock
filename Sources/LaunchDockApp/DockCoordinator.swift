@@ -36,6 +36,7 @@ final class DockCoordinator {
         guard !started else { return }
         started = true
         model.onMinimizedWindowsChanged = { [weak self] in self?.refreshAll() }
+        model.onRunningAppsChanged = { [weak self] in self?.refreshAll() }
         nativePrefs = NativeDockPrefsReader.read()
         lastAccessibilityTrusted = AccessibilityPermission.isTrusted()
         nativeDockMonitor.update(
@@ -214,12 +215,14 @@ final class DockCoordinator {
                 seenEdges.insert(dock.edge)
                 let key = "\(displayUUID)|\(dock.id.uuidString)"
                 let mirroredWindowCount = dock.behavior.showMinimizedWindows ? model.minimizedWindows.count : 0
+                let transientAppCount = model.transientRunningApps(for: dock).count
                 let layout = DockLayoutCalculator.layout(
                     screen: screen,
                     dock: dock,
                     nativeFootprint: footprint,
                     nativeDockHidden: ignoresNativeDockBand,
-                    mirroredWindowCount: mirroredWindowCount
+                    mirroredWindowCount: mirroredWindowCount,
+                    transientAppCount: transientAppCount
                 )
                 // Reserving desktop space for other apps only applies on the desktop Space, and an
                 // auto-hiding LaunchDock should float over windows (like an auto-hidden native Dock)
@@ -235,7 +238,8 @@ final class DockCoordinator {
 
                 let magnificationHeadroom = DockMagnification.stageHeadroom(
                     for: dock,
-                    mirroredWindowCount: mirroredWindowCount
+                    mirroredWindowCount: mirroredWindowCount,
+                    transientAppCount: transientAppCount
                 )
                 if let existing = instances[key], existing.edge == dock.edge, existing.screen.uuid == screen.uuid {
                     existing.update(

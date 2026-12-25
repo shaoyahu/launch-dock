@@ -190,6 +190,7 @@ struct DockStripOverlayView: View {
     let dockID: UUID
     @ObservedObject var presentation: PanelPresentation
     @ObservedObject var magnify: StripMagnificationModel
+    let tapFeedback: StripTapFeedbackModel
 
     private var dock: DockConfig? {
         model.config.displays[displayUUID]?.docks.first(where: { $0.id == dockID })
@@ -204,17 +205,27 @@ struct DockStripOverlayView: View {
             // already complete (no blank frame while magnifying tiles are still being laid out).
             if let dock {
                 let entries = pinnedStripEntries(dock.pinned)
+                let transient = model.transientRunningApps(for: dock)
                 let mirrored = dock.behavior.showMinimizedWindows ? model.minimizedWindows : []
-                let showMirrorDivider = !entries.isEmpty && !mirrored.isEmpty
+                let showMirrorDivider = (!entries.isEmpty || !transient.isEmpty) && !mirrored.isEmpty
                 let layout = DockMagnification.layout(
                     for: dock,
                     mirroredWindowCount: mirrored.count,
+                    transientAppCount: transient.count,
                     pointer: magnify.pointerAlong
                 )
-                let metrics = DockStripCalculator.metrics(for: dock, mirroredWindowCount: mirrored.count)
+                let metrics = DockStripCalculator.metrics(
+                    for: dock,
+                    mirroredWindowCount: mirrored.count,
+                    transientAppCount: transient.count
+                )
                 let headroom = DockMagnification.stageHeadroom(
                     stripThickness: metrics.thickness,
-                    cells: DockMagnification.cells(for: dock, mirroredWindowCount: mirrored.count),
+                    cells: DockMagnification.cells(
+                        for: dock,
+                        mirroredWindowCount: mirrored.count,
+                        transientAppCount: transient.count
+                    ),
                     strength: dock.appearance.magnification
                 )
                 let pillSize = Self.pillSize(edge: dock.edge, thickness: metrics.thickness, stageSize: geometry.size)
@@ -223,6 +234,7 @@ struct DockStripOverlayView: View {
                     overlayRow(
                         dock: dock,
                         entries: entries,
+                        transient: transient,
                         mirrored: mirrored,
                         showMirrorDivider: showMirrorDivider,
                         layout: layout,
@@ -270,22 +282,28 @@ struct DockStripOverlayView: View {
     private func overlayRow(
         dock: DockConfig,
         entries: [PinnedStripEntry],
+        transient: [RunningAppSnapshot],
         mirrored: [MinimizedWindowEntry],
         showMirrorDivider: Bool,
         layout: DockMagnifyLayout,
         pillSize: CGSize
     ) -> some View {
         let spacing = CGFloat(dock.appearance.spacing)
-        let mirrorBaseIndex = entries.count + (showMirrorDivider ? 1 : 0)
+        let transientBaseIndex = entries.count
+        let dividerIndex = transientBaseIndex + transient.count
+        let mirrorBaseIndex = dividerIndex + (showMirrorDivider ? 1 : 0)
         if dock.edge.isVertical {
             VStack(spacing: spacing) {
                 ForEach(entries) { entry in
                     overlayPinnedCell(entry.item, index: entry.index, dock: dock, layout: layout)
                 }
+                ForEach(Array(transient.enumerated()), id: \.element.bundleID) { item in
+                    overlayTransientCell(item.element, index: transientBaseIndex + item.offset, dock: dock, layout: layout)
+                }
                 if showMirrorDivider {
                     overlayTransform(
                         StripSeparatorVisual(vertical: true),
-                        index: entries.count,
+                        index: dividerIndex,
                         layout: layout,
                         dock: dock
                     )
@@ -297,7 +315,9 @@ struct DockStripOverlayView: View {
                             entry: item.element,
                             iconSize: CGFloat(dock.appearance.iconSize),
                             showLabel: dock.appearance.showLabels,
-                            onTap: {}
+                            onTap: {},
+                            tapFeedback: tapFeedback,
+                            feedbackKey: "window-\(item.element.id)"
                         ),
                         index: mirrorBaseIndex + item.offset,
                         layout: layout,
@@ -313,10 +333,13 @@ struct DockStripOverlayView: View {
                 ForEach(entries) { entry in
                     overlayPinnedCell(entry.item, index: entry.index, dock: dock, layout: layout)
                 }
+                ForEach(Array(transient.enumerated()), id: \.element.bundleID) { item in
+                    overlayTransientCell(item.element, index: transientBaseIndex + item.offset, dock: dock, layout: layout)
+                }
                 if showMirrorDivider {
                     overlayTransform(
                         StripSeparatorVisual(vertical: false),
-                        index: entries.count,
+                        index: dividerIndex,
                         layout: layout,
                         dock: dock
                     )
@@ -328,7 +351,9 @@ struct DockStripOverlayView: View {
                             entry: item.element,
                             iconSize: CGFloat(dock.appearance.iconSize),
                             showLabel: dock.appearance.showLabels,
-                            onTap: {}
+                            onTap: {},
+                            tapFeedback: tapFeedback,
+                            feedbackKey: "window-\(item.element.id)"
                         ),
                         index: mirrorBaseIndex + item.offset,
                         layout: layout,
@@ -356,7 +381,30 @@ struct DockStripOverlayView: View {
                 onLauncher: {},
                 onAppTap: { _ in },
                 onFolderTap: { _ in },
-                onOpenTrash: {}
+                onOpenTrash: {},
+                tapFeedback: tapFeedback,
+                feedbackKey: "pin-\(index)"
+            ),
+            index: index,
+            layout: layout,
+            dock: dock
+        )
+    }
+
+    private func overlayTransientCell(
+        _ app: RunningAppSnapshot,
+        index: Int,
+        dock: DockConfig,
+        layout: DockMagnifyLayout
+    ) -> some View {
+        overlayTransform(
+            StripTransientAppContentView(
+                model: model,
+                app: app,
+                dock: dock,
+                onTap: {},
+                tapFeedback: tapFeedback,
+                feedbackKey: "run-\(app.bundleID)"
             ),
             index: index,
             layout: layout,

@@ -31,6 +31,28 @@ swiftc -swift-version 5 -O "$ROOT/scripts/ui_harness/KeyboardTool.swift" \
   -o "$HARNESS_BUILD/KeyboardTool" -framework CoreGraphics -framework Foundation
 KEYBOARD="$HARNESS_BUILD/KeyboardTool"
 
+# First pinned tile (the Launchpad button) on a left-edge strip. Transient running apps join
+# the strip, so its centre is no longer guaranteed to be the launcher.
+launcher_cg() {
+  python3 - "$LOG" "$DOCK_ID" "$H" <<'PY'
+import json, sys
+log, dock_id, H = sys.argv[1], sys.argv[2], float(sys.argv[3])
+strip = None
+for line in open(log):
+    try:
+        obj = json.loads(line)
+    except Exception:
+        continue
+    if obj.get("dock_id") == dock_id and obj.get("event") in ("dock_ready", "layout_updated") and obj.get("strip_frame_appkit"):
+        strip = obj["strip_frame_appkit"]
+if strip is None:
+    raise SystemExit("no strip frame in log")
+x, y, w, h = map(float, strip)
+# Left-edge VStack: launcher is first at the top; 12pt padding + 48pt icon / 2.
+print(int(round(x + w / 2)), int(round(H - (y + h) + 12 + 24)))
+PY
+}
+
 swiftc -swift-version 5 -O "$ROOT/scripts/ui_harness/AXPressTool.swift" \
   -o "$HARNESS_BUILD/AXPressTool" -framework AppKit -framework ApplicationServices -framework Foundation
 AXPRESS="$HARNESS_BUILD/AXPressTool"
@@ -103,7 +125,8 @@ sys.exit(0 if ok else 1)
 PY
 then
   BASE=$(wc -l < "$LOG" | tr -d ' ')
-  "$MOUSE" click "$((STRIP_X + STRIP_W / 2))" "$((H - (STRIP_Y + STRIP_H / 2)))" >> "$HLOG"
+  read -r DESKTOP_CLICK_X DESKTOP_CLICK_Y < <(launcher_cg)
+  "$MOUSE" click "$DESKTOP_CLICK_X" "$DESKTOP_CLICK_Y" >> "$HLOG"
   DESKTOP_PANEL_LINE=$(python3 "$WAIT" "$LOG" panel_expanded 5 "$BASE" "dock_id=$DOCK_ID")
   echo "desktop panel_expanded at line $DESKTOP_PANEL_LINE" | tee -a "$HLOG"
   python3 "$WAIT" "$LOG" panel_key_state 3 "$BASE" "dock_id=$DOCK_ID" >/dev/null
@@ -146,22 +169,8 @@ echo "strip_shown at line $STRIP_LINE" | tee -a "$HLOG"
 sleep 0.45
 screencapture -x "$ART/02_fullscreen_revealed_strip.png"
 
-# 5. Click the launcher button (centre of the strip as currently laid out; default dock pins only the launcher).
-read -r CLICK_X CLICK_Y < <(python3 - "$LOG" "$H" <<'PY'
-import json, sys
-H = float(sys.argv[2])
-frame = None
-for line in open(sys.argv[1]):
-    try:
-        obj = json.loads(line)
-    except Exception:
-        continue
-    if obj.get("event") in ("dock_ready", "layout_updated") and obj.get("strip_frame_appkit"):
-        frame = obj["strip_frame_appkit"]
-x, y, w, h = [float(v) for v in frame]
-print(int(round(x + w / 2)), int(round(H - (y + h / 2))))
-PY
-)
+# 5. Click the launcher button (first tile at the top; the strip also holds transient running apps).
+read -r CLICK_X CLICK_Y < <(launcher_cg)
 BASE=$(wc -l < "$LOG" | tr -d ' ')
 "$MOUSE" click "$CLICK_X" "$CLICK_Y" >> "$HLOG"
 PANEL_LINE=$(python3 "$WAIT" "$LOG" panel_expanded 4 "$BASE" "dock_id=$DOCK_ID")
