@@ -49,6 +49,10 @@ public struct DockStateMachine: Equatable, Sendable {
     private var fullscreen: Bool
     private var revealPending: Bool = false
 
+    /// Whether this dock currently follows full-screen Space semantics (edge-triggered quick
+    /// reveal instead of the desktop resting phase).
+    public var isFullscreen: Bool { fullscreen }
+
     public init(startsFullscreen: Bool, autoHide: Bool = false) {
         self.fullscreen = startsFullscreen
         self.autoHide = autoHide

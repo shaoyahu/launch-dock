@@ -1472,6 +1472,22 @@ struct DockEditorView: View {
                     unit: "pt",
                     tickCount: 9
                 )
+                DockSliderRow(
+                    title: L10n.t(.magnification),
+                    systemImage: "plus.magnifyingglass",
+                    value: Binding(
+                        get: { dock.appearance.magnification * 100 },
+                        set: { newValue in
+                            model.updateDock(displayUUID: displayUUID, dockID: dockID) {
+                                $0.appearance.magnification = DockAppearance.clampMagnification(newValue / 100)
+                            }
+                        }
+                    ),
+                    range: 0...100,
+                    step: 10,
+                    unit: "%",
+                    tickCount: 11
+                )
                 RowDivider()
                 appearanceSection(L10n.t(.panelSection), systemImage: "macwindow")
                 panelSizeSlider(dock)

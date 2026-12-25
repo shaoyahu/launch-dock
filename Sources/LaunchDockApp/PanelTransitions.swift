@@ -2,16 +2,27 @@ import SwiftUI
 import AppKit
 import LaunchDockCore
 
+enum PanelPresenceStyle: Equatable {
+    case standard
+    /// Full-screen Spaces: slide straight out of the edge with the native Dock's quick cadence.
+    case fullscreenFast
+}
+
 /// Presence flag shared between an AppKit-hosted panel and its SwiftUI content.
 /// The panel window keeps its final, hit-testable frame; only the content inside animates.
 final class PanelPresentation: ObservableObject {
     @Published var isShown = false
+    /// Selects the quick full-screen slide for this panel's show/hide transitions.
+    @Published var style: PanelPresenceStyle = .standard
 }
 
 /// Shared timing for the edge panels and their transient content.
 enum PanelMotion {
     static let stripShow = Animation.spring(response: 0.22, dampingFraction: 0.90)
     static let stripHide = Animation.easeIn(duration: 0.14)
+    /// Full-screen edge reveal: a flat, quick slide without the desktop spring/scale settle.
+    static let fullscreenStripShow = Animation.easeOut(duration: 0.12)
+    static let fullscreenStripHide = Animation.easeIn(duration: 0.08)
     static let panelShow = Animation.spring(response: 0.24, dampingFraction: 0.90)
     static let panelHide = Animation.easeIn(duration: 0.16)
     static let contentSwap = Animation.spring(response: 0.26, dampingFraction: 0.86)
@@ -35,13 +46,22 @@ enum PanelMotion {
     /// the initial value change into a no-op.
     static let showCommitDelay: TimeInterval = 0.02
 
+    /// Outward offset used as the starting position of a full-screen panel's quick slide.
+    static let fullscreenSlideDistance: CGFloat = 20
+
     /// Time allowed for the hide animation before AppKit orders the window out.
     static let stripHideDuration: TimeInterval = 0.16
+    static let fullscreenStripHideDuration: TimeInterval = 0.09
     static let panelHideDuration: TimeInterval = 0.18
     static let reducedMotionHideDuration: TimeInterval = 0.11
 
-    static func hideDuration(forPanel: Bool, reduceMotion: Bool) -> TimeInterval {
+    static func hideDuration(
+        forPanel: Bool,
+        reduceMotion: Bool,
+        style: PanelPresenceStyle = .standard
+    ) -> TimeInterval {
         if reduceMotion { return reducedMotionHideDuration }
+        if !forPanel && style == .fullscreenFast { return fullscreenStripHideDuration }
         return forPanel ? panelHideDuration : stripHideDuration
     }
 }
@@ -77,21 +97,27 @@ private struct PanelPresenceModifier: ViewModifier {
     let showAnimation: Animation
     let hideAnimation: Animation
 
+    private var fast: Bool { presentation.style == .fullscreenFast }
+
     func body(content: Content) -> some View {
-        content
+        let slide = fast ? PanelMotion.fullscreenSlideDistance : slideDistance
+        let scale = fast ? 1 : hiddenScale
+        let show = fast ? PanelMotion.fullscreenStripShow : showAnimation
+        let hide = fast ? PanelMotion.fullscreenStripHide : hideAnimation
+        return content
             .opacity(presentation.isShown ? 1 : 0)
             .scaleEffect(
-                presentation.isShown || reduceMotion ? 1 : hiddenScale,
+                presentation.isShown || reduceMotion ? 1 : scale,
                 anchor: edge.panelTransitionAnchor
             )
             .offset(
                 presentation.isShown || reduceMotion
                     ? .zero
-                    : edge.panelTransitionOffset(distance: slideDistance)
+                    : edge.panelTransitionOffset(distance: slide)
             )
             .allowsHitTesting(presentation.isShown)
             .animation(
-                reduceMotion ? PanelMotion.reducedMotionFade : (presentation.isShown ? showAnimation : hideAnimation),
+                reduceMotion ? PanelMotion.reducedMotionFade : (presentation.isShown ? show : hide),
                 value: presentation.isShown
             )
     }

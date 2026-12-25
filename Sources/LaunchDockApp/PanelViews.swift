@@ -637,13 +637,13 @@ struct StripDropDelegate: DropDelegate {
 /// Stable identity for a pinned strip cell so SwiftUI can animate the specific item being
 /// removed/reordered instead of every cell shifting identity by position. Duplicate legacy
 /// entries (or repeated spacers) get an occurrence suffix to keep ids unique.
-private struct PinnedStripEntry: Identifiable {
+struct PinnedStripEntry: Identifiable {
     let id: String
     let index: Int
     let item: PinnedItem
 }
 
-private func pinnedStripEntries(_ pinned: [PinnedItem]) -> [PinnedStripEntry] {
+func pinnedStripEntries(_ pinned: [PinnedItem]) -> [PinnedStripEntry] {
     var seen: [String: Int] = [:]
     return pinned.enumerated().map { index, item in
         let base: String
@@ -665,11 +665,140 @@ private func pinnedStripEntries(_ pinned: [PinnedItem]) -> [PinnedStripEntry] {
     }
 }
 
-struct DockStripView: View {
+// MARK: - Strip item visuals
+
+/// Separator hairline shared by the interactive strip, the drag grab slot and the magnification
+/// overlay so every layer lines up pixel for pixel.
+struct StripSeparatorVisual: View {
+    let vertical: Bool
+
+    var body: some View {
+        Group {
+            if vertical {
+                Capsule()
+                    .fill(Color.primary.opacity(0.20))
+                    .frame(width: DockStripCalculator.separatorCrossLength, height: DockStripCalculator.separatorLine)
+            } else {
+                Capsule()
+                    .fill(Color.primary.opacity(0.20))
+                    .frame(width: DockStripCalculator.separatorLine, height: DockStripCalculator.separatorCrossLength)
+            }
+        }
+        .frame(
+            width: vertical ? DockStripCalculator.separatorCrossLength : DockStripCalculator.separatorGrabLength,
+            height: vertical ? DockStripCalculator.separatorGrabLength : DockStripCalculator.separatorCrossLength
+        )
+        .contentShape(Rectangle())
+    }
+}
+
+func stripIndicatorAlignment(_ edge: Edge) -> Alignment {
+    switch edge {
+    case .left: return .trailing
+    case .right: return .leading
+    case .bottom: return .bottom
+    case .top: return .top
+    }
+}
+
+func stripIndicatorOffset(_ edge: Edge) -> CGSize {
+    switch edge {
+    case .left: return CGSize(width: 6, height: 0)
+    case .right: return CGSize(width: -6, height: 0)
+    case .bottom: return CGSize(width: 0, height: 6)
+    case .top: return CGSize(width: 0, height: -6)
+    }
+}
+
+/// Visual body of one pinned strip cell, shared by the interactive strip and the magnification
+/// overlay window so both render identical artwork at every scale.
+struct StripPinnedItemContentView: View {
+    let model: AppModel
+    let item: PinnedItem
+    let dock: DockConfig
+    let onLauncher: () -> Void
+    let onAppTap: (String) -> Void
+    let onFolderTap: (UUID) -> Void
+    let onOpenTrash: () -> Void
+
+    var body: some View {
+        switch item {
+        case .launcher:
+            LaunchpadGlyph(size: CGFloat(dock.appearance.iconSize))
+                .contentShape(Rectangle())
+                .dockTileTapFeedback(onLauncher)
+                .accessibilityLabel(L10n.t(.launchpad))
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { onLauncher() }
+                .help(L10n.t(.launchpad))
+        case .app(let appID):
+            let isRunning = dock.behavior.showRunningIndicators
+                && model.runningBundleIDs.contains(appID)
+                && model.config.library.apps[appID]?.isMissing != true
+            AppTileView(
+                model: model,
+                appID: appID,
+                iconSize: CGFloat(dock.appearance.iconSize),
+                showLabel: dock.appearance.showLabels,
+                showRunningIndicator: false,
+                showBadge: dock.behavior.showBadges,
+                onTap: { onAppTap(appID) }
+            )
+            .overlay(alignment: stripIndicatorAlignment(dock.edge)) {
+                if isRunning {
+                    Circle()
+                        .fill(Color.primary.opacity(0.85))
+                        .frame(width: 5, height: 5)
+                        .offset(x: stripIndicatorOffset(dock.edge).width, y: stripIndicatorOffset(dock.edge).height)
+                        .transition(.scale(scale: 0.4).combined(with: .opacity))
+                        .allowsHitTesting(false)
+                }
+            }
+            .animation(PanelMotion.indicator, value: isRunning)
+        case .folder(let folderID):
+            folderItem(folderID: folderID)
+        case .trash:
+            TrashTileView(
+                model: model,
+                iconSize: CGFloat(dock.appearance.iconSize),
+                showLabel: dock.appearance.showLabels,
+                onTap: onOpenTrash
+            )
+        case .separator:
+            StripSeparatorVisual(vertical: dock.edge.isVertical)
+        }
+    }
+
+    @ViewBuilder
+    private func folderItem(folderID: UUID) -> some View {
+        if let folder = model.config.library.folders[folderID] {
+            VStack(spacing: 4) {
+                FolderIconView(model: model, folderID: folderID, size: CGFloat(dock.appearance.iconSize))
+                if dock.appearance.showLabels {
+                    Text(folder.name)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.primary.opacity(0.82))
+                        .lineLimit(1)
+                        .frame(width: CGFloat(dock.appearance.iconSize) + 18)
+                }
+            }
+            .contentShape(Rectangle())
+            .dockTileTapFeedback { onFolderTap(folderID) }
+            .accessibilityLabel(folder.name)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { onFolderTap(folderID) }
+        }
+    }
+}
+
+// MARK: - Collapsed strip
+
+struct DockStripLiveContent: View {
     @ObservedObject var model: AppModel
     let displayUUID: String
     let dockID: UUID
-    let presentation: PanelPresentation
+    @ObservedObject var presentation: PanelPresentation
+    @ObservedObject var magnify: StripMagnificationModel
     let onLauncher: () -> Void
     let onAppTap: (String) -> Void
     let onFolderTap: (UUID) -> Void
@@ -685,8 +814,21 @@ struct DockStripView: View {
 
     private var edge: Edge { dock?.edge ?? .left }
 
-    private var stripShape: RoundedRectangle {
-        RoundedRectangle(cornerRadius: DockStripCalculator.cornerRadius, style: .continuous)
+    private var reduceMotion: Bool {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
+    private var magnifyEnabled: Bool {
+        (dock?.appearance.magnification ?? 0) > 0
+    }
+
+    private var contentOriginReader: some View {
+        GeometryReader { proxy in
+            Color.clear.preference(
+                key: StripContentOriginKey.self,
+                value: proxy.frame(in: .named(StripHoverModel.coordinateSpace)).origin
+            )
+        }
     }
 
     var body: some View {
@@ -695,18 +837,31 @@ struct DockStripView: View {
                 let entries = pinnedStripEntries(dock.pinned)
                 let mirrored = dock.behavior.showMinimizedWindows ? model.minimizedWindows : []
                 let showMirrorDivider = !entries.isEmpty && !mirrored.isEmpty
+                let layout = DockMagnification.layout(
+                    for: dock,
+                    mirroredWindowCount: mirrored.count,
+                    pointer: magnifyEnabled ? magnify.pointerAlong : nil
+                )
+                let hideVisuals = magnify.isActive
+                let mirrorBaseIndex = entries.count + (showMirrorDivider ? 1 : 0)
                 GeometryReader { geometry in
                     if dock.edge.isVertical {
                         ScrollView(.vertical, showsIndicators: false) {
                             VStack(spacing: CGFloat(dock.appearance.spacing)) {
                                 ForEach(entries) { entry in
-                                    pinnedCell(entry.item, index: entry.index, dock: dock)
+                                    pinnedCell(entry.item, index: entry.index, dock: dock, layout: layout, hideVisuals: hideVisuals)
                                 }
                                 if showMirrorDivider {
-                                    mirrorDivider(dock)
+                                    mirrorDivider(dock, index: entries.count, layout: layout, hideVisuals: hideVisuals)
                                 }
-                                ForEach(mirrored) { entry in
-                                    mirroredWindowCell(entry, dock: dock)
+                                ForEach(Array(mirrored.enumerated()), id: \.element.id) { item in
+                                    mirroredWindowCell(
+                                        item.element,
+                                        dock: dock,
+                                        index: mirrorBaseIndex + item.offset,
+                                        layout: layout,
+                                        hideVisuals: hideVisuals
+                                    )
                                 }
                             }
                             .padding(DockStripCalculator.padding)
@@ -717,19 +872,27 @@ struct DockStripView: View {
                             )
                             .animation(PanelMotion.stripLayout, value: dock.pinned)
                             .animation(PanelMotion.stripLayout, value: mirrored)
+                            .animation(magnify.animation, value: magnify.pointerAlong)
+                            .background(contentOriginReader)
                         }
                         .scrollBounceBehavior(.basedOnSize)
                     } else {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: CGFloat(dock.appearance.spacing)) {
                                 ForEach(entries) { entry in
-                                    pinnedCell(entry.item, index: entry.index, dock: dock)
+                                    pinnedCell(entry.item, index: entry.index, dock: dock, layout: layout, hideVisuals: hideVisuals)
                                 }
                                 if showMirrorDivider {
-                                    mirrorDivider(dock)
+                                    mirrorDivider(dock, index: entries.count, layout: layout, hideVisuals: hideVisuals)
                                 }
-                                ForEach(mirrored) { entry in
-                                    mirroredWindowCell(entry, dock: dock)
+                                ForEach(Array(mirrored.enumerated()), id: \.element.id) { item in
+                                    mirroredWindowCell(
+                                        item.element,
+                                        dock: dock,
+                                        index: mirrorBaseIndex + item.offset,
+                                        layout: layout,
+                                        hideVisuals: hideVisuals
+                                    )
                                 }
                             }
                             .padding(DockStripCalculator.padding)
@@ -740,6 +903,8 @@ struct DockStripView: View {
                             )
                             .animation(PanelMotion.stripLayout, value: dock.pinned)
                             .animation(PanelMotion.stripLayout, value: mirrored)
+                            .animation(magnify.animation, value: magnify.pointerAlong)
+                            .background(contentOriginReader)
                         }
                         .scrollBounceBehavior(.basedOnSize)
                     }
@@ -747,17 +912,24 @@ struct DockStripView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .coordinateSpace(name: StripHoverModel.coordinateSpace)
         .onPreferenceChange(StripCellFramesKey.self) { frames in
             hover.updateFrames(frames)
         }
-        .launchDockGlassSurface(in: stripShape)
-        .clipShape(stripShape)
-        .overlay(
-            stripShape
-                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
-                .allowsHitTesting(false)
-        )
+        .onPreferenceChange(StripContentOriginKey.self) { origin in
+            magnify.setContentOrigin(origin, vertical: edge.isVertical)
+        }
+        .onContinuousHover { phase in
+            switch phase {
+            case .active(let location):
+                guard magnifyEnabled, presentation.isShown, dragState.sourceIndex == nil else { return }
+                let rootAlong = edge.isVertical ? location.y : location.x
+                let origin = magnify.contentOrigin
+                let originAlong = edge.isVertical ? origin.y : origin.x
+                magnify.hover(rootAlong: rootAlong, originAlong: originAlong, reduceMotion: reduceMotion)
+            case .ended:
+                magnify.leave(reduceMotion: reduceMotion)
+            }
+        }
         .onDrop(
             of: [LaunchDockDragPayload.contentType],
             delegate: StripDropDelegate(
@@ -767,28 +939,42 @@ struct DockStripView: View {
             )
         )
         .onAppear {
-            dragState.onActiveChange = onStripInteraction
+            dragState.onActiveChange = { active in
+                if active { magnify.reset() }
+                onStripInteraction(active)
+            }
             hover.onChange = onHoverName
         }
         .onDisappear {
             dragState.end()
             hover.reset()
+            magnify.reset()
         }
-        .panelPresence(
-            presentation,
-            edge: edge,
-            slideDistance: 28,
-            hiddenScale: 0.96,
-            show: PanelMotion.stripShow,
-            hide: PanelMotion.stripHide
-        )
+        .onChange(of: dock) { _, _ in
+            magnify.reset()
+        }
+        .onChange(of: magnifyEnabled) { _, enabled in
+            if !enabled { magnify.reset() }
+        }
+        .onChange(of: presentation.isShown) { _, shown in
+            if !shown { magnify.reset() }
+        }
+        .onChange(of: model.minimizedWindows.count) { _, _ in
+            magnify.reset()
+        }
     }
 
     // MARK: Pinned cells
 
-    @ViewBuilder
-    private func pinnedCell(_ item: PinnedItem, index: Int, dock: DockConfig) -> some View {
+    private func pinnedCell(
+        _ item: PinnedItem,
+        index: Int,
+        dock: DockConfig,
+        layout: DockMagnifyLayout,
+        hideVisuals: Bool
+    ) -> some View {
         let cell = content(item, dock: dock)
+            .opacity(hideVisuals ? 0 : 1)
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(Color.accentColor.opacity(0.14))
@@ -801,7 +987,7 @@ struct DockStripView: View {
                     .allowsHitTesting(false)
             )
             .contentShape(Rectangle())
-        Group {
+        let interactive = Group {
             if item == .separator {
                 cell
                     .onDrag({
@@ -810,6 +996,23 @@ struct DockStripView: View {
                     }, preview: {
                         separatorDragPreview(dock)
                     })
+            } else if hideVisuals {
+                // While magnified the base cell's artwork is hidden (the overlay draws it), so
+                // give the drag a visible preview of the normal, unscaled tile.
+                cell.onDrag({
+                    dragState.begin(at: index)
+                    return PinnedDragType.makeProvider()
+                }, preview: {
+                    StripPinnedItemContentView(
+                        model: model,
+                        item: item,
+                        dock: dock,
+                        onLauncher: onLauncher,
+                        onAppTap: onAppTap,
+                        onFolderTap: onFolderTap,
+                        onOpenTrash: { model.openTrash() }
+                    )
+                })
             } else {
                 cell.onDrag {
                     dragState.begin(at: index)
@@ -857,6 +1060,25 @@ struct DockStripView: View {
                 hover.exit(key: hoverKey(index: index))
             }
         }
+        return magnifyTransform(interactive, index: index, layout: layout, dock: dock)
+    }
+
+    /// Applies the pointer magnification on top of a cell: anchored on the screen-edge side so
+    /// tiles grow away from their edge, then moved along the strip axis to the fisheye slot.
+    private func magnifyTransform<Content: View>(
+        _ view: Content,
+        index: Int,
+        layout: DockMagnifyLayout,
+        dock: DockConfig
+    ) -> some View {
+        let scale = layout.scale(at: index)
+        let offset = layout.offset(at: index)
+        return view
+            .scaleEffect(scale, anchor: dock.edge.magnificationScaleAnchor)
+            .offset(
+                x: dock.edge.isVertical ? 0 : offset,
+                y: dock.edge.isVertical ? offset : 0
+            )
     }
 
     private func hoverKey(index: Int) -> String { "pin-\(index)" }
@@ -947,39 +1169,49 @@ struct DockStripView: View {
 
     /// Decorative hairline separating pinned items from transient mirrored windows. Its extent
     /// matches the draggable separator's grab slot so the strip metrics stay in sync.
-    @ViewBuilder
-    private func mirrorDivider(_ dock: DockConfig) -> some View {
-        Group {
-            if dock.edge.isVertical {
-                Capsule()
-                    .fill(Color.primary.opacity(0.20))
-                    .frame(width: DockStripCalculator.separatorCrossLength, height: DockStripCalculator.separatorLine)
-                    .frame(height: DockStripCalculator.separatorGrabLength)
-            } else {
-                Capsule()
-                    .fill(Color.primary.opacity(0.20))
-                    .frame(width: DockStripCalculator.separatorLine, height: DockStripCalculator.separatorCrossLength)
-                    .frame(width: DockStripCalculator.separatorGrabLength)
-            }
-        }
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-        .transition(.opacity)
+    private func mirrorDivider(
+        _ dock: DockConfig,
+        index: Int,
+        layout: DockMagnifyLayout,
+        hideVisuals: Bool
+    ) -> some View {
+        magnifyTransform(
+            StripSeparatorVisual(vertical: dock.edge.isVertical)
+                .opacity(hideVisuals ? 0 : 1)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                .transition(.opacity),
+            index: index,
+            layout: layout,
+            dock: dock
+        )
     }
 
-    private func mirroredWindowCell(_ entry: MinimizedWindowEntry, dock: DockConfig) -> some View {
-        MinimizedWindowTileView(
-            model: model,
-            entry: entry,
-            iconSize: CGFloat(dock.appearance.iconSize),
-            showLabel: dock.appearance.showLabels,
-            onTap: { onMinimizedWindowTap(entry) }
-        )
-        .transition(
-            .asymmetric(
-                insertion: .scale(scale: 0.72).combined(with: .opacity),
-                removal: .scale(scale: 0.55).combined(with: .opacity)
+    private func mirroredWindowCell(
+        _ entry: MinimizedWindowEntry,
+        dock: DockConfig,
+        index: Int,
+        layout: DockMagnifyLayout,
+        hideVisuals: Bool
+    ) -> some View {
+        magnifyTransform(
+            MinimizedWindowTileView(
+                model: model,
+                entry: entry,
+                iconSize: CGFloat(dock.appearance.iconSize),
+                showLabel: dock.appearance.showLabels,
+                onTap: { onMinimizedWindowTap(entry) }
             )
+            .opacity(hideVisuals ? 0 : 1)
+            .transition(
+                .asymmetric(
+                    insertion: .scale(scale: 0.72).combined(with: .opacity),
+                    removal: .scale(scale: 0.55).combined(with: .opacity)
+                )
+            ),
+            index: index,
+            layout: layout,
+            dock: dock
         )
     }
 
@@ -1015,105 +1247,76 @@ struct DockStripView: View {
 
     @ViewBuilder
     private func content(_ item: PinnedItem, dock: DockConfig) -> some View {
-        switch item {
-        case .launcher:
-            LaunchpadGlyph(size: CGFloat(dock.appearance.iconSize))
-                .contentShape(Rectangle())
-                .dockTileTapFeedback(onLauncher)
-                .accessibilityLabel(L10n.t(.launchpad))
-                .accessibilityAddTraits(.isButton)
-                .accessibilityAction { onLauncher() }
-                .help(L10n.t(.launchpad))
-        case .app(let appID):
-            let isRunning = dock.behavior.showRunningIndicators
-                && model.runningBundleIDs.contains(appID)
-                && model.config.library.apps[appID]?.isMissing != true
-            AppTileView(
+        StripPinnedItemContentView(
+            model: model,
+            item: item,
+            dock: dock,
+            onLauncher: onLauncher,
+            onAppTap: onAppTap,
+            onFolderTap: onFolderTap,
+            onOpenTrash: { model.openTrash() }
+        )
+    }
+}
+
+/// Interactive collapsed strip hosted at the pill's base frame. The pill itself stays clipped to
+/// its rounded shape; pointer magnification draws oversized cells in a separate click-through
+/// overlay window (owned by `DockInstance`), so tiles can grow past the pill without making the
+/// strip window swallow clicks outside it.
+struct DockStripView: View {
+    @ObservedObject var model: AppModel
+    let displayUUID: String
+    let dockID: UUID
+    let presentation: PanelPresentation
+    let magnify: StripMagnificationModel
+    let onLauncher: () -> Void
+    let onAppTap: (String) -> Void
+    let onFolderTap: (UUID) -> Void
+    let onMinimizedWindowTap: (MinimizedWindowEntry) -> Void
+    let onStripInteraction: (Bool) -> Void
+    let onHoverName: (StripHoverInfo?) -> Void
+
+    private var edge: Edge {
+        model.config.displays[displayUUID]?.docks.first(where: { $0.id == dockID })?.edge ?? .left
+    }
+
+    private var stripShape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: DockStripCalculator.cornerRadius, style: .continuous)
+    }
+
+    var body: some View {
+        ZStack {
+            DockStripLiveContent(
                 model: model,
-                appID: appID,
-                iconSize: CGFloat(dock.appearance.iconSize),
-                showLabel: dock.appearance.showLabels,
-                showRunningIndicator: false,
-                showBadge: dock.behavior.showBadges,
-                onTap: { onAppTap(appID) }
+                displayUUID: displayUUID,
+                dockID: dockID,
+                presentation: presentation,
+                magnify: magnify,
+                onLauncher: onLauncher,
+                onAppTap: onAppTap,
+                onFolderTap: onFolderTap,
+                onMinimizedWindowTap: onMinimizedWindowTap,
+                onStripInteraction: onStripInteraction,
+                onHoverName: onHoverName
             )
-            .overlay(alignment: dockIndicatorAlignment(dock.edge)) {
-                if isRunning {
-                    Circle()
-                        .fill(Color.primary.opacity(0.85))
-                        .frame(width: 5, height: 5)
-                        .offset(x: dockIndicatorOffset(dock.edge).width, y: dockIndicatorOffset(dock.edge).height)
-                        .transition(.scale(scale: 0.4).combined(with: .opacity))
-                        .allowsHitTesting(false)
-                }
-            }
-            .animation(PanelMotion.indicator, value: isRunning)
-        case .folder(let folderID):
-            folderItem(folderID: folderID, dock: dock)
-        case .trash:
-            TrashTileView(
-                model: model,
-                iconSize: CGFloat(dock.appearance.iconSize),
-                showLabel: dock.appearance.showLabels,
-                onTap: { model.openTrash() }
-            )
-        case .separator:
-            Group {
-                if dock.edge.isVertical {
-                    Capsule()
-                        .fill(Color.primary.opacity(0.20))
-                        .frame(width: DockStripCalculator.separatorCrossLength, height: DockStripCalculator.separatorLine)
-                } else {
-                    Capsule()
-                        .fill(Color.primary.opacity(0.20))
-                        .frame(width: DockStripCalculator.separatorLine, height: DockStripCalculator.separatorCrossLength)
-                }
-            }
-            .frame(
-                width: dock.edge.isVertical ? DockStripCalculator.separatorCrossLength : DockStripCalculator.separatorGrabLength,
-                height: dock.edge.isVertical ? DockStripCalculator.separatorGrabLength : DockStripCalculator.separatorCrossLength
-            )
-            .contentShape(Rectangle())
         }
-    }
-
-    private func dockIndicatorAlignment(_ edge: Edge) -> Alignment {
-        switch edge {
-        case .left: return .trailing
-        case .right: return .leading
-        case .bottom: return .bottom
-        case .top: return .top
-        }
-    }
-
-    private func dockIndicatorOffset(_ edge: Edge) -> CGSize {
-        switch edge {
-        case .left: return CGSize(width: 6, height: 0)
-        case .right: return CGSize(width: -6, height: 0)
-        case .bottom: return CGSize(width: 0, height: 6)
-        case .top: return CGSize(width: 0, height: -6)
-        }
-    }
-
-    @ViewBuilder
-    private func folderItem(folderID: UUID, dock: DockConfig) -> some View {
-        if let folder = model.config.library.folders[folderID] {
-            VStack(spacing: 4) {
-                FolderIconView(model: model, folderID: folderID, size: CGFloat(dock.appearance.iconSize))
-                if dock.appearance.showLabels {
-                    Text(folder.name)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.primary.opacity(0.82))
-                        .lineLimit(1)
-                        .frame(width: CGFloat(dock.appearance.iconSize) + 18)
-                }
-            }
-            .contentShape(Rectangle())
-            .dockTileTapFeedback { onFolderTap(folderID) }
-            .accessibilityLabel(folder.name)
-            .accessibilityAddTraits(.isButton)
-            .accessibilityAction { onFolderTap(folderID) }
-        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .coordinateSpace(name: StripHoverModel.coordinateSpace)
+        .launchDockGlassSurface(in: stripShape)
+        .clipShape(stripShape)
+        .overlay(
+            stripShape
+                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
+                .allowsHitTesting(false)
+        )
+        .panelPresence(
+            presentation,
+            edge: edge,
+            slideDistance: 28,
+            hiddenScale: 0.96,
+            show: PanelMotion.stripShow,
+            hide: PanelMotion.stripHide
+        )
     }
 }
 

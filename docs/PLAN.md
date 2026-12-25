@@ -256,8 +256,8 @@ stateDiagram-v2
     [*] --> desktopPinned
     desktopPinned --> fullscreenHidden: 该屏检测到全屏
     fullscreenHidden --> desktopPinned: 全屏结束
-    fullscreenHidden --> revealed: 指针进入触发条（延时 80ms）
-    revealed --> fullscreenHidden: 指针离开触发条与收起条（延时 450ms）
+    fullscreenHidden --> revealed: 指针进入触发条（全屏快速节奏：无延迟；桌面自动隐藏仍 80ms）
+    revealed --> fullscreenHidden: 指针离开触发条与收起条（全屏快速节奏：延时 120ms；桌面自动隐藏仍 450ms）
     desktopPinned --> expanded: 点击"启动台"入口 / 热键
     revealed --> expanded: 点击"启动台"入口 / 热键
     expanded --> desktopPinned: Esc / 点击外部 / 启动应用 / 切 Space（桌面态）

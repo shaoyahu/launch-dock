@@ -1783,6 +1783,70 @@ let tests: [(String, () throws -> Void)] = [
         try equal(expanded.handle(.hotkeyPressed), [.cancelReveal, .cancelHide, .hidePanel, .hideStrip, .showTrigger], "hotkey toggles expanded closed")
     }),
 
+    ("stateMachine.fullscreenUsesQuickMotionPolicyWhileDesktopKeepsConfiguredCadence", {
+        // Policy: full-screen Spaces ignore the configured desktop delays.
+        try equal(DockMotionPolicy.revealDelay(fullscreen: true, configured: 0.08), 0, "full-screen reveal starts immediately")
+        try equal(DockMotionPolicy.hideDelay(fullscreen: true, configured: 0.45), 0.12, "full-screen hide uses the quick delay")
+        try equal(DockMotionPolicy.revealDelay(fullscreen: false, configured: 0.08), 0.08, "desktop reveal keeps configured delay")
+        try equal(DockMotionPolicy.hideDelay(fullscreen: false, configured: 0.45), 0.45, "desktop hide keeps configured delay")
+        try equal(DockMotionPolicy.revealDelay(fullscreen: false, configured: -1), 0, "negative configured delays clamp to zero")
+
+        // A full-screen dock feeds the policy delays into the state machine.
+        var fullscreen = DockStateMachine(startsFullscreen: true)
+        try equal(fullscreen.isFullscreen, true)
+        try equal(
+            fullscreen.handle(.edgeEntered, configuredRevealDelay: 0.08, configuredHideDelay: 0.45),
+            [.scheduleReveal(0)],
+            "full-screen edge reveal has no delay"
+        )
+        try equal(fullscreen.handle(.revealTimeout), [.cancelReveal, .showStrip])
+        try equal(
+            fullscreen.handle(.edgeExited, configuredRevealDelay: 0.08, configuredHideDelay: 0.45),
+            [.scheduleHide(0.12)],
+            "full-screen hide uses the quick delay"
+        )
+        try equal(fullscreen.handle(.hideTimeout(pointerInside: false)), [.cancelHide, .hideStrip])
+        try equal(fullscreen.phase, .fullscreenHidden)
+
+        // Desktop auto-hide keeps the previous cadence.
+        var desktop = DockStateMachine(startsFullscreen: false, autoHide: true)
+        try equal(desktop.isFullscreen, false)
+        try equal(
+            desktop.handle(.edgeEntered, configuredRevealDelay: 0.08, configuredHideDelay: 0.45),
+            [.scheduleReveal(0.08)]
+        )
+        try equal(desktop.handle(.revealTimeout), [.cancelReveal, .showStrip])
+        try equal(
+            desktop.handle(.stripExited, configuredRevealDelay: 0.08, configuredHideDelay: 0.45),
+            [.scheduleHide(0.45)]
+        )
+
+        // Entering full screen switches to the quick cadence; leaving restores the configured delays.
+        var switching = DockStateMachine(startsFullscreen: false)
+        _ = switching.handle(.fullscreenChanged(true))
+        try equal(switching.isFullscreen, true)
+        try equal(
+            switching.handle(.edgeEntered, configuredRevealDelay: 0.08, configuredHideDelay: 0.45),
+            [.scheduleReveal(0)],
+            "full-screen state selected after transition uses quick reveal"
+        )
+        _ = switching.handle(.fullscreenChanged(false))
+        try equal(switching.isFullscreen, false)
+        try equal(
+            switching.handle(.edgeEntered, configuredRevealDelay: 0.08, configuredHideDelay: 0.45),
+            [],
+            "desktop pinned dock ignores edge hover after leaving full screen"
+        )
+        var autoDesktop = DockStateMachine(startsFullscreen: true, autoHide: true)
+        _ = autoDesktop.handle(.fullscreenChanged(false))
+        try equal(autoDesktop.isFullscreen, false)
+        try equal(
+            autoDesktop.handle(.edgeEntered, configuredRevealDelay: 0.08, configuredHideDelay: 0.45),
+            [.scheduleReveal(0.08)],
+            "leaving full screen restores the configured reveal delay"
+        )
+    }),
+
     // MARK: Fullscreen heuristic
 
     ("fullscreenHeuristic.matchesBuiltInFullscreenAndRejectsMaximized", {
@@ -3798,6 +3862,266 @@ let tests: [(String, () throws -> Void)] = [
         let corrupt = "{\"id\":\"\(emojiFolderID.uuidString)\",\"name\":\"Corrupt\",\"appIDs\":[\"b\"],\"icon\":\"oops\"}"
         let corruptFolder = try decoder.decode(AppFolder.self, from: Data(corrupt.utf8))
         try check(corruptFolder.icon == nil, "malformed icon payload does not fail folder decode")
+    }),
+
+    // MARK: Collapsed-strip magnification
+
+    ("config.magnificationDefaultsOffClampsAndPersistsPerDock", {
+        try equal(DockAppearance().magnification, 0, "new docks start with magnification off")
+        try equal(DockAppearance.defaultMagnification, 0)
+        try equal(DockAppearance.clampMagnification(-0.5), 0)
+        try equal(DockAppearance.clampMagnification(2.5), 1)
+        try equal(DockAppearance.clampMagnification(0.55), 0.55)
+        try equal(DockAppearance.clampMagnification(.nan), 0)
+
+        let legacy = "{\"iconSize\": 48, \"spacing\": 10}"
+        let decodedLegacy = try JSONDecoder().decode(DockAppearance.self, from: Data(legacy.utf8))
+        try equal(decodedLegacy.magnification, 0, "legacy appearance without magnification stays off")
+
+        let clamped = DockAppearance(magnification: 99)
+        try equal(clamped.magnification, 1)
+
+        let custom = DockAppearance(iconSize: 52, spacing: 14, magnification: 0.6, showLabels: true)
+        let roundTrip = try JSONDecoder().decode(DockAppearance.self, from: try JSONEncoder().encode(custom))
+        try equal(roundTrip, custom, "magnification round-trips through JSON")
+
+        var doc = ConfigDocument()
+        doc.displays["d"] = DisplayProfile(displayUUID: "d", docks: [
+            DockConfig(edge: .left, appearance: DockAppearance(magnification: 0.8)),
+            DockConfig(edge: .right, appearance: DockAppearance(magnification: 0))
+        ])
+        let normalized = ConfigValidator.normalized(doc)
+        let reloaded = try JSONDecoder().decode(ConfigDocument.self, from: try JSONEncoder().encode(normalized))
+        try equal(reloaded.displays["d"]?.docks.map(\.appearance.magnification), [0.8, 0], "magnification is stored per dock")
+    }),
+
+    ("magnification.falloffAndStrengthProfile", {
+        try equal(DockMagnification.clampStrength(-1), 0)
+        try equal(DockMagnification.clampStrength(2), 1)
+        try equal(DockMagnification.clampStrength(.nan), 0)
+        try equal(DockMagnification.maxScale(for: 0), 1)
+        try check(abs(DockMagnification.maxScale(for: 1) - 1.65) < 0.0001, "full strength peaks at 1.65x")
+        try check(abs(DockMagnification.maxScale(for: 0.5) - 1.325) < 0.0001, "half strength peaks at 1.325x")
+
+        let radius: CGFloat = 160
+        try check(abs(DockMagnification.falloff(distance: 0, radius: radius) - 1) < 0.0001, "peak at pointer")
+        try check(abs(DockMagnification.falloff(distance: radius / 2, radius: radius) - 0.5) < 0.0001, "half at radius midpoint")
+        try equal(DockMagnification.falloff(distance: radius, radius: radius), 0, "zero at influence edge")
+        try equal(DockMagnification.falloff(distance: radius * 2, radius: radius), 0, "zero beyond influence")
+        try check(abs(DockMagnification.falloff(distance: -radius / 2, radius: radius) - 0.5) < 0.0001, "symmetric falloff")
+        let quarter = DockMagnification.falloff(distance: radius / 4, radius: radius)
+        let threeQuarter = DockMagnification.falloff(distance: radius * 0.75, radius: radius)
+        try check(quarter > 0.5 && threeQuarter > 0 && threeQuarter < 0.5, "monotonic bell")
+        try check(DockMagnification.influenceRadius(iconSize: 64, spacing: 10) > DockMagnification.influenceRadius(iconSize: 48, spacing: 10), "larger icons pull in more neighbours")
+    }),
+
+    ("magnification.identityWhenOffMissingOrOutOfRange", {
+        let cells = Array(repeating: DockMagnifyCell(along: 48, cross: 48), count: 5)
+        let baseSpan: CGFloat = 5 * 48 + 4 * 10 // 280
+        let off = DockMagnification.layout(cells: cells, spacing: 10, iconSize: 48, strength: 0, pointer: 120)
+        try equal(off.scales, Array(repeating: 1, count: 5), "strength 0 is identity")
+        try equal(off.offsets, Array(repeating: 0, count: 5))
+        try equal(off.totalSpan, baseSpan)
+        try equal(off.spacing, 10)
+        try equal(off.amplitude, 0)
+
+        let idle = DockMagnification.layout(cells: cells, spacing: 10, iconSize: 48, strength: 1, pointer: nil)
+        try equal(idle.scales, Array(repeating: 1, count: 5), "no pointer is identity")
+        try equal(idle.offsets, Array(repeating: 0, count: 5))
+        try equal(idle.peakScale, 1.65)
+
+        let away = DockMagnification.layout(cells: cells, spacing: 10, iconSize: 48, strength: 1, pointer: -1000)
+        try equal(away.scales, Array(repeating: 1, count: 5), "pointer far away is identity")
+        try equal(away.offsets, Array(repeating: 0, count: 5))
+
+        let empty = DockMagnification.layout(cells: [], spacing: 10, iconSize: 48, strength: 1, pointer: 0)
+        try check(empty.scales.isEmpty && empty.offsets.isEmpty, "empty strip stays empty")
+    }),
+
+    ("magnification.separatorsStayFixedWhileTilesTaper", {
+        let cells = [
+            DockMagnifyCell(along: 48, cross: 48),
+            DockMagnifyCell(along: 16, cross: 32, scales: false),
+            DockMagnifyCell(along: 48, cross: 48)
+        ]
+        // Base layout: cell starts 12, 70, 96; centers 36, 78, 120 (content length = 48+10+16+10+48+24 = 156).
+        let layout = DockMagnification.layout(cells: cells, spacing: 10, iconSize: 48, strength: 1, pointer: 78)
+        try equal(layout.scale(at: 1), 1, "separator never magnifies")
+        try check(layout.scale(at: 0) > 1 && layout.scale(at: 2) > 1, "neighbouring tiles enlarge")
+        try check(abs(layout.scale(at: 0) - layout.scale(at: 2)) < 0.0001, "symmetric around separator")
+        // Tiles grow outward into the gaps/padding while the divider under the cursor stays put.
+        let leftTileLeftEdge = 36 + layout.offset(at: 0) - 48 * layout.scale(at: 0) / 2
+        let rightTileRightEdge = 120 + layout.offset(at: 2) + 48 * layout.scale(at: 2) / 2
+        try check(leftTileLeftEdge < 12 - 0.1, "left tile grows outward away from the separator")
+        try check(rightTileRightEdge > 144 + 0.1, "right tile grows outward away from the separator")
+        let separatorCenter = 78 + layout.offset(at: 1)
+        try check(abs(separatorCenter - 78) < 0.01, "mapped pointer stays under the cursor")
+    }),
+
+    ("magnification.pointerCenteredItemKeepsCursorAndNeighboursTaper", {
+        let cells = Array(repeating: DockMagnifyCell(along: 48, cross: 48), count: 9)
+        let pointer: CGFloat = 268 // center of index 4: 12 + 4 * (48 + 10) + 24
+        let layout = DockMagnification.layout(cells: cells, spacing: 10, iconSize: 48, strength: 1, pointer: pointer)
+
+        try check(abs(layout.scale(at: 4) - 1.65) < 0.0001, "pointer item reaches full peak")
+        try check(abs(layout.amplitude - 1) < 0.0001, "nine items have enough gap budget for full strength")
+        try check(layout.scale(at: 3) > layout.scale(at: 2) && layout.scale(at: 2) > 1, "neighbours taper outwards")
+        try check(abs(layout.scale(at: 3) - layout.scale(at: 5)) < 0.0001, "symmetric scales")
+        try check(abs(layout.scale(at: 2) - layout.scale(at: 6)) < 0.0001, "symmetric distant scales")
+        try equal(layout.scale(at: 0), 1)
+        try equal(layout.scale(at: 1), 1)
+        try equal(layout.scale(at: 7), 1)
+        try equal(layout.scale(at: 8), 1)
+
+        let centersBefore = (0..<9).map { 12 + CGFloat($0) * 58 + 24 }
+        let centersAfter = (0..<9).map { centersBefore[$0] + layout.offset(at: $0) }
+        try check(abs(centersAfter[4] - pointer) < 0.01, "hovered center stays under the pointer")
+        try check(abs(layout.offset(at: 3) + layout.offset(at: 5)) < 0.01, "neighbours spread symmetrically")
+        try check(layout.offset(at: 3) < 0 && layout.offset(at: 5) > 0, "left neighbour shifts left, right shifts right")
+        try check(layout.spacing < 10 && layout.spacing >= 0, "gaps shrink before overflowing")
+        let availableSpan: CGFloat = (9 * 48 + 8 * 10) + 16
+        try check(layout.totalSpan <= availableSpan + 0.01, "row stays inside the strip")
+        for index in 0..<8 {
+            let left = centersAfter[index] + 48 * layout.scale(at: index) / 2
+            let right = centersAfter[index + 1] - 48 * layout.scale(at: index + 1) / 2
+            try check(right - left >= -0.01, "scaled tiles never overlap")
+            try check(centersAfter[index] < centersAfter[index + 1], "visual order preserved")
+        }
+    }),
+
+    ("magnification.edgeItemsPinToPillBounds", {
+        let cells = Array(repeating: DockMagnifyCell(along: 48, cross: 48), count: 9)
+        let leftPointer: CGFloat = 36 // center of index 0
+        let layout = DockMagnification.layout(cells: cells, spacing: 10, iconSize: 48, strength: 1, pointer: leftPointer)
+        try check(abs(layout.scale(at: 0) - 1.65) < 0.0001, "edge item still reaches full peak")
+        try check(layout.scale(at: 1) > layout.scale(at: 2) && layout.scale(at: 2) > 1, "falloff tapers from the edge item")
+        try equal(layout.scale(at: 3), 1, "cells beyond the influence radius stay untouched")
+        let firstLeftEdge = 36 + layout.offset(at: 0) - 48 * layout.scale(at: 0) / 2
+        try check(abs(firstLeftEdge - DockMagnification.minEndInset) < 0.01, "row clamps to the leading inset")
+        let lastCenter = 12 + 8 * 58 + 24 + layout.offset(at: 8)
+        let lastRightEdge = lastCenter + 48 * layout.scale(at: 8) / 2
+        let contentLength: CGFloat = 9 * 48 + 8 * 10 + 24
+        try check(lastRightEdge <= contentLength - DockMagnification.minEndInset + 0.01, "row stays inside trailing edge")
+
+        let rightPointer: CGFloat = 36 + 8 * 58
+        let mirrored = DockMagnification.layout(cells: cells, spacing: 10, iconSize: 48, strength: 1, pointer: rightPointer)
+        try check(abs(mirrored.scale(at: 8) - 1.65) < 0.0001, "last item peaks symmetrically")
+        let mirroredLastRightEdge = (36 + 8 * 58) + mirrored.offset(at: 8) + 48 * mirrored.scale(at: 8) / 2
+        try check(abs(mirroredLastRightEdge - (contentLength - DockMagnification.minEndInset)) < 0.01, "trailing edge clamps symmetrically")
+    }),
+
+    ("magnification.attenuatesWhenGapsAndPaddingAreExhausted", {
+        let four = Array(repeating: DockMagnifyCell(along: 48, cross: 48), count: 4)
+        let layout = DockMagnification.layout(cells: four, spacing: 0, iconSize: 48, strength: 1, pointer: 84)
+        try check(layout.amplitude > 0 && layout.amplitude < 1, "tight spacing attenuates the scale curve")
+        try check(layout.scale(at: 1) > 1 && layout.scale(at: 1) < 1.65, "hovered item still grows, capped by available room")
+        try equal(layout.spacing, 0, "no negative gaps")
+        try check(abs(layout.totalSpan - (4 * 48 + 16)) < 0.01, "row fills the spare padding")
+
+        // A single-icon dock is a common case (fresh dock with just Launchpad): it must still
+        // magnify using the padding on both ends instead of looking disabled.
+        let single = [DockMagnifyCell(along: 48, cross: 48)]
+        let one = DockMagnification.layout(cells: single, spacing: 10, iconSize: 48, strength: 1, pointer: 36)
+        try check(one.scale(at: 0) > 1.3, "single item magnifies using end padding")
+        try check(one.scale(at: 0) < 1.65, "single item cannot exceed the pill length")
+        try check(abs(one.offset(at: 0)) < 0.01, "single item stays centered")
+        try check(abs(one.totalSpan - (48 + 16)) < 0.01, "single item fills available span")
+
+        // Tight docks keep the hovered item at full strength by narrowing the influence radius
+        // (fewer neighbours grow) instead of flattening the whole curve.
+        let five = Array(repeating: DockMagnifyCell(along: 48, cross: 48), count: 5)
+        // Base centers 36, 94, 152, 210, 268; budget = 4 gaps * 10 + 16 padding = 56.
+        let tight = DockMagnification.layout(cells: five, spacing: 10, iconSize: 48, strength: 1, pointer: 152)
+        try check(abs(tight.scale(at: 2) - 1.65) < 0.0001, "hovered item keeps full 1.65x when budget allows")
+        try check(tight.scale(at: 1) > 1 && tight.scale(at: 1) < 1.448, "neighbours taper below the wide-radius scale")
+        try check(abs(tight.scale(at: 1) - tight.scale(at: 3)) < 0.0001, "symmetric narrowed neighbours")
+        try equal(tight.scale(at: 0), 1, "far neighbours are dropped first")
+        try equal(tight.scale(at: 4), 1, "far neighbours are dropped first on both sides")
+        try equal(tight.amplitude, 1, "full curve amplitude kept while radius can absorb the fit")
+        try check(tight.totalSpan <= 5 * 48 + 4 * 10 + 16 + 0.01, "row still fits the strip")
+        try check(tight.spacing < 1, "narrowed fit consumes the gap budget")
+
+        // Zero spacing with several items still gives a recognisable 1.33x on the hovered tile.
+        let fourAtZero = Array(repeating: DockMagnifyCell(along: 48, cross: 48), count: 4)
+        let zero = DockMagnification.layout(cells: fourAtZero, spacing: 0, iconSize: 48, strength: 1, pointer: 84)
+        try check(zero.scale(at: 1) > 1.3, "zero-spacing dock still magnifies the hovered item clearly")
+        try equal(zero.scale(at: 0), 1, "neighbours stay put when no room is available")
+        try equal(zero.scale(at: 2), 1, "neighbours stay put when no room is available")
+        try check(abs(zero.offset(at: 1)) < 0.01, "hovered item stays centered under the pointer")
+    }),
+
+    ("magnification.stageHeadroomAndFrameGrowAwayFromEdge", {
+        let cells = Array(repeating: DockMagnifyCell(along: 48, cross: 48), count: 5)
+        try equal(DockMagnification.stageHeadroom(stripThickness: 76, cells: cells, strength: 0), 0, "magnification off needs no stage")
+        try equal(DockMagnification.stageHeadroom(stripThickness: 76, cells: cells, strength: 1), 20, "48pt tile at 1.65x overflows a 76pt pill by 17.2pt")
+        // A requested strip height taller than the magnified tile needs no extra room.
+        try equal(DockMagnification.stageHeadroom(stripThickness: 160, cells: cells, strength: 1), 0, "tall strip already contains the zoom")
+
+        let labeledCells = [DockMagnifyCell(along: 88, cross: 69)]
+        try equal(DockMagnification.stageHeadroom(stripThickness: 97, cells: labeledCells, strength: 1), 33, "labels included in tile scale")
+        let verticalLabeled = [DockMagnifyCell(along: 69, cross: 88)]
+        try equal(DockMagnification.stageHeadroom(stripThickness: 116, cells: verticalLabeled, strength: 1), 46, "vertical labelled tile needs more headroom")
+        let fixedOnly = [DockMagnifyCell(along: 16, cross: 32, scales: false)]
+        try equal(DockMagnification.stageHeadroom(stripThickness: 64, cells: fixedOnly, strength: 1), 0, "fixed separators never need headroom")
+
+        let strip = CGRect(x: 100, y: 50, width: 300, height: 76)
+        try equal(DockMagnification.stageFrame(stripFrame: strip, edge: .bottom, headroom: 20), CGRect(x: 100, y: 50, width: 300, height: 96), "bottom grows upward")
+        try equal(DockMagnification.stageFrame(stripFrame: strip, edge: .top, headroom: 20), CGRect(x: 100, y: 30, width: 300, height: 96), "top grows downward")
+        try equal(DockMagnification.stageFrame(stripFrame: strip, edge: .left, headroom: 20), CGRect(x: 100, y: 50, width: 320, height: 76), "left grows rightward")
+        try equal(DockMagnification.stageFrame(stripFrame: strip, edge: .right, headroom: 20), CGRect(x: 80, y: 50, width: 320, height: 76), "right grows leftward")
+        try equal(DockMagnification.stageFrame(stripFrame: strip, edge: .bottom, headroom: 0), strip)
+        try equal(DockMagnification.stageFrame(stripFrame: strip, edge: .top, headroom: -5), strip, "negative headroom ignored")
+
+        let bottomDock = DockConfig(edge: .bottom, pinned: [.launcher] + (0..<4).map { .app("a.\($0)") }, appearance: DockAppearance(magnification: 1))
+        try equal(DockMagnification.stageHeadroom(for: bottomDock), 20)
+        let offDock = DockConfig(edge: .bottom, pinned: bottomDock.pinned, appearance: DockAppearance(magnification: 0))
+        try equal(DockMagnification.stageHeadroom(for: offDock), 0)
+    }),
+
+    ("magnification.segmentsSharedWithMetricsAndMirroredWindows", {
+        let folderID = UUID()
+        let pins: [PinnedItem] = [.launcher, .app("a"), .separator, .folder(folderID), .trash]
+        for edge in Edge.allCases {
+            for labels in [false, true] {
+                for mirrors in [0, 1, 2] {
+                    let segments = DockStripCalculator.segments(edge: edge, iconSize: 48, showLabels: labels, pinned: pins, mirroredWindowCount: mirrors)
+                    let metrics = DockStripCalculator.metrics(edge: edge, iconSize: 48, spacing: 10, showLabels: labels, pinned: pins, mirroredWindowCount: mirrors)
+                    let span = segments.reduce(CGFloat(0)) { $0 + $1.along } + 10 * CGFloat(max(0, segments.count - 1)) + 2 * DockStripCalculator.padding
+                    try equal(span, metrics.length, "segments reproduce strip length (edge \(edge) labels \(labels) mirrors \(mirrors))")
+                    let expectedSegments = pins.count + (mirrors > 0 ? 1 : 0) + mirrors
+                    try equal(segments.count, expectedSegments, "one cell per rendered item")
+                    for (offset, segment) in segments.enumerated() {
+                        if offset < pins.count, pins[offset] == .separator {
+                            try equal(segment.magnifies, false, "pinned separator is fixed")
+                        }
+                    }
+                    let dock = DockConfig(edge: edge, pinned: pins, appearance: DockAppearance(iconSize: 48, spacing: 10, magnification: 1, showLabels: labels))
+                    let cells = DockMagnification.cells(for: dock, mirroredWindowCount: mirrors)
+                    try equal(cells.count, segments.count)
+                    let layout = DockMagnification.layout(for: dock, mirroredWindowCount: mirrors, pointer: 40)
+                    let explicit = DockMagnification.layout(cells: cells, spacing: 10, iconSize: 48, strength: 1, pointer: 40)
+                    try equal(layout, explicit, "dock convenience layout matches explicit cells")
+                    try check(layout.scale(at: 0) > 1, "tile under the pointer magnifies")
+                }
+            }
+        }
+
+        // Mirrored windows join the layout after the fixed divider and scale like folder-like tiles.
+        let dock = DockConfig(
+            edge: .bottom,
+            pinned: [.launcher, .app("a")],
+            appearance: DockAppearance(iconSize: 48, spacing: 10, magnification: 1, showLabels: false),
+            behavior: DockBehavior(showMinimizedWindows: true)
+        )
+        let cells = DockMagnification.cells(for: dock, mirroredWindowCount: 1)
+        try equal(cells.count, 4, "two pins + divider + one mirrored window")
+        try equal(cells[2].scales, false, "mirror divider stays fixed")
+        try equal(cells[3].scales, true, "mirrored window tile magnifies")
+        let layout = DockMagnification.layout(for: dock, mirroredWindowCount: 1, pointer: 12 + 58 + 24)
+        try equal(layout.scale(at: 2), 1, "divider does not scale")
+        try check(layout.scale(at: 3) > 1, "mirrored tile scales alongside pinned tiles")
+        let layoutMirroredCount = DockMagnification.layout(for: dock, mirroredWindowCount: 0, pointer: 12 + 58 + 24).scales.count
+        try equal(layoutMirroredCount, 2, "layout follows mirrored window count")
     })
 ]
 

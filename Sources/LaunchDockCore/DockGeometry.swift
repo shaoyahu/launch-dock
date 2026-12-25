@@ -284,6 +284,20 @@ public struct DockStripMetrics: Equatable, Sendable {
     }
 }
 
+/// One collapsed-strip cell footprint along and across the dock axis.
+public struct DockStripSegment: Equatable, Sendable {
+    public var along: CGFloat
+    public var cross: CGFloat
+    /// Separators and mirror dividers stay fixed; tiles scale under pointer magnification.
+    public var magnifies: Bool
+
+    public init(along: CGFloat, cross: CGFloat, magnifies: Bool = true) {
+        self.along = along
+        self.cross = cross
+        self.magnifies = magnifies
+    }
+}
+
 public enum DockStripCalculator {
     /// Padding between strip content and the pill edge (matches `DockStripView`'s `.padding`).
     public static let padding: CGFloat = 12
@@ -327,53 +341,56 @@ public enum DockStripCalculator {
     ///
     /// `stripHeight` is the requested outer thickness of the collapsed strip. Content that needs
     /// more room (larger icons or labels) still grows the strip; 0 keeps the content-sized default.
-    public static func metrics(
+    /// Cell footprints in strip order (pinned items, optional mirror divider, mirrored windows).
+    /// Shared by metrics, rendering and pointer magnification so layout stays in lockstep.
+    public static func segments(
         edge: Edge,
         iconSize: CGFloat,
-        spacing: CGFloat,
         showLabels: Bool,
         pinned: [PinnedItem],
-        mirroredWindowCount: Int = 0,
-        stripHeight: CGFloat = 0
-    ) -> DockStripMetrics {
+        mirroredWindowCount: Int = 0
+    ) -> [DockStripSegment] {
         let icon = max(0, iconSize)
         let vertical = edge.isVertical
-        var segments: [(along: CGFloat, cross: CGFloat)] = []
+        var segments: [DockStripSegment] = []
         segments.reserveCapacity(pinned.count + max(0, mirroredWindowCount) + 1)
 
         for item in pinned {
-            let along: CGFloat
-            let cross: CGFloat
             switch item {
             case .launcher:
-                along = icon
-                cross = icon
+                segments.append(DockStripSegment(along: icon, cross: icon))
             case .separator:
                 // A hairline centered in a 16pt grab area along the dock's axis, 32pt across it.
-                along = separatorGrabLength
-                cross = separatorCrossLength
+                segments.append(DockStripSegment(along: separatorGrabLength, cross: separatorCrossLength, magnifies: false))
             case .app, .trash:
                 let labelLength = appLabelGap + appLabelHeight
                 let labelCross = max(icon, appLabelMinWidth)
                 if vertical {
-                    along = icon + (showLabels ? labelLength : 0)
-                    cross = showLabels ? labelCross : icon
+                    segments.append(DockStripSegment(
+                        along: icon + (showLabels ? labelLength : 0),
+                        cross: showLabels ? labelCross : icon
+                    ))
                 } else {
-                    along = showLabels ? labelCross : icon
-                    cross = icon + (showLabels ? labelLength : 0)
+                    segments.append(DockStripSegment(
+                        along: showLabels ? labelCross : icon,
+                        cross: icon + (showLabels ? labelLength : 0)
+                    ))
                 }
             case .folder:
                 let labelLength = folderLabelGap + folderLabelHeight
                 let labelCross = icon + folderLabelExtraWidth
                 if vertical {
-                    along = icon + (showLabels ? labelLength : 0)
-                    cross = showLabels ? labelCross : icon
+                    segments.append(DockStripSegment(
+                        along: icon + (showLabels ? labelLength : 0),
+                        cross: showLabels ? labelCross : icon
+                    ))
                 } else {
-                    along = showLabels ? labelCross : icon
-                    cross = icon + (showLabels ? labelLength : 0)
+                    segments.append(DockStripSegment(
+                        along: showLabels ? labelCross : icon,
+                        cross: icon + (showLabels ? labelLength : 0)
+                    ))
                 }
             }
-            segments.append((along, cross))
         }
 
         let mirrorCount = max(0, mirroredWindowCount)
@@ -381,7 +398,7 @@ public enum DockStripCalculator {
             if !pinned.isEmpty {
                 // Decorative hairline (same extent as the draggable separator's grab slot)
                 // separating pinned items from transient mirrored windows.
-                segments.append((separatorGrabLength, separatorCrossLength))
+                segments.append(DockStripSegment(along: separatorGrabLength, cross: separatorCrossLength, magnifies: false))
             }
             let labelLength = folderLabelGap + folderLabelHeight
             let labelCross = icon + folderLabelExtraWidth
@@ -395,9 +412,39 @@ public enum DockStripCalculator {
                 cross = icon + (showLabels ? labelLength : 0)
             }
             for _ in 0..<mirrorCount {
-                segments.append((along, cross))
+                segments.append(DockStripSegment(along: along, cross: cross))
             }
         }
+        return segments
+    }
+
+    public static func segments(for dock: DockConfig, mirroredWindowCount: Int = 0) -> [DockStripSegment] {
+        segments(
+            edge: dock.edge,
+            iconSize: CGFloat(dock.appearance.iconSize),
+            showLabels: dock.appearance.showLabels,
+            pinned: dock.pinned,
+            mirroredWindowCount: mirroredWindowCount
+        )
+    }
+
+    public static func metrics(
+        edge: Edge,
+        iconSize: CGFloat,
+        spacing: CGFloat,
+        showLabels: Bool,
+        pinned: [PinnedItem],
+        mirroredWindowCount: Int = 0,
+        stripHeight: CGFloat = 0
+    ) -> DockStripMetrics {
+        let icon = max(0, iconSize)
+        let segments = segments(
+            edge: edge,
+            iconSize: iconSize,
+            showLabels: showLabels,
+            pinned: pinned,
+            mirroredWindowCount: mirroredWindowCount
+        )
 
         let contentLength = segments.reduce(0) { $0 + $1.along }
         let maxCross = segments.map(\.cross).max() ?? 0

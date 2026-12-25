@@ -206,8 +206,16 @@ final class DockCoordinator {
                 let fullscreen = effectiveFullscreen(for: displayUUID, dock: dock)
                 desiredKeys.insert(key)
 
+                let magnificationHeadroom = DockMagnification.stageHeadroom(
+                    for: dock,
+                    mirroredWindowCount: mirroredWindowCount
+                )
                 if let existing = instances[key], existing.edge == dock.edge, existing.screen.uuid == screen.uuid {
-                    existing.update(layout: layout, behavior: dock.behavior)
+                    existing.update(
+                        layout: layout,
+                        behavior: dock.behavior,
+                        magnificationHeadroom: magnificationHeadroom
+                    )
                     existing.setFullscreen(fullscreen)
                 } else {
                     if let existing = instances[key] {
@@ -223,6 +231,7 @@ final class DockCoordinator {
                         screen: screen,
                         layout: layout,
                         behavior: dock.behavior,
+                        magnificationHeadroom: magnificationHeadroom,
                         startsFullscreen: fullscreen,
                         coordinator: self
                     )

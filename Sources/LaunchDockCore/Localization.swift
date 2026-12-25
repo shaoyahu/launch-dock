@@ -200,6 +200,7 @@ public enum L10nKey: String, CaseIterable, Sendable {
     case stripHeight
     case iconSize
     case iconSpacing
+    case magnification
     case panelSection
     case panelWidth
     case panelHeight
@@ -510,6 +511,7 @@ public enum L10n {
         .stripHeight: ("Height", "高度"),
         .iconSize: ("Icon Size", "图标大小"),
         .iconSpacing: ("Icon Spacing", "图标间距"),
+        .magnification: ("Magnification", "放大"),
         .panelSection: ("Launchpad Panel", "启动台面板"),
         .panelWidth: ("Panel Width", "面板宽度"),
         .panelHeight: ("Panel Height", "面板高度"),

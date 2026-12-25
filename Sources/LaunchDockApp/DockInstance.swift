@@ -112,10 +112,13 @@ final class DockInstance {
 
     private var triggerPanel: DockHostPanel!
     private var stripPanel: DockHostPanel!
+    private var magnifyOverlayPanel: DockHostPanel!
     private var expandedPanel: DockHostPanel!
     private var hoverLabelPanel: HoverLabelPanel!
     private var triggerView: TriggerTrackingView!
     private var stripContainer: HoverTrackingContainer?
+    private let magnify = StripMagnificationModel()
+    private var magnificationHeadroom: CGFloat
 
     private var revealWork: DispatchWorkItem?
     private var hideWork: DispatchWorkItem?
@@ -156,6 +159,7 @@ final class DockInstance {
         screen: ScreenGeometry,
         layout: DockLayout,
         behavior: DockBehavior,
+        magnificationHeadroom: CGFloat,
         startsFullscreen: Bool,
         coordinator: DockCoordinator
     ) {
@@ -167,6 +171,7 @@ final class DockInstance {
         self.screen = screen
         self.layout = layout
         self.behavior = behavior
+        self.magnificationHeadroom = max(0, magnificationHeadroom)
         self.coordinator = coordinator
         self.stateMachine = DockStateMachine(startsFullscreen: startsFullscreen, autoHide: behavior.autoHide)
         self.phase = stateMachine.phase
@@ -214,7 +219,8 @@ final class DockInstance {
         let statusBar = Int(NSWindow.Level.statusBar.rawValue)
         let triggerLevel = NSWindow.Level(rawValue: statusBar + 1)
         let stripLevel = NSWindow.Level(rawValue: statusBar + 2)
-        let panelLevel = NSWindow.Level(rawValue: statusBar + 3)
+        let overlayLevel = NSWindow.Level(rawValue: statusBar + 3)
+        let panelLevel = NSWindow.Level(rawValue: statusBar + 4)
 
         // Trigger (4pt invisible strip at the physical screen edge)
         triggerPanel = DockHostPanel(frame: layout.triggerFrame, level: triggerLevel, label: "LaunchDockTrigger", allowsKey: false)
@@ -237,6 +243,7 @@ final class DockInstance {
             displayUUID: displayUUID,
             dockID: dockID,
             presentation: stripPresentation,
+            magnify: magnify,
             onLauncher: { [weak self] in self?.launcherClicked() },
             onAppTap: { [weak self] appID in self?.model.handleDockIconTap(appID) },
             onFolderTap: { [weak self] folderID in self?.folderClicked(folderID) },
@@ -275,8 +282,76 @@ final class DockInstance {
         panelHosting.layer?.backgroundColor = NSColor.clear.cgColor
         expandedPanel.contentView = panelHosting
 
+        // Pointer-magnification overlay: a click-through stage window above the strip but below
+        // the expanded panel. It hosts the oversized tiles so they can extend past the pill.
+        let initialOverlayFrame = stageFrame()
+        magnifyOverlayPanel = DockHostPanel(
+            frame: initialOverlayFrame,
+            level: overlayLevel,
+            label: "LaunchDockMagnifyOverlay",
+            allowsKey: false
+        )
+        magnifyOverlayPanel.ignoresMouseEvents = true
+        let overlayRoot = DockStripOverlayView(
+            model: model,
+            displayUUID: displayUUID,
+            dockID: dockID,
+            presentation: stripPresentation,
+            magnify: magnify
+        )
+        let overlayHosting = NSHostingView(rootView: overlayRoot)
+        overlayHosting.frame = NSRect(origin: .zero, size: initialOverlayFrame.size)
+        overlayHosting.autoresizingMask = [.width, .height]
+        overlayHosting.wantsLayer = true
+        overlayHosting.layer?.backgroundColor = NSColor.clear.cgColor
+        overlayHosting.layer?.isOpaque = false
+        magnifyOverlayPanel.contentView = overlayHosting
+        magnifyOverlayPanel.orderOut(nil)
+
         // Hover name bubble (system-Dock style tooltip) above every other dock surface.
         hoverLabelPanel = HoverLabelPanel(level: NSWindow.Level(rawValue: panelLevel.rawValue + 1))
+
+        magnify.onActiveChange = { [weak self] active in
+            self?.handleMagnifyActive(active)
+        }
+    }
+
+    private func stageFrame() -> CGRect {
+        DockMagnification.stageFrame(stripFrame: layout.stripFrame, edge: edge, headroom: magnificationHeadroom)
+    }
+
+    /// Shows or hides the click-through magnification overlay. Expansion only applies to the
+    /// overlay window; the interactive strip panel stays at the pill's base frame so it never
+    /// intercepts clicks outside the pill.
+    private func handleMagnifyActive(_ active: Bool) {
+        guard !destroyed, let magnifyOverlayPanel else { return }
+        if active {
+            guard phase != .expanded, stripPanel.isVisible else {
+                magnify.reset()
+                return
+            }
+            let frame = stageFrame()
+            magnifyOverlayPanel.setFrame(frame, display: true)
+            magnifyOverlayPanel.orderFrontRegardless()
+            logger.log("magnify_overlay_shown", baseLogFields.merging([
+                "state": phase.rawValue,
+                "overlay_frame_appkit": rectArray(frame),
+                "magnify_headroom": Double(magnificationHeadroom)
+            ]) { _, new in new })
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.magnify.isActive else { return }
+                self.magnifyOverlayPanel?.orderOut(nil)
+                self.logger.log("magnify_overlay_hidden", self.baseLogFields.merging([
+                    "state": self.phase.rawValue
+                ]) { _, new in new })
+            }
+        }
+    }
+
+    private func resetMagnification() {
+        magnify.reset()
+        magnifyOverlayPanel?.orderOut(nil)
     }
 
     /// Shows, moves, or hides the hovered strip icon's name bubble. The anchor arrives in the
@@ -324,8 +399,10 @@ final class DockInstance {
             "panel_border_levels": [
                 "trigger": Int(triggerPanel.level.rawValue),
                 "strip": Int(stripPanel.level.rawValue),
+                "magnify_overlay": Int(magnifyOverlayPanel.level.rawValue),
                 "panel": Int(expandedPanel.level.rawValue)
             ],
+            "magnify_headroom": Double(magnificationHeadroom),
             "server_ax_trusted_for_prototype": AccessibilityPermission.isTrusted(),
             "frontmost": frontmostAppInfo()
         ]) { _, new in new }
@@ -343,13 +420,16 @@ final class DockInstance {
 
     // MARK: Public coordinator hooks
 
-    func update(layout newLayout: DockLayout, behavior newBehavior: DockBehavior) {
+    func update(layout newLayout: DockLayout, behavior newBehavior: DockBehavior, magnificationHeadroom newHeadroom: CGFloat) {
         guard !destroyed else { return }
         let layoutChanged = newLayout != layout
+        let headroom = max(0, newHeadroom)
+        let headroomChanged = headroom != magnificationHeadroom
         let oldStripFrame = layout.stripFrame
         let autoHideChanged = newBehavior.autoHide != behavior.autoHide
         layout = newLayout
         behavior = newBehavior
+        magnificationHeadroom = headroom
         if layoutChanged {
             hideHoverLabel()
             triggerPanel.setFrame(newLayout.triggerFrame, display: true)
@@ -362,8 +442,16 @@ final class DockInstance {
                 "panel_frame_appkit": rectArray(newLayout.panelFrame),
                 "work_frame_appkit": rectArray(newLayout.workFrame),
                 "edge_offset": Double(newLayout.edgeOffset),
-                "reserved_native_thickness": Double(newLayout.reservedNativeThickness)
+                "reserved_native_thickness": Double(newLayout.reservedNativeThickness),
+                "magnify_headroom": Double(magnificationHeadroom)
             ]) { _, new in new })
+        }
+        if (layoutChanged || headroomChanged) && magnify.isActive {
+            if magnificationHeadroom <= 0 {
+                resetMagnification()
+            } else {
+                magnifyOverlayPanel?.setFrame(stageFrame(), display: true)
+            }
         }
         if autoHideChanged {
             let oldPhase = phase
@@ -410,7 +498,11 @@ final class DockInstance {
     func dispatch(_ event: DockEvent, sourceEvent: String? = nil) {
         guard !destroyed else { return }
         let oldPhase = phase
-        let effects = stateMachine.handle(event, revealDelay: behavior.revealDelay, hideDelay: behavior.hideDelay)
+        let effects = stateMachine.handle(
+            event,
+            configuredRevealDelay: behavior.revealDelay,
+            configuredHideDelay: behavior.hideDelay
+        )
         phase = stateMachine.phase
         if let sourceEvent {
             logInput(sourceEvent, event: event, oldPhase: oldPhase)
@@ -428,6 +520,8 @@ final class DockInstance {
     func destroy() {
         guard !destroyed else { return }
         destroyed = true
+        magnify.onActiveChange = nil
+        magnify.reset()
         revealWork?.cancel()
         hideWork?.cancel()
         stripShowWork?.cancel()
@@ -445,6 +539,7 @@ final class DockInstance {
         menuObservers.removeAll()
         triggerPanel.orderOut(nil)
         stripPanel.orderOut(nil)
+        magnifyOverlayPanel?.orderOut(nil)
         expandedPanel.orderOut(nil)
         hoverLabelPanel?.orderOut(nil)
         logger.log("dock_destroyed", baseLogFields.merging(["state": phase.rawValue]) { _, new in new })
@@ -496,6 +591,7 @@ final class DockInstance {
                 triggerPanel.orderOut(nil)
 
             case .showStrip:
+                magnifyOverlayPanel?.orderOut(nil)
                 stripPanel.setFrame(layout.stripFrame, display: true)
                 stripPanel.orderFrontRegardless()
                 presentStripContent()
@@ -509,11 +605,13 @@ final class DockInstance {
                 ]) { _, new in new })
 
             case .hideStrip:
+                resetMagnification()
                 hideHoverLabel()
                 let wasVisible = stripPanel.isVisible
                 dismissStripContent(wasVisible: wasVisible)
 
             case .showPanel(let focusSearch):
+                resetMagnification()
                 hideHoverLabel()
                 expandedPanel.setFrame(layout.panelFrame, display: true)
                 expandedPanel.orderFrontRegardless()
@@ -558,6 +656,7 @@ final class DockInstance {
         stripHideWork?.cancel()
         stripHideWork = nil
         guard !stripPresentation.isShown else { return }
+        setStripPresenceStyle(stateMachine.isFullscreen ? .fullscreenFast : .standard)
         stripShowWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.destroyed, self.stripPanel.isVisible else { return }
@@ -574,6 +673,10 @@ final class DockInstance {
         stripShowWork = nil
         stripHideWork?.cancel()
         stripHideWork = nil
+        // Entering full screen flips the state machine before effects apply, so a desktop-revealed
+        // strip retracts with the quick full-screen slide instead of the slower desktop fade.
+        let style: PanelPresenceStyle = stateMachine.isFullscreen ? .fullscreenFast : .standard
+        setStripPresenceStyle(style)
         stripPresentation.isShown = false
         guard wasVisible else {
             stripPanel.orderOut(nil)
@@ -593,8 +696,13 @@ final class DockInstance {
             ]) { _, new in new })
         }
         stripHideWork = work
-        let delay = PanelMotion.hideDuration(forPanel: false, reduceMotion: reduceMotion)
+        let delay = PanelMotion.hideDuration(forPanel: false, reduceMotion: reduceMotion, style: style)
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func setStripPresenceStyle(_ style: PanelPresenceStyle) {
+        guard stripPresentation.style != style else { return }
+        stripPresentation.style = style
     }
 
     private func presentPanelContent() {

@@ -207,6 +207,7 @@ public enum PinnedReorder {
 public struct DockAppearance: Codable, Equatable, Sendable {
     public static let defaultIconSize: Double = 48
     public static let defaultSpacing: Double = 10
+    public static let defaultMagnification: Double = 0
     public static let defaultStripHeight: Double = 76
     public static let defaultPanelWidth: Double = 580
     public static let defaultPanelHeight: Double = 440
@@ -217,6 +218,9 @@ public struct DockAppearance: Codable, Equatable, Sendable {
     public var iconSize: Double
     /// Spacing between collapsed-strip items in points, clamped to 0...32.
     public var spacing: Double
+    /// Pointer magnification strength for the collapsed strip (0 = off, 1 = largest).
+    /// Each dock stores its own value, matching the system Dock's per-Dock magnification feel.
+    public var magnification: Double
     public var showLabels: Bool
     /// Distance between the dock content and the screen edge (0...40pt).
     /// When a native Dock shares the edge, this is added on top of
@@ -237,6 +241,7 @@ public struct DockAppearance: Codable, Equatable, Sendable {
     public init(
         iconSize: Double = DockAppearance.defaultIconSize,
         spacing: Double = DockAppearance.defaultSpacing,
+        magnification: Double = DockAppearance.defaultMagnification,
         showLabels: Bool = false,
         edgeMargin: Double = 0,
         stripHeight: Double = DockAppearance.defaultStripHeight,
@@ -247,6 +252,7 @@ public struct DockAppearance: Codable, Equatable, Sendable {
     ) {
         self.iconSize = Self.clampIcon(iconSize)
         self.spacing = Self.clampSpacing(spacing)
+        self.magnification = Self.clampMagnification(magnification)
         self.showLabels = showLabels
         self.edgeMargin = Self.clampMargin(edgeMargin)
         self.stripHeight = Self.clampStripHeight(stripHeight)
@@ -257,7 +263,7 @@ public struct DockAppearance: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case iconSize, spacing, showLabels, edgeMargin
+        case iconSize, spacing, magnification, showLabels, edgeMargin
         case stripHeight, panelWidth, panelHeight, panelIconSize, panelSpacing
     }
 
@@ -266,6 +272,7 @@ public struct DockAppearance: Codable, Equatable, Sendable {
         self.init(
             iconSize: try c.decodeIfPresent(Double.self, forKey: .iconSize) ?? Self.defaultIconSize,
             spacing: try c.decodeIfPresent(Double.self, forKey: .spacing) ?? Self.defaultSpacing,
+            magnification: try c.decodeIfPresent(Double.self, forKey: .magnification) ?? Self.defaultMagnification,
             showLabels: try c.decodeIfPresent(Bool.self, forKey: .showLabels) ?? false,
             edgeMargin: try c.decodeIfPresent(Double.self, forKey: .edgeMargin) ?? 0,
             stripHeight: try c.decodeIfPresent(Double.self, forKey: .stripHeight) ?? Self.defaultStripHeight,
@@ -278,6 +285,10 @@ public struct DockAppearance: Codable, Equatable, Sendable {
 
     public static func clampIcon(_ value: Double) -> Double { min(max(value, 28), 96) }
     public static func clampSpacing(_ value: Double) -> Double { min(max(value, 0), 32) }
+    public static func clampMagnification(_ value: Double) -> Double {
+        guard value.isFinite else { return defaultMagnification }
+        return min(max(value, 0), 1)
+    }
     public static func clampMargin(_ value: Double) -> Double { min(max(value, 0), 40) }
     public static func clampStripHeight(_ value: Double) -> Double { min(max(value, 64), 160) }
     public static func clampPanelWidth(_ value: Double) -> Double { min(max(value, 280), 900) }
