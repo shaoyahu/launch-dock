@@ -23,6 +23,7 @@ final class DockCoordinator {
         self.nativeDockMonitor = NativeDockMonitor(screensProvider: { [weak model] in model?.displays ?? [] })
         self.windowAvoidance = WindowAvoidanceService(logger: logger)
         self.fullscreenMonitor.onChange = { [weak self] set in self?.handleFullscreenChange(set) }
+        self.fullscreenMonitor.onSpaceSettled = { [weak self] in self?.handleSpaceSettled() }
         self.nativeDockMonitor.onChange = { [weak self] in
             // Async so monitor updates triggered from refreshAll never re-enter it synchronously.
             DispatchQueue.main.async {
@@ -138,15 +139,40 @@ final class DockCoordinator {
         refreshAll()
     }
 
+    /// Docks that stay visible over full-screen Spaces (`alwaysPinned`, or `auto` with this
+    /// dock's `hideInFullscreen` off) keep spanning every Space. The other docks are bound to
+    /// the active Space so a desktop strip never rides along into a full-screen Space while the
+    /// switch is in flight; their `orderFrontRegardless()` calls move them where they belong.
+    private func spansAllSpaces(dock: DockConfig?) -> Bool {
+        switch model.config.settings.fullscreenMode {
+        case .alwaysPinned:
+            return true
+        case .edgeOnly:
+            return false
+        case .auto:
+            return !(dock?.behavior.hideInFullscreen ?? true)
+        }
+    }
+
     private func effectiveFullscreen(for displayUUID: String, dock: DockConfig?) -> Bool {
+        guard !spansAllSpaces(dock: dock) else { return false }
         switch model.config.settings.fullscreenMode {
         case .alwaysPinned:
             return false
         case .edgeOnly:
             return true
         case .auto:
-            guard fullscreenUUIDs.contains(displayUUID) else { return false }
-            return dock?.behavior.hideInFullscreen ?? true
+            return fullscreenUUIDs.contains(displayUUID)
+        }
+    }
+
+    /// Runs after a Space-change scan settles (including desktop-to-desktop switches where the
+    /// full-screen set did not change): collapse transient surfaces and move resting visible
+    /// panels onto the newly active Space.
+    private func handleSpaceSettled() {
+        guard started else { return }
+        for instance in instances.values {
+            instance.spaceDidSettle()
         }
     }
 
@@ -204,6 +230,7 @@ final class DockCoordinator {
                     )
                 }
                 let fullscreen = effectiveFullscreen(for: displayUUID, dock: dock)
+                let spansAll = spansAllSpaces(dock: dock)
                 desiredKeys.insert(key)
 
                 let magnificationHeadroom = DockMagnification.stageHeadroom(
@@ -216,6 +243,7 @@ final class DockCoordinator {
                         behavior: dock.behavior,
                         magnificationHeadroom: magnificationHeadroom
                     )
+                    existing.setSpansAllSpaces(spansAll)
                     existing.setFullscreen(fullscreen)
                 } else {
                     if let existing = instances[key] {
@@ -232,6 +260,7 @@ final class DockCoordinator {
                         layout: layout,
                         behavior: dock.behavior,
                         magnificationHeadroom: magnificationHeadroom,
+                        spansAllSpaces: spansAll,
                         startsFullscreen: fullscreen,
                         coordinator: self
                     )

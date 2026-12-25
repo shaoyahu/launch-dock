@@ -25,6 +25,9 @@ public enum DockEvent: Equatable, Sendable {
     case dismiss
     case hotkeyPressed
     case otherDockExpanded
+    /// The active Space changed and full-screen state was refreshed. Resting phases stay put
+    /// (the coordinator re-asserts visible panels on the new Space); transient surfaces collapse.
+    case spaceSwitched
 }
 
 public enum DockEffect: Equatable, Sendable {
@@ -160,6 +163,18 @@ public struct DockStateMachine: Equatable, Sendable {
             return dismissEffects()
 
         case .otherDockExpanded:
+            switch phase {
+            case .expanded:
+                return dismissEffects()
+            case .revealed:
+                revealPending = false
+                phase = restingPhase
+                return [.cancelHide, .hideStrip]
+            case .desktopPinned, .desktopHidden, .fullscreenHidden:
+                return []
+            }
+
+        case .spaceSwitched:
             switch phase {
             case .expanded:
                 return dismissEffects()

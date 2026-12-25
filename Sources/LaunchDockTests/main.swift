@@ -172,7 +172,7 @@ final class FakeDeepDockBackend {
     }
 }
 
-let tests: [(String, () throws -> Void)] = [
+let coreTests: [(String, () throws -> Void)] = [
 
     // MARK: ConfigStore
 
@@ -1653,6 +1653,9 @@ let tests: [(String, () throws -> Void)] = [
         try equal(layout.stripFrame, CGRect(x: 0, y: 330, width: 76, height: 536), "DockConfig path (used by DockCoordinator) carries pinned items into geometry")
         try equal(DockStripCalculator.metrics(for: dock).length, 536)
     }),
+]
+
+let stateAndFullscreenTests: [(String, () throws -> Void)] = [
 
     // MARK: State machine
 
@@ -1783,6 +1786,49 @@ let tests: [(String, () throws -> Void)] = [
         try equal(expanded.handle(.hotkeyPressed), [.cancelReveal, .cancelHide, .hidePanel, .hideStrip, .showTrigger], "hotkey toggles expanded closed")
     }),
 
+    ("stateMachine.spaceSwitchCollapsesTransientSurfacesAndKeepsRestingPhases", {
+        // Resting desktop dock: the Space switch keeps desktopPinned; the coordinator re-asserts
+        // the strip window on the newly active Space.
+        var pinned = DockStateMachine(startsFullscreen: false)
+        try equal(pinned.handle(.spaceSwitched), [], "pinned desktop dock keeps its resting phase")
+        try equal(pinned.phase, .desktopPinned)
+
+        var hidden = DockStateMachine(startsFullscreen: false, autoHide: true)
+        try equal(hidden.handle(.spaceSwitched), [], "auto-hidden desktop dock stays hidden")
+        try equal(hidden.phase, .desktopHidden)
+
+        var fullscreen = DockStateMachine(startsFullscreen: true)
+        try equal(fullscreen.handle(.spaceSwitched), [], "full-screen hidden dock stays hidden")
+        try equal(fullscreen.phase, .fullscreenHidden)
+
+        // Desktop auto-hide revealed strip collapses on a Space switch and returns to hidden.
+        _ = hidden.handle(.edgeEntered)
+        _ = hidden.handle(.revealTimeout)
+        _ = hidden.handle(.stripExited)
+        try equal(hidden.phase, .revealed)
+        try equal(hidden.handle(.spaceSwitched), [.cancelHide, .hideStrip])
+        try equal(hidden.phase, .desktopHidden)
+
+        // Expanded desktop panel collapses to the pinned strip (switching Space dismisses it).
+        var expandedDesktop = DockStateMachine(startsFullscreen: false)
+        _ = expandedDesktop.handle(.hotkeyPressed)
+        try equal(expandedDesktop.phase, .expanded)
+        try equal(expandedDesktop.handle(.spaceSwitched), [.cancelReveal, .cancelHide, .hidePanel, .showStrip])
+        try equal(expandedDesktop.phase, .desktopPinned)
+
+        // Expanded full-screen panel collapses to fullscreenHidden with the trigger restored.
+        _ = fullscreen.handle(.hotkeyPressed)
+        try equal(fullscreen.phase, .expanded)
+        try equal(fullscreen.handle(.spaceSwitched), [.cancelReveal, .cancelHide, .hidePanel, .hideStrip, .showTrigger])
+        try equal(fullscreen.phase, .fullscreenHidden)
+
+        // A revealed full-screen strip hides when switching to another Space without re-arming reveal.
+        _ = fullscreen.handle(.edgeEntered)
+        _ = fullscreen.handle(.revealTimeout)
+        try equal(fullscreen.handle(.spaceSwitched), [.cancelHide, .hideStrip])
+        try equal(fullscreen.phase, .fullscreenHidden)
+    }),
+
     ("stateMachine.fullscreenUsesQuickMotionPolicyWhileDesktopKeepsConfiguredCadence", {
         // Policy: full-screen Spaces ignore the configured desktop delays.
         try equal(DockMotionPolicy.revealDelay(fullscreen: true, configured: 0.08), 0, "full-screen reveal starts immediately")
@@ -1857,6 +1903,35 @@ let tests: [(String, () throws -> Void)] = [
 
         let maximized = WindowSnapshot(ownerPID: 901, ownerName: "Dia", layer: 0, bounds: CGRect(x: 0, y: 40, width: 1800, height: 1062), isOnscreen: true)
         try equal(FullscreenHeuristic.fullscreenDisplayUUIDs(windows: [maximized], displays: [primary], ownPID: 100), [], "maximized window stops above Dock")
+    }),
+
+    ("fullscreenHeuristic.periodicScanHoldsTransientFullscreenExitUntilSpaceSettles", {
+        let current: Set<String> = ["primary"]
+        // A periodic 0.5s scan during the closing animation can see no full-screen window
+        // because the green-button subrole flips before the Space switch completes.
+        let held = FullscreenScanPolicy.resolve(current: current, scanned: [], reason: .periodic)
+        try equal(held.applied, ["primary"], "periodic scan never drops a full-screen display")
+        try check(held.heldRemoval, "held removal requests the grace-period rescan")
+
+        // The Space-change scan (after the switch settles) applies the exit.
+        let settled = FullscreenScanPolicy.resolve(current: current, scanned: [], reason: .spaceChange)
+        try equal(settled.applied, [])
+        try check(!settled.heldRemoval, "settled Space scan needs no fallback")
+
+        // The grace fallback applies the exit even without a Space notification.
+        let forced = FullscreenScanPolicy.resolve(current: current, scanned: [], reason: .forced)
+        try equal(forced.applied, [])
+        try check(!forced.heldRemoval, "forced rescan does not schedule another fallback")
+
+        // Entering full screen is applied immediately on any scan.
+        let entered = FullscreenScanPolicy.resolve(current: [], scanned: ["primary"], reason: .periodic)
+        try equal(entered.applied, ["primary"])
+        try check(!entered.heldRemoval, "entering full screen never holds")
+
+        // Steady state: no removal, no hold.
+        let steady = FullscreenScanPolicy.resolve(current: ["primary"], scanned: ["primary"], reason: .periodic)
+        try equal(steady.applied, ["primary"])
+        try check(!steady.heldRemoval, "a steady fullscreen scan requests no fallback")
     }),
 
     ("fullscreenHeuristic.zoomedFillWindowIsVetoedByGreenButtonSignal", {
@@ -2382,8 +2457,12 @@ let tests: [(String, () throws -> Void)] = [
         try check(saved.autohideTimeModifier == nil, "absent key stays nil in backup")
         try equal(backend.domain["autohide"] as? Bool, true)
         try equal(backend.domain["autohide-delay"] as? Double, 1000.0)
-        try equal(backend.domain["autohide-time-modifier"] as? Double, 0.0)
+        // autohide-time-modifier multiplies the reveal delay: 0 would zero the 1000s delay and
+        // let the native Dock pop up on edge hover in full-screen presentation apps.
+        try equal(backend.domain["autohide-time-modifier"] as? Double, 1.0, "keeps the delay multiplier at 1")
+        try check((backend.domain["autohide-time-modifier"] as? Double ?? 0) > 0, "must not zero the fullscreen reveal wait")
         try check(backend.commands.contains { $0 == ["/usr/bin/defaults", "write", "com.apple.dock", "autohide-delay", "-float", "1000.0"] }, "writes expected delay")
+        try check(backend.commands.contains { $0 == ["/usr/bin/defaults", "write", "com.apple.dock", "autohide-time-modifier", "-float", "1.0"] }, "writes normal time modifier")
         try equal(backend.commandCounts["killall"], 1)
 
         try check(engine.setEnabled(false) == nil, "disable succeeds")
@@ -2650,6 +2729,9 @@ let tests: [(String, () throws -> Void)] = [
         try equal(engine.enabled, false)
         try check(backend.commands.isEmpty, "no commands run")
     }),
+]
+
+let windowAndLocalizationTests: [(String, () throws -> Void)] = [
 
     // MARK: Window avoidance (AX-based desktop space reservation)
 
@@ -4124,6 +4206,8 @@ let tests: [(String, () throws -> Void)] = [
         try equal(layoutMirroredCount, 2, "layout follows mirrored window count")
     })
 ]
+
+let tests = coreTests + stateAndFullscreenTests + windowAndLocalizationTests
 
 // MARK: - Runner
 

@@ -110,7 +110,7 @@ final class HoverLabelPanel: NSPanel {
         hasShadow = true
         isReleasedWhenClosed = false
         animationBehavior = .none
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        collectionBehavior = .dockSurface(spansAllSpaces: false)
         // Set last: isFloatingPanel resets the window level to .floating.
         self.level = level
 
@@ -125,6 +125,15 @@ final class HoverLabelPanel: NSPanel {
         textView.autoresizingMask = [.width, .height]
         bubble.addSubview(textView)
         contentView = bubble
+    }
+
+    /// Matches the strip's Space behavior: the bubble follows visible panels instead of
+    /// following the desktop strip into a full-screen Space during a Space switch.
+    func setSpansAllSpaces(_ spansAllSpaces: Bool) {
+        let behavior = NSWindow.CollectionBehavior.dockSurface(spansAllSpaces: spansAllSpaces)
+        if collectionBehavior != behavior {
+            collectionBehavior = behavior
+        }
     }
 
     static func size(for text: String) -> CGSize {

@@ -115,10 +115,15 @@ public final class DeepDockHiderEngine {
             break
         }
 
+        // Dock computes the auto-reveal wait as `autohide-delay × autohide-time-modifier`
+        // (including the temporary reveal it performs when a full-screen app hides the Dock
+        // through NSApplicationPresentationOptions, e.g. Chromium's simple full-screen).
+        // The modifier must stay at 1.0: writing 0 zeroed that wait and made the native Dock
+        // pop up at the screen edge during full-screen apps even though the delay is 1000.
         let writes: [(String, Any)] = [
             ("autohide", true),
             ("autohide-delay", 1000.0),
-            ("autohide-time-modifier", 0.0)
+            ("autohide-time-modifier", 1.0)
         ]
         for (key, value) in writes {
             if !writeDefaults(key, value: value) {

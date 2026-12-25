@@ -208,11 +208,16 @@ final class FullscreenMonitor {
     private var observers: [NSObjectProtocol] = []
     private(set) var current: Set<String> = []
     var onChange: ((Set<String>) -> Void)?
+    /// Called on the main thread after a scan triggered by a Space change was applied, even when
+    /// the full-screen set is unchanged. Visible dock panels are bound to the active Space, so
+    /// the coordinator uses this to re-assert them on the newly active Space.
+    var onSpaceSettled: (() -> Void)?
 
     // Main-thread owned lifecycle state.
     private var started = false
     private var inFlight = false
     private var generation = 0
+    private var removalFallback: DispatchWorkItem?
     // Queue-owned cache so normal window lists never trigger per-app LaunchServices queries.
     private var regularPolicyCache: [Int32: Bool] = [:]
 
@@ -230,7 +235,7 @@ final class FullscreenMonitor {
         self.timer = timer
         let workspaceCenter = NSWorkspace.shared.notificationCenter
         observers.append(workspaceCenter.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.refresh()
+            self?.handleSpaceChange()
         })
         observers.append(NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             self?.refresh()
@@ -241,6 +246,8 @@ final class FullscreenMonitor {
         started = false
         generation += 1
         inFlight = false
+        removalFallback?.cancel()
+        removalFallback = nil
         timer?.invalidate()
         timer = nil
         for observer in observers {
@@ -250,7 +257,20 @@ final class FullscreenMonitor {
         observers.removeAll()
     }
 
+    /// A Space change must never be dropped behind an in-flight periodic scan: that scan belongs
+    /// to the previous Space. Invalidate its generation, then start a fresh scan immediately.
+    private func handleSpaceChange() {
+        guard started else { return }
+        generation += 1
+        inFlight = false
+        refresh(reason: .spaceChange)
+    }
+
     func refresh() {
+        refresh(reason: .periodic)
+    }
+
+    private func refresh(reason: FullscreenScanReason) {
         guard started, !inFlight else { return }
         inFlight = true
         let gen = generation
@@ -296,12 +316,47 @@ final class FullscreenMonitor {
             DispatchQueue.main.async { [weak self] in
                 guard let self, gen == self.generation else { return }
                 self.inFlight = false
-                if found != self.current {
-                    self.current = found
-                    self.onChange?(found)
+                // Periodic scans never drop a display from the full-screen set (see
+                // FullscreenScanPolicy); the Space-change scan or the grace fallback applies it.
+                let resolved = FullscreenScanPolicy.resolve(current: self.current, scanned: found, reason: reason)
+                if resolved.heldRemoval {
+                    self.scheduleRemovalFallback()
+                } else {
+                    self.cancelRemovalFallback()
+                }
+                if resolved.applied != self.current {
+                    self.current = resolved.applied
+                    self.onChange?(resolved.applied)
+                }
+                if reason == .spaceChange {
+                    self.onSpaceSettled?()
                 }
             }
         }
+    }
+
+    private func scheduleRemovalFallback() {
+        guard removalFallback == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.removalFallback = nil
+            guard self.started else { return }
+            if self.inFlight {
+                // Do not supersede an in-flight scan (it may be a Space-change scan whose
+                // settle callback must still run); check again after the grace period.
+                self.scheduleRemovalFallback()
+                return
+            }
+            self.generation += 1
+            self.refresh(reason: .forced)
+        }
+        removalFallback = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
+    }
+
+    private func cancelRemovalFallback() {
+        removalFallback?.cancel()
+        removalFallback = nil
     }
 
     static func windowSnapshots() -> [WindowSnapshot] {

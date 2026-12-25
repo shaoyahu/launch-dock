@@ -31,15 +31,23 @@ final class StripMagnificationModel: ObservableObject {
     static let enterAnimation = Animation.easeOut(duration: 0.10)
     static let leaveAnimation = Animation.easeOut(duration: 0.15)
     static let leaveDuration: TimeInterval = 0.15
-    /// One display cycle so the overlay window can commit the identity frame before the first
-    /// magnified frame animates out of it (same handoff pattern as `PanelMotion.showCommitDelay`).
-    static let entryCommitDelay: TimeInterval = 0.02
+    /// Wait for the overlay window (whose content is pre-rendered at identity) to come on
+    /// screen before hiding the base artwork and starting the growth curve in the same tick.
+    static let entryCommitDelay: TimeInterval = 0.025
+    /// After the leave animation settles at identity, wait one display turn while the base
+    /// artwork is restored underneath the identical overlay before ordering the overlay out.
+    static let exitHandoffDelay: TimeInterval = 0.035
 
     /// Pointer position in strip content coordinates, or nil while settled/at rest.
     @Published private(set) var pointerAlong: CGFloat?
-    /// True from pointer entry until the leave animation finishes. While true the base strip
-    /// hides its own tile visuals and the overlay window draws them.
+    /// True from pointer entry until the leave animation and handoff finish: the overlay
+    /// window should be on screen.
     @Published private(set) var isActive = false
+    /// True only while the overlay is actually drawing the tiles and the base strip must hide
+    /// its artwork. Kept separate from `isActive` so the base artwork stays visible until the
+    /// overlay window has had a display turn to appear (hiding it immediately causes a
+    /// one-frame blank when no icons are drawn by either layer).
+    @Published private(set) var baseHidden = false
     /// Transaction animation used for the next `pointerAlong` change: entry/leave animate,
     /// continuous pointer tracking does not. Read by both views when `pointerAlong` publishes.
     private(set) var animation: Animation?
@@ -55,13 +63,20 @@ final class StripMagnificationModel: ObservableObject {
     private var entryPending = false
     private var activateWork: DispatchWorkItem?
     private var settleWork: DispatchWorkItem?
+    private var finalizeWork: DispatchWorkItem?
 
     func hover(rootAlong: CGFloat, originAlong: CGFloat, reduceMotion: Bool) {
         settleWork?.cancel()
         settleWork = nil
+        finalizeWork?.cancel()
+        finalizeWork = nil
         self.originAlong = originAlong
         rootPointerAlong = rootAlong
         if !isActive {
+            // Order the overlay window in (its SwiftUI content is already laid out at identity
+            // because it stays mounted) while the base artwork keeps drawing. After one display
+            // turn the overlay is on screen; then start the growth curve and hide the base
+            // artwork in the same tick, so neither layer is ever missing a frame.
             isActive = true
             entryPending = true
             animation = nil
@@ -72,14 +87,17 @@ final class StripMagnificationModel: ObservableObject {
                 self.activateWork = nil
                 self.animation = reduceMotion ? nil : Self.enterAnimation
                 self.pointerAlong = root - self.originAlong
+                if !self.baseHidden { self.baseHidden = true }
             }
             activateWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + Self.entryCommitDelay, execute: work)
             return
         }
         guard !entryPending else { return }
+        if !baseHidden { baseHidden = true }
         if pointerAlong == nil {
-            // Pointer came back during the leave animation: grow again from where it is.
+            // Pointer came back during the leave animation or exit handoff: grow again from
+            // identity (the overlay is already on screen).
             animation = reduceMotion ? nil : Self.enterAnimation
             pointerAlong = rootAlong - originAlong
         } else {
@@ -95,24 +113,44 @@ final class StripMagnificationModel: ObservableObject {
         activateWork = nil
         settleWork?.cancel()
         settleWork = nil
-        let duration = reduceMotion ? 0.08 : Self.leaveDuration
+        finalizeWork?.cancel()
+        finalizeWork = nil
         if entryPending {
+            // The overlay was just ordered in and the base artwork was never hidden.
             entryPending = false
             animation = nil
             if pointerAlong != nil { pointerAlong = nil }
-        } else {
-            animation = reduceMotion ? nil : Self.leaveAnimation
-            if pointerAlong != nil { pointerAlong = nil }
+            finish()
+            return
         }
+        let duration = reduceMotion ? 0.08 : Self.leaveDuration
+        animation = reduceMotion ? nil : Self.leaveAnimation
+        if pointerAlong != nil { pointerAlong = nil }
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.isActive, self.pointerAlong == nil, !self.entryPending else { return }
             self.settleWork = nil
             self.animation = nil
-            self.isActive = false
-            self.onActiveChange?(false)
+            // Overlay now draws the identity row on top of the strip: restore the base artwork
+            // underneath it first, then order the overlay out one display turn later.
+            if self.baseHidden { self.baseHidden = false }
+            let finalize = DispatchWorkItem { [weak self] in
+                guard let self, self.isActive, self.pointerAlong == nil, !self.entryPending, !self.baseHidden else { return }
+                self.finalizeWork = nil
+                self.finish()
+            }
+            self.finalizeWork = finalize
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.exitHandoffDelay, execute: finalize)
         }
         settleWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.02, execute: work)
+    }
+
+    private func finish() {
+        animation = nil
+        let wasActive = isActive
+        isActive = false
+        if baseHidden { baseHidden = false }
+        if wasActive { onActiveChange?(false) }
     }
 
     func setContentOrigin(_ origin: CGPoint, vertical: Bool) {
@@ -132,14 +170,14 @@ final class StripMagnificationModel: ObservableObject {
         activateWork = nil
         settleWork?.cancel()
         settleWork = nil
+        finalizeWork?.cancel()
+        finalizeWork = nil
         entryPending = false
         rootPointerAlong = nil
         animation = nil
         if pointerAlong != nil { pointerAlong = nil }
-        if isActive {
-            isActive = false
-            onActiveChange?(false)
-        }
+        if baseHidden { baseHidden = false }
+        if isActive { finish() }
     }
 }
 
@@ -161,7 +199,10 @@ struct DockStripOverlayView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            if let dock, magnify.isActive {
+            // Kept mounted even while the overlay window is ordered out: SwiftUI renders this
+            // identity layout ahead of time so the first visible frame after `orderFront` is
+            // already complete (no blank frame while magnifying tiles are still being laid out).
+            if let dock {
                 let entries = pinnedStripEntries(dock.pinned)
                 let mirrored = dock.behavior.showMinimizedWindows ? model.minimizedWindows : []
                 let showMirrorDivider = !entries.isEmpty && !mirrored.isEmpty

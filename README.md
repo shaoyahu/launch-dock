@@ -26,7 +26,7 @@
 | Telemetry and accounts | No telemetry, no analytics, no accounts. Configuration stays on the local Mac. |
 | Download | [GitHub Releases](https://github.com/shaoyahu/launch-dock/releases/latest) — `LaunchDock-0.3.0-macOS-universal.zip` (universal `arm64` + `x86_64`; macOS 14+). |
 | Distribution | Prebuilt universal zip on GitHub Releases, or built from source with `scripts/build_app.sh`; ad-hoc signed, not notarized, and not on the Mac App Store. |
-| Verification status | 136 unit/integration tests and `scripts/verify.sh` pass on macOS 27.3.1 (Apple Silicon). |
+| Verification status | 138 unit/integration tests and `scripts/verify.sh` pass on macOS 27.3.1 (Apple Silicon). |
 
 ### Structured facts (JSON)
 
@@ -56,7 +56,7 @@
   "build_output": "dist/LaunchDock.app",
   "install_path": "/Applications/LaunchDock.app",
   "config_path": "~/Library/Application Support/LaunchDock/config.json",
-  "unit_integration_tests": 136,
+  "unit_integration_tests": 138,
   "localization_keys": 211
 }
 ```
@@ -68,7 +68,7 @@ LaunchDock is a third-party, open-source macOS menu-bar app that turns Launchpad
 <a name="en-download"></a>
 ## Download and install
 
-**[Download the latest release](https://github.com/shaoyahu/launch-dock/releases/latest)** — current asset: [`LaunchDock-0.3.0-macOS-universal.zip`](https://github.com/shaoyahu/launch-dock/releases/download/v0.3.0/LaunchDock-0.3.0-macOS-universal.zip) (3.6 MB, universal `arm64` + `x86_64`) with its [`SHA-256`](https://github.com/shaoyahu/launch-dock/releases/download/v0.3.0/LaunchDock-0.3.0-macOS-universal.zip.sha256) (`014bd2c86dab4156797d568f0f8ee101fe90ed4e0e0d18af75aa2a8f93479584`).
+**[Download the latest release](https://github.com/shaoyahu/launch-dock/releases/latest)** — current asset: [`LaunchDock-0.3.0-macOS-universal.zip`](https://github.com/shaoyahu/launch-dock/releases/download/v0.3.0/LaunchDock-0.3.0-macOS-universal.zip) (3.7 MB, universal `arm64` + `x86_64`) with its [`SHA-256`](https://github.com/shaoyahu/launch-dock/releases/download/v0.3.0/LaunchDock-0.3.0-macOS-universal.zip.sha256) (`f801c5c4562bf0d67d8e158f6a0ce886b17369127aa6e920104899059a63e661`).
 
 ### What to know before you download
 
@@ -83,7 +83,7 @@ LaunchDock is a third-party, open-source macOS menu-bar app that turns Launchpad
 1. Download `LaunchDock-0.3.0-macOS-universal.zip` (or the latest release) and verify it:
    ```bash
    shasum -a 256 LaunchDock-0.3.0-macOS-universal.zip
-   # expected: 014bd2c86dab4156797d568f0f8ee101fe90ed4e0e0d18af75aa2a8f93479584
+   # expected: f801c5c4562bf0d67d8e158f6a0ce886b17369127aa6e920104899059a63e661
    ```
 2. Unzip it and move `LaunchDock.app` to `/Applications`.
 3. If macOS says the app cannot be opened because the developer cannot be verified, is “damaged”, or was blocked by Gatekeeper after downloading, clear the quarantine flag:
@@ -195,7 +195,7 @@ LaunchDock supports multiple displays with per-display dock configurations and a
 - `LICENSE` contains the MIT License.
 - `scripts/build_app.sh` builds a universal `LaunchDock.app` (arm64 + x86_64), signs it (ad-hoc by default), writes `CFBundleDevelopmentRegion = en` with `CFBundleLocalizations = [en, zh-Hans]`, and bundles `assets/icon/AppIcon.icns`.
 - `scripts/audit.sh` checks for forbidden private or capture APIs, privacy usage keys in `Info.plist`, app icon representations (16–1024 px), and signature validity.
-- `Sources/LaunchDockTests/main.swift` contains the 136-test runner; `swift run LaunchDockTests` and `bash scripts/verify.sh` run it.
+- `Sources/LaunchDockTests/main.swift` contains the 138-test runner; `swift run LaunchDockTests` and `bash scripts/verify.sh` run it.
 - `scripts/check_localization.py` enforces that app/Core code contains no hardcoded Chinese outside the catalog and no unused localization keys.
 - `Sources/LaunchDockCore/Localization.swift` contains 211 keys with English and Simplified Chinese templates.
 - `assets/icon/AppIcon.svg` is the icon source of truth; `scripts/make_icon.sh` regenerates `assets/icon/AppIcon.icns` (requires `librsvg` and Xcode Command Line Tools).
@@ -357,7 +357,7 @@ Requirements: a Swift toolchain with the macOS 26 SDK (Xcode 26+ or matching Com
 
 ```bash
 swift build                       # compile debug
-swift run LaunchDockTests         # 136 unit/integration tests
+swift run LaunchDockTests         # 138 unit/integration tests
 bash scripts/build_app.sh         # build dist/LaunchDock.app (arm64 + x86_64)
 bash scripts/verify.sh            # build + tests + bundle audit + localization gate + menu-bar glyph gate
 ```
@@ -426,7 +426,7 @@ MIT. See [LICENSE](LICENSE).
 | 遥测与账号 | 无遥测、无统计、无账号；配置仅保存在本机。 |
 | 下载 | [GitHub Releases](https://github.com/shaoyahu/launch-dock/releases/latest) — `LaunchDock-0.3.0-macOS-universal.zip`（`arm64` + `x86_64` 通用二进制；要求 macOS 14+）。 |
 | 分发方式 | 预构建通用 zip 发布于 GitHub Releases，也可用 `scripts/build_app.sh` 从源码构建；ad-hoc 签名、不公证、不上架 Mac App Store。 |
-| 验证状态 | 已在 macOS 27.3.1（Apple Silicon）通过 136 项单元/集成测试及 `scripts/verify.sh`。 |
+| 验证状态 | 已在 macOS 27.3.1（Apple Silicon）通过 138 项单元/集成测试及 `scripts/verify.sh`。 |
 
 ### 结构化事实（JSON）
 
@@ -456,7 +456,7 @@ MIT. See [LICENSE](LICENSE).
   "构建产物": "dist/LaunchDock.app",
   "安装路径": "/Applications/LaunchDock.app",
   "配置路径": "~/Library/Application Support/LaunchDock/config.json",
-  "单元集成测试数": 136,
+  "单元集成测试数": 138,
   "本地化词条数": 211
 }
 ```
@@ -468,7 +468,7 @@ LaunchDock 是一款第三方开源 macOS 菜单栏应用，把启动台变成�
 <a name="zh-download"></a>
 ## 下载与安装
 
-**[下载最新版本](https://github.com/shaoyahu/launch-dock/releases/latest)** — 当前产物：[`LaunchDock-0.3.0-macOS-universal.zip`](https://github.com/shaoyahu/launch-dock/releases/download/v0.3.0/LaunchDock-0.3.0-macOS-universal.zip)（3.6 MB，`arm64` + `x86_64` 通用二进制）及 [`SHA-256`](https://github.com/shaoyahu/launch-dock/releases/download/v0.3.0/LaunchDock-0.3.0-macOS-universal.zip.sha256)（`014bd2c86dab4156797d568f0f8ee101fe90ed4e0e0d18af75aa2a8f93479584`）。
+**[下载最新版本](https://github.com/shaoyahu/launch-dock/releases/latest)** — 当前产物：[`LaunchDock-0.3.0-macOS-universal.zip`](https://github.com/shaoyahu/launch-dock/releases/download/v0.3.0/LaunchDock-0.3.0-macOS-universal.zip)（3.7 MB，`arm64` + `x86_64` 通用二进制）及 [`SHA-256`](https://github.com/shaoyahu/launch-dock/releases/download/v0.3.0/LaunchDock-0.3.0-macOS-universal.zip.sha256)（`f801c5c4562bf0d67d8e158f6a0ce886b17369127aa6e920104899059a63e661`）。
 
 ### 下载前须知
 
@@ -483,7 +483,7 @@ LaunchDock 是一款第三方开源 macOS 菜单栏应用，把启动台变成�
 1. 下载 `LaunchDock-0.3.0-macOS-universal.zip`（或最新版本）并校验：
    ```bash
    shasum -a 256 LaunchDock-0.3.0-macOS-universal.zip
-   # 应输出：014bd2c86dab4156797d568f0f8ee101fe90ed4e0e0d18af75aa2a8f93479584
+   # 应输出：f801c5c4562bf0d67d8e158f6a0ce886b17369127aa6e920104899059a63e661
    ```
 2. 解压，把 `LaunchDock.app` 移到 `/Applications`。
 3. 如果 macOS 提示「无法打开，因为来自身份不明的开发者」、应用「已损坏」或 Gatekeeper 拦截，清除隔离属性：
@@ -595,7 +595,7 @@ LaunchDock 会弹出一个一次性系统确认框，询问是否按原顺序导
 - `LICENSE` 为 MIT 许可证。
 - `scripts/build_app.sh` 构建通用 `LaunchDock.app`（arm64 + x86_64），默认 ad-hoc 签名，写入 `CFBundleDevelopmentRegion = en` 与 `CFBundleLocalizations = [en, zh-Hans]`，并打包 `assets/icon/AppIcon.icns`。
 - `scripts/audit.sh` 检查是否引用私有 API 或录屏 API、Info.plist 是否出现隐私权限键、应用图标各尺寸表示（16–1024 px）以及签名有效性。
-- `Sources/LaunchDockTests/main.swift` 是包含 136 项测试的运行器；`swift run LaunchDockTests` 与 `bash scripts/verify.sh` 会执行它。
+- `Sources/LaunchDockTests/main.swift` 是包含 138 项测试的运行器；`swift run LaunchDockTests` 与 `bash scripts/verify.sh` 会执行它。
 - `scripts/check_localization.py` 强制要求 App/Core 代码除词条表外不得写死中文，且不得存在未使用词条。
 - `Sources/LaunchDockCore/Localization.swift` 包含 211 个词条，每项都有英文和简体中文模板。
 - `assets/icon/AppIcon.svg` 是图标源文件；`scripts/make_icon.sh` 可重新生成 `assets/icon/AppIcon.icns`（需要 `librsvg` 与 Xcode Command Line Tools）。
@@ -757,7 +757,7 @@ App 启动后即可使用启动台核心功能。若要开启**完整 Dock 模�
 
 ```bash
 swift build                       # 编译调试版
-swift run LaunchDockTests         # 136 项单元/集成测试
+swift run LaunchDockTests         # 138 项单元/集成测试
 bash scripts/build_app.sh         # 构建 dist/LaunchDock.app（arm64 + x86_64）
 bash scripts/verify.sh            # 编译 + 测试 + 打包审计 + 本地化门禁 + 菜单栏图标门禁
 ```

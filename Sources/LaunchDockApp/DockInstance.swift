@@ -6,10 +6,23 @@ import LaunchDockCore
 
 // MARK: - Panel & tracking views
 
+extension NSWindow.CollectionBehavior {
+    /// Visible dock surfaces follow the active Space instead of joining every Space, so a strip
+    /// visible on a desktop never rides along into a full-screen Space while a Space switch is
+    /// in flight. `orderFrontRegardless()` moves a panel onto the active Space when it is shown
+    /// (desktop re-assert, full-screen edge reveal). Docks pinned in full screen keep the old
+    /// every-Space behavior; the invisible trigger always uses it to catch edge hover everywhere.
+    static func dockSurface(spansAllSpaces: Bool) -> NSWindow.CollectionBehavior {
+        spansAllSpaces
+            ? [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+            : [.moveToActiveSpace, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+    }
+}
+
 final class DockHostPanel: NSPanel {
     let allowsKey: Bool
 
-    init(frame: NSRect, level: NSWindow.Level, label: String, allowsKey: Bool) {
+    init(frame: NSRect, level: NSWindow.Level, label: String, allowsKey: Bool, spansAllSpaces: Bool = false) {
         self.allowsKey = allowsKey
         super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         self.title = label
@@ -22,7 +35,7 @@ final class DockHostPanel: NSPanel {
         self.ignoresMouseEvents = false
         self.isReleasedWhenClosed = false
         self.animationBehavior = .none
-        self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        self.collectionBehavior = .dockSurface(spansAllSpaces: spansAllSpaces)
         // Set level last: isFloatingPanel resets it to .floating.
         self.level = level
         self.setFrame(frame, display: false)
@@ -108,6 +121,7 @@ final class DockInstance {
     private(set) var layout: DockLayout
     private(set) var behavior: DockBehavior
     private(set) var phase: DockPhase
+    private var spansAllSpaces: Bool
     private var stateMachine: DockStateMachine
 
     private var triggerPanel: DockHostPanel!
@@ -160,6 +174,7 @@ final class DockInstance {
         layout: DockLayout,
         behavior: DockBehavior,
         magnificationHeadroom: CGFloat,
+        spansAllSpaces: Bool,
         startsFullscreen: Bool,
         coordinator: DockCoordinator
     ) {
@@ -171,6 +186,7 @@ final class DockInstance {
         self.screen = screen
         self.layout = layout
         self.behavior = behavior
+        self.spansAllSpaces = spansAllSpaces
         self.magnificationHeadroom = max(0, magnificationHeadroom)
         self.coordinator = coordinator
         self.stateMachine = DockStateMachine(startsFullscreen: startsFullscreen, autoHide: behavior.autoHide)
@@ -222,8 +238,9 @@ final class DockInstance {
         let overlayLevel = NSWindow.Level(rawValue: statusBar + 3)
         let panelLevel = NSWindow.Level(rawValue: statusBar + 4)
 
-        // Trigger (4pt invisible strip at the physical screen edge)
-        triggerPanel = DockHostPanel(frame: layout.triggerFrame, level: triggerLevel, label: "LaunchDockTrigger", allowsKey: false)
+        // Trigger (4pt invisible strip at the physical screen edge). It spans every Space
+        // (including full-screen Spaces) so edge hover can reveal the strip anywhere.
+        triggerPanel = DockHostPanel(frame: layout.triggerFrame, level: triggerLevel, label: "LaunchDockTrigger", allowsKey: false, spansAllSpaces: true)
         triggerView = TriggerTrackingView(frame: NSRect(origin: .zero, size: layout.triggerFrame.size))
         triggerView.autoresizingMask = [.width, .height]
         triggerView.wantsLayer = true
@@ -237,7 +254,7 @@ final class DockInstance {
         triggerPanel.contentView = triggerView
 
         // Strip (collapsed dock)
-        stripPanel = DockHostPanel(frame: layout.stripFrame, level: stripLevel, label: "LaunchDockStrip", allowsKey: false)
+        stripPanel = DockHostPanel(frame: layout.stripFrame, level: stripLevel, label: "LaunchDockStrip", allowsKey: false, spansAllSpaces: spansAllSpaces)
         let stripRoot = DockStripView(
             model: model,
             displayUUID: displayUUID,
@@ -267,7 +284,7 @@ final class DockInstance {
         stripContainer = container
 
         // Expanded Launchpad panel (key-capable non-activating panel for search input)
-        expandedPanel = DockHostPanel(frame: layout.panelFrame, level: panelLevel, label: "LaunchDockExpanded", allowsKey: true)
+        expandedPanel = DockHostPanel(frame: layout.panelFrame, level: panelLevel, label: "LaunchDockExpanded", allowsKey: true, spansAllSpaces: spansAllSpaces)
         let panelRoot = LaunchpadPanelView(
             model: model,
             displayUUID: displayUUID,
@@ -289,7 +306,8 @@ final class DockInstance {
             frame: initialOverlayFrame,
             level: overlayLevel,
             label: "LaunchDockMagnifyOverlay",
-            allowsKey: false
+            allowsKey: false,
+            spansAllSpaces: spansAllSpaces
         )
         magnifyOverlayPanel.ignoresMouseEvents = true
         let overlayRoot = DockStripOverlayView(
@@ -310,6 +328,7 @@ final class DockInstance {
 
         // Hover name bubble (system-Dock style tooltip) above every other dock surface.
         hoverLabelPanel = HoverLabelPanel(level: NSWindow.Level(rawValue: panelLevel.rawValue + 1))
+        hoverLabelPanel.setSpansAllSpaces(spansAllSpaces)
 
         magnify.onActiveChange = { [weak self] active in
             self?.handleMagnifyActive(active)
@@ -340,7 +359,7 @@ final class DockInstance {
             ]) { _, new in new })
         } else {
             DispatchQueue.main.async { [weak self] in
-                guard let self, !self.magnify.isActive else { return }
+                guard let self, !self.magnify.isActive, !self.magnify.baseHidden else { return }
                 self.magnifyOverlayPanel?.orderOut(nil)
                 self.logger.log("magnify_overlay_hidden", self.baseLogFields.merging([
                     "state": self.phase.rawValue
@@ -489,6 +508,51 @@ final class DockInstance {
 
     func setFullscreen(_ isFullscreen: Bool) {
         dispatch(.fullscreenChanged(isFullscreen), sourceEvent: "fullscreen_changed")
+    }
+
+    /// Updates whether the visible panels span every Space (dock pinned in full screen) or stay
+    /// on the active Space (dock hidden in full screen), e.g. after toggling the mode in Settings.
+    func setSpansAllSpaces(_ newValue: Bool) {
+        guard !destroyed, spansAllSpaces != newValue else { return }
+        spansAllSpaces = newValue
+        let panelBehavior = NSWindow.CollectionBehavior.dockSurface(spansAllSpaces: newValue)
+        stripPanel?.collectionBehavior = panelBehavior
+        expandedPanel?.collectionBehavior = panelBehavior
+        magnifyOverlayPanel?.collectionBehavior = panelBehavior
+        hoverLabelPanel?.setSpansAllSpaces(newValue)
+        if !phase.isHidden {
+            reassertOnActiveSpace()
+        }
+    }
+
+    /// Called after the active Space changed and full-screen state was refreshed. Transient
+    /// surfaces (expanded panel, revealed strip) collapse; resting visible panels are moved
+    /// onto the newly active Space. Hidden phases keep only the invisible all-Space trigger.
+    func spaceDidSettle() {
+        guard !destroyed else { return }
+        resetMagnification()
+        hideHoverLabel()
+        dispatch(.spaceSwitched, sourceEvent: "space_switched")
+        reassertOnActiveSpace()
+        logger.log("space_settled", baseLogFields.merging([
+            "state": phase.rawValue,
+            "strip_visible": stripPanel.isVisible,
+            "trigger_visible": triggerPanel.isVisible
+        ]) { _, new in new })
+    }
+
+    /// Moves the visible panel for the current phase onto the active Space. Panels use
+    /// `.moveToActiveSpace`, so `orderFrontRegardless()` is what carries them across a Space
+    /// switch; a panel already on the active Space is unaffected.
+    private func reassertOnActiveSpace() {
+        switch phase {
+        case .desktopPinned, .revealed:
+            stripPanel.orderFrontRegardless()
+        case .expanded:
+            expandedPanel.orderFrontRegardless()
+        case .desktopHidden, .fullscreenHidden:
+            triggerPanel.orderFrontRegardless()
+        }
     }
 
     func handleHotkey() {

@@ -142,6 +142,9 @@ struct AppTileView: View {
     let showRunningIndicator: Bool
     let showBadge: Bool
     let onTap: () -> Void
+    /// Hides only the artwork while leaving the tile's hit-testing and tap gesture intact
+    /// (used while the magnification overlay draws this tile's magnified copy).
+    var visualHidden: Bool = false
 
     var body: some View {
         let app = model.config.library.apps[appID]
@@ -199,6 +202,7 @@ struct AppTileView: View {
                     .frame(width: max(iconSize, 88))
             }
         }
+        .opacity(visualHidden ? 0 : 1)
         .contentShape(Rectangle())
         .dockTileTapFeedback(onTap)
         .help(app?.name ?? L10n.t(.removedAppAccessibility))
@@ -216,6 +220,7 @@ struct TrashTileView: View {
     let iconSize: CGFloat
     let showLabel: Bool
     let onTap: () -> Void
+    var visualHidden: Bool = false
 
     var body: some View {
         VStack(spacing: 6) {
@@ -232,6 +237,7 @@ struct TrashTileView: View {
                     .frame(width: max(iconSize, 88))
             }
         }
+        .opacity(visualHidden ? 0 : 1)
         .contentShape(Rectangle())
         .dockTileTapFeedback(onTap)
         .help(L10n.t(.trash))
@@ -253,6 +259,7 @@ struct MinimizedWindowTileView: View {
     let iconSize: CGFloat
     let showLabel: Bool
     let onTap: () -> Void
+    var visualHidden: Bool = false
 
     var body: some View {
         VStack(spacing: DockStripCalculator.folderLabelGap) {
@@ -280,6 +287,7 @@ struct MinimizedWindowTileView: View {
                     .frame(width: iconSize + DockStripCalculator.folderLabelExtraWidth)
             }
         }
+        .opacity(visualHidden ? 0 : 1)
         .contentShape(Rectangle())
         .dockTileTapFeedback(onTap)
         .help(entry.displayTitle)
@@ -720,11 +728,16 @@ struct StripPinnedItemContentView: View {
     let onAppTap: (String) -> Void
     let onFolderTap: (UUID) -> Void
     let onOpenTrash: () -> Void
+    /// When the magnification overlay is drawing this strip, the base tile keeps its gesture
+    /// and hit area but hides only its artwork. Never put this opacity on the gesture wrapper:
+    /// SwiftUI stops hit-testing an opacity-zero subtree, which silently kills left clicks.
+    var hideVisuals: Bool = false
 
     var body: some View {
         switch item {
         case .launcher:
             LaunchpadGlyph(size: CGFloat(dock.appearance.iconSize))
+                .opacity(hideVisuals ? 0 : 1)
                 .contentShape(Rectangle())
                 .dockTileTapFeedback(onLauncher)
                 .accessibilityLabel(L10n.t(.launchpad))
@@ -742,10 +755,11 @@ struct StripPinnedItemContentView: View {
                 showLabel: dock.appearance.showLabels,
                 showRunningIndicator: false,
                 showBadge: dock.behavior.showBadges,
-                onTap: { onAppTap(appID) }
+                onTap: { onAppTap(appID) },
+                visualHidden: hideVisuals
             )
             .overlay(alignment: stripIndicatorAlignment(dock.edge)) {
-                if isRunning {
+                if isRunning && !hideVisuals {
                     Circle()
                         .fill(Color.primary.opacity(0.85))
                         .frame(width: 5, height: 5)
@@ -762,10 +776,12 @@ struct StripPinnedItemContentView: View {
                 model: model,
                 iconSize: CGFloat(dock.appearance.iconSize),
                 showLabel: dock.appearance.showLabels,
-                onTap: onOpenTrash
+                onTap: onOpenTrash,
+                visualHidden: hideVisuals
             )
         case .separator:
             StripSeparatorVisual(vertical: dock.edge.isVertical)
+                .opacity(hideVisuals ? 0 : 1)
         }
     }
 
@@ -782,6 +798,7 @@ struct StripPinnedItemContentView: View {
                         .frame(width: CGFloat(dock.appearance.iconSize) + 18)
                 }
             }
+            .opacity(hideVisuals ? 0 : 1)
             .contentShape(Rectangle())
             .dockTileTapFeedback { onFolderTap(folderID) }
             .accessibilityLabel(folder.name)
@@ -842,7 +859,7 @@ struct DockStripLiveContent: View {
                     mirroredWindowCount: mirrored.count,
                     pointer: magnifyEnabled ? magnify.pointerAlong : nil
                 )
-                let hideVisuals = magnify.isActive
+                let hideVisuals = magnify.baseHidden
                 let mirrorBaseIndex = entries.count + (showMirrorDivider ? 1 : 0)
                 GeometryReader { geometry in
                     if dock.edge.isVertical {
@@ -973,8 +990,7 @@ struct DockStripLiveContent: View {
         layout: DockMagnifyLayout,
         hideVisuals: Bool
     ) -> some View {
-        let cell = content(item, dock: dock)
-            .opacity(hideVisuals ? 0 : 1)
+        let cell = content(item, dock: dock, hideVisuals: hideVisuals)
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(Color.accentColor.opacity(0.14))
@@ -1200,9 +1216,9 @@ struct DockStripLiveContent: View {
                 entry: entry,
                 iconSize: CGFloat(dock.appearance.iconSize),
                 showLabel: dock.appearance.showLabels,
-                onTap: { onMinimizedWindowTap(entry) }
+                onTap: { onMinimizedWindowTap(entry) },
+                visualHidden: hideVisuals
             )
-            .opacity(hideVisuals ? 0 : 1)
             .transition(
                 .asymmetric(
                     insertion: .scale(scale: 0.72).combined(with: .opacity),
@@ -1246,7 +1262,7 @@ struct DockStripLiveContent: View {
     }
 
     @ViewBuilder
-    private func content(_ item: PinnedItem, dock: DockConfig) -> some View {
+    private func content(_ item: PinnedItem, dock: DockConfig, hideVisuals: Bool) -> some View {
         StripPinnedItemContentView(
             model: model,
             item: item,
@@ -1254,7 +1270,8 @@ struct DockStripLiveContent: View {
             onLauncher: onLauncher,
             onAppTap: onAppTap,
             onFolderTap: onFolderTap,
-            onOpenTrash: { model.openTrash() }
+            onOpenTrash: { model.openTrash() },
+            hideVisuals: hideVisuals
         )
     }
 }
