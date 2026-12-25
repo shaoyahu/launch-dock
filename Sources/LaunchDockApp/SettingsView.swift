@@ -470,6 +470,11 @@ final class SettingsWindowController: NSWindowController {
         window.setContentSize(NSSize(width: 1020, height: 720))
         window.minSize = NSSize(width: 900, height: 620)
         window.isReleasedWhenClosed = false
+        // LaunchDock is an accessory app: keep the settings window on whichever Space is active
+        // when it is shown (including full-screen Spaces) instead of leaving it behind on the
+        // Space where it was created, and never let app deactivation hide it.
+        window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        window.hidesOnDeactivate = false
         window.center()
         super.init(window: window)
     }
@@ -483,6 +488,28 @@ final class SettingsWindowController: NSWindowController {
         window?.title = L10n.t(.settingsWindowTitle)
     }
 
+    /// Brings an existing settings window back to a visible position after displays are
+    /// connected, disconnected or rearranged while it was open.
+    func screenConfigurationDidChange() {
+        guard let window, window.isVisible, !window.isMiniaturized else { return }
+        let screens = NSScreen.screens
+        // Leave a window that still fits on a connected screen exactly where the user put it.
+        if screens.contains(where: { $0.visibleFrame.contains(window.frame) }) { return }
+        if let target = NSScreen.main ?? screens.first {
+            center(window, on: target)
+        }
+    }
+
+    private func center(_ window: NSWindow, on screen: NSScreen) {
+        let visible = screen.visibleFrame
+        let size = window.frame.size
+        let origin = NSPoint(
+            x: round(visible.midX - size.width / 2),
+            y: round(visible.midY - size.height / 2)
+        )
+        window.setFrameOrigin(origin)
+    }
+
     func show() {
         guard let window else { return }
         let pointer = NSEvent.mouseLocation
@@ -490,34 +517,38 @@ final class SettingsWindowController: NSWindowController {
             ?? NSScreen.main
             ?? NSScreen.screens.first
         if let screen {
-            let visible = screen.visibleFrame
-            let size = window.frame.size
-            let origin = NSPoint(
-                x: round(visible.midX - size.width / 2),
-                y: round(visible.midY - size.height / 2)
-            )
-            window.setFrameOrigin(origin)
+            center(window, on: screen)
         } else {
             window.center()
+        }
+        // A window left minimized (or transparent by an interrupted fade) must still come back.
+        if window.isMiniaturized {
+            window.deminiaturize(nil)
         }
         // Accessory apps are not automatically brought forward by makeKeyAndOrderFront alone.
         NSApp.activate(ignoringOtherApps: true)
         let wasVisible = window.isVisible
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        if !wasVisible && !reduceMotion {
+        if !wasVisible && !reduceMotion && window.alphaValue >= 1 {
             window.alphaValue = 0
+        } else {
+            window.alphaValue = 1
         }
         window.makeKeyAndOrderFront(nil)
-        if !wasVisible {
-            if reduceMotion {
-                window.alphaValue = 1
-            } else {
-                NSAnimationContext.runAnimationGroup { context in
-                    context.duration = 0.18
-                    context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                    window.animator().alphaValue = 1
+        window.orderFrontRegardless()
+        if !wasVisible && !reduceMotion {
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = 0.18
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                window.animator().alphaValue = 1
+            }, completionHandler: { [weak window] in
+                // A cancelled or interrupted fade must never leave the window invisible.
+                DispatchQueue.main.async {
+                    window?.alphaValue = 1
                 }
-            }
+            })
+        } else {
+            window.alphaValue = 1
         }
         // Start without keyboard focus on a control; Tab still reaches our custom focus ring.
         window.makeFirstResponder(nil)
@@ -1793,7 +1824,7 @@ struct PinnedEditorView: View {
             IconActionButton(systemImage: "arrow.down", help: L10n.t(.moveDown), isEnabled: index < dock.pinned.count - 1) {
                 model.movePin(displayUUID: displayUUID, dockID: dockID, from: index, to: index + 1)
             }
-            IconActionButton(systemImage: "xmark", help: L10n.t(.remove), tint: LC.accentInk) {
+            IconActionButton(systemImage: "xmark", help: L10n.t(.remove), tint: LC.accentInk, isEnabled: item != .launcher) {
                 model.removePin(displayUUID: displayUUID, dockID: dockID, at: index)
             }
         }

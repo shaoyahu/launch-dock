@@ -619,8 +619,8 @@ public enum L10n {
             "不公证、不上架 Mac App Store；按 README 移除隔离标记后运行。"
         ),
         .aboutRowUpgrade: (
-            "Updates come from GitHub Releases and are verified with Sparkle (EdDSA); re-enable Accessibility after updating if you had granted it.",
-            "更新从 GitHub Releases 下载并由 Sparkle（EdDSA 签名）校验；更新后如已开启辅助功能，需要重新授权。"
+            "Updates come from GitHub Releases and are verified with Sparkle (EdDSA); the fixed signing identity keeps Accessibility grants across updates.",
+            "更新从 GitHub Releases 下载并由 Sparkle（EdDSA 签名）校验；固定签名身份会让辅助功能授权跨更新保留。"
         ),
         .aboutRowOpenSource: ("Fully open source and free (MIT).", "完全开源免费（MIT）。"),
         .checkForUpdates: ("Check for Updates…", "检查更新…"),

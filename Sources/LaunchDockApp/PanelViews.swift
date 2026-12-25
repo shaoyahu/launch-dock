@@ -130,6 +130,29 @@ func launchpadGridColumns(_ metrics: LaunchpadGridMetrics) -> [GridItem] {
     )
 }
 
+/// Footprints used by the interactive strip while magnification hides its artwork (the AppKit
+/// overlay draws the visible tiles). Keeping the exact segment sizes preserves hit targets and
+/// strip layout while avoiding icon/text rendering on the hidden base layer.
+private func appTilePlaceholderSize(iconSize: CGFloat, showLabel: Bool) -> CGSize {
+    CGSize(
+        width: showLabel ? max(iconSize, DockStripCalculator.appLabelMinWidth) : iconSize,
+        height: iconSize + (showLabel ? DockStripCalculator.appLabelGap + DockStripCalculator.appLabelHeight : 0)
+    )
+}
+
+private func folderTilePlaceholderSize(iconSize: CGFloat, showLabel: Bool) -> CGSize {
+    CGSize(
+        width: iconSize + (showLabel ? DockStripCalculator.folderLabelExtraWidth : 0),
+        height: iconSize + (showLabel ? DockStripCalculator.folderLabelGap + DockStripCalculator.folderLabelHeight : 0)
+    )
+}
+
+private func separatorTilePlaceholderSize(vertical: Bool) -> CGSize {
+    vertical
+        ? CGSize(width: DockStripCalculator.separatorCrossLength, height: DockStripCalculator.separatorGrabLength)
+        : CGSize(width: DockStripCalculator.separatorGrabLength, height: DockStripCalculator.separatorCrossLength)
+}
+
 // MARK: - App tile
 
 /// Leaf tile: reads the model through a plain reference so only its observing parent re-renders
@@ -150,6 +173,14 @@ struct AppTileView: View {
     var feedbackKey: String? = nil
     /// Runtime metadata for a transient running app that is not in the library.
     var runningApp: RunningAppSnapshot? = nil
+    /// Screen edge this tile sits against; the launch bounce hops away from it (into the
+    /// screen). `nil` disables the bounce (e.g. surfaces with no dock edge).
+    var bounceEdge: Edge? = nil
+    /// Model-derived revision passed by the AppKit magnification overlay's hosted cells. Its
+    /// value is not read directly; changing it makes SwiftUI re-evaluate this view's body when
+    /// badge/running/name values change, while keeping the tile's identity (and therefore its
+    /// launch-bounce and tap-feedback state) stable.
+    var stateKey: String = ""
 
     var body: some View {
         let app = model.config.library.apps[appID]
@@ -164,61 +195,73 @@ struct AppTileView: View {
         // corner. The icon artwork already has a transparent margin inside its frame, so the
         // badge stays aligned to the frame's trailing/top edges instead of being pushed outward.
         let badgeDiameter = iconSize * 0.375
-        VStack(spacing: 6) {
-            ZStack(alignment: .topTrailing) {
-                ZStack(alignment: .bottomTrailing) {
-                    if let app {
-                        Image(nsImage: model.icon(for: app))
-                            .resizable()
-                            .interpolation(.high)
-                            .frame(width: iconSize, height: iconSize)
-                            .opacity(app.isMissing ? 0.45 : 1.0)
-                    } else if runtimeApp != nil {
-                        Image(nsImage: model.icon(forBundleID: appID))
-                            .resizable()
-                            .interpolation(.high)
-                            .frame(width: iconSize, height: iconSize)
-                    } else {
-                        Image(systemName: "questionmark.square.dashed")
-                            .font(.system(size: iconSize * 0.64, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .frame(width: iconSize, height: iconSize)
+        let placeholder = appTilePlaceholderSize(iconSize: iconSize, showLabel: showLabel)
+        Group {
+            if visualHidden {
+                Color.clear.frame(width: placeholder.width, height: placeholder.height)
+            } else {
+                VStack(spacing: 6) {
+                    ZStack(alignment: .topTrailing) {
+                        ZStack(alignment: .bottomTrailing) {
+                            if let app {
+                                Image(nsImage: model.icon(for: app))
+                                    .resizable()
+                                    .interpolation(.high)
+                                    .frame(width: iconSize, height: iconSize)
+                                    .opacity(app.isMissing ? 0.45 : 1.0)
+                            } else if runtimeApp != nil {
+                                Image(nsImage: model.icon(forBundleID: appID))
+                                    .resizable()
+                                    .interpolation(.high)
+                                    .frame(width: iconSize, height: iconSize)
+                            } else {
+                                Image(systemName: "questionmark.square.dashed")
+                                    .font(.system(size: iconSize * 0.64, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: iconSize, height: iconSize)
+                            }
+                            if isRunning {
+                                Circle()
+                                    .fill(Color.white)
+                                    .frame(width: 6, height: 6)
+                                    .overlay(Circle().stroke(Color.black.opacity(0.5), lineWidth: 1))
+                                    .offset(x: 2, y: 2)
+                                    .transition(.scale(scale: 0.4).combined(with: .opacity))
+                            }
+                        }
+                        .animation(PanelMotion.indicator, value: isRunning)
+                        if let badge {
+                            Text(badge)
+                                .font(.system(size: iconSize * 0.208, weight: .bold, design: .rounded))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, iconSize * 0.104)
+                                .frame(minWidth: badgeDiameter, minHeight: badgeDiameter)
+                                .background(Capsule().fill(Color.red))
+                                .transition(.scale(scale: 0.6, anchor: .topTrailing).combined(with: .opacity))
+                        }
                     }
-                    if isRunning {
-                        Circle()
-                            .fill(Color.white)
-                            .frame(width: 6, height: 6)
-                            .overlay(Circle().stroke(Color.black.opacity(0.5), lineWidth: 1))
-                            .offset(x: 2, y: 2)
-                            .transition(.scale(scale: 0.4).combined(with: .opacity))
-                    }
-                }
-                .animation(PanelMotion.indicator, value: isRunning)
-                if let badge {
-                    Text(badge)
-                        .font(.system(size: iconSize * 0.208, weight: .bold, design: .rounded))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, iconSize * 0.104)
-                        .frame(minWidth: badgeDiameter, minHeight: badgeDiameter)
-                        .background(Capsule().fill(Color.red))
-                        .transition(.scale(scale: 0.6, anchor: .topTrailing).combined(with: .opacity))
-                }
-            }
-            .animation(PanelMotion.indicator, value: badge)
-            .frame(width: iconSize, height: iconSize)
+                    .animation(PanelMotion.indicator, value: badge)
+                    .frame(width: iconSize, height: iconSize)
 
-            if showLabel {
-                Text(resolvedName ?? L10n.t(.removedAppLabel))
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(app?.isMissing == true ? Color.secondary : Color.primary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(width: max(iconSize, 88))
+                    if showLabel {
+                        Text(resolvedName ?? L10n.t(.removedAppLabel))
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(app?.isMissing == true ? Color.secondary : Color.primary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(width: max(iconSize, 88))
+                    }
+                }
             }
         }
-        .opacity(visualHidden ? 0 : 1)
         .contentShape(Rectangle())
         .dockTileTapFeedback(feedback: tapFeedback, key: feedbackKey, action: onTap)
+        .launchBounce(
+            center: model.launchBounce,
+            bundleID: appID,
+            edge: bounceEdge,
+            iconSize: iconSize
+        )
         .help(resolvedName ?? L10n.t(.removedAppAccessibility))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(resolvedName ?? L10n.t(.removedAppAccessibility))
@@ -237,23 +280,30 @@ struct TrashTileView: View {
     var visualHidden: Bool = false
     var tapFeedback: StripTapFeedbackModel? = nil
     var feedbackKey: String? = nil
+    var stateKey: String = ""
 
     var body: some View {
-        VStack(spacing: 6) {
-            Image(nsImage: model.trashIcon())
-                .resizable()
-                .interpolation(.high)
-                .frame(width: iconSize, height: iconSize)
+        let placeholder = appTilePlaceholderSize(iconSize: iconSize, showLabel: showLabel)
+        Group {
+            if visualHidden {
+                Color.clear.frame(width: placeholder.width, height: placeholder.height)
+            } else {
+                VStack(spacing: 6) {
+                    Image(nsImage: model.trashIcon())
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: iconSize, height: iconSize)
 
-            if showLabel {
-                Text(L10n.t(.trash))
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .frame(width: max(iconSize, 88))
+                    if showLabel {
+                        Text(L10n.t(.trash))
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .frame(width: max(iconSize, 88))
+                    }
+                }
             }
         }
-        .opacity(visualHidden ? 0 : 1)
         .contentShape(Rectangle())
         .dockTileTapFeedback(feedback: tapFeedback, key: feedbackKey, action: onTap)
         .help(L10n.t(.trash))
@@ -278,34 +328,41 @@ struct MinimizedWindowTileView: View {
     var visualHidden: Bool = false
     var tapFeedback: StripTapFeedbackModel? = nil
     var feedbackKey: String? = nil
+    var stateKey: String = ""
 
     var body: some View {
-        VStack(spacing: DockStripCalculator.folderLabelGap) {
-            ZStack(alignment: .bottomTrailing) {
-                Image(nsImage: model.icon(forBundleID: entry.bundleID))
-                    .resizable()
-                    .interpolation(.high)
+        let placeholder = folderTilePlaceholderSize(iconSize: iconSize, showLabel: showLabel)
+        Group {
+            if visualHidden {
+                Color.clear.frame(width: placeholder.width, height: placeholder.height)
+            } else {
+                VStack(spacing: DockStripCalculator.folderLabelGap) {
+                    ZStack(alignment: .bottomTrailing) {
+                        Image(nsImage: model.icon(forBundleID: entry.bundleID))
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: iconSize, height: iconSize)
+                        Image(systemName: "macwindow")
+                            .font(.system(size: max(8, iconSize * 0.18), weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(max(3, iconSize * 0.07))
+                            .background(Circle().fill(Color.black.opacity(0.62)))
+                            .offset(x: 4, y: 4)
+                            .allowsHitTesting(false)
+                    }
                     .frame(width: iconSize, height: iconSize)
-                Image(systemName: "macwindow")
-                    .font(.system(size: max(8, iconSize * 0.18), weight: .bold))
-                    .foregroundStyle(.white)
-                    .padding(max(3, iconSize * 0.07))
-                    .background(Circle().fill(Color.black.opacity(0.62)))
-                    .offset(x: 4, y: 4)
-                    .allowsHitTesting(false)
-            }
-            .frame(width: iconSize, height: iconSize)
 
-            if showLabel {
-                Text(entry.displayTitle)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.primary.opacity(0.82))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(width: iconSize + DockStripCalculator.folderLabelExtraWidth)
+                    if showLabel {
+                        Text(entry.displayTitle)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.primary.opacity(0.82))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(width: iconSize + DockStripCalculator.folderLabelExtraWidth)
+                    }
+                }
             }
         }
-        .opacity(visualHidden ? 0 : 1)
         .contentShape(Rectangle())
         .dockTileTapFeedback(feedback: tapFeedback, key: feedbackKey, action: onTap)
         .help(entry.displayTitle)
@@ -767,12 +824,22 @@ struct StripPinnedItemContentView: View {
     /// hidden and the overlay is the only visible copy of the tile.
     var tapFeedback: StripTapFeedbackModel? = nil
     var feedbackKey: String? = nil
+    /// Changing this revision forces the inner tile body (badge / running indicator / folder
+    /// name) to re-evaluate without changing the view identity, so bounce and press feedback
+    /// keep running. Passed by the magnification overlay's hosted cell roots.
+    var stateKey: String = ""
 
     var body: some View {
         switch item {
         case .launcher:
-            LaunchpadGlyph(size: CGFloat(dock.appearance.iconSize))
-                .opacity(hideVisuals ? 0 : 1)
+            let iconSize = CGFloat(dock.appearance.iconSize)
+            Group {
+                if hideVisuals {
+                    Color.clear.frame(width: iconSize, height: iconSize)
+                } else {
+                    LaunchpadGlyph(size: iconSize)
+                }
+            }
                 .contentShape(Rectangle())
                 .dockTileTapFeedback(feedback: tapFeedback, key: feedbackKey, action: onLauncher)
                 .accessibilityLabel(L10n.t(.launchpad))
@@ -793,7 +860,9 @@ struct StripPinnedItemContentView: View {
                 onTap: { onAppTap(appID) },
                 visualHidden: hideVisuals,
                 tapFeedback: tapFeedback,
-                feedbackKey: feedbackKey
+                feedbackKey: feedbackKey,
+                bounceEdge: dock.edge,
+                stateKey: stateKey
             )
             .overlay(alignment: stripIndicatorAlignment(dock.edge)) {
                 if isRunning && !hideVisuals {
@@ -811,28 +880,43 @@ struct StripPinnedItemContentView: View {
                 onTap: onOpenTrash,
                 visualHidden: hideVisuals,
                 tapFeedback: tapFeedback,
-                feedbackKey: feedbackKey
+                feedbackKey: feedbackKey,
+                stateKey: stateKey
             )
         case .separator:
-            StripSeparatorVisual(vertical: dock.edge.isVertical)
-                .opacity(hideVisuals ? 0 : 1)
+            let size = separatorTilePlaceholderSize(vertical: dock.edge.isVertical)
+            Group {
+                if hideVisuals {
+                    Color.clear.frame(width: size.width, height: size.height)
+                } else {
+                    StripSeparatorVisual(vertical: dock.edge.isVertical)
+                }
+            }
+            .contentShape(Rectangle())
         }
     }
 
     @ViewBuilder
     private func folderItem(folderID: UUID) -> some View {
         if let folder = model.config.library.folders[folderID] {
-            VStack(spacing: 4) {
-                FolderIconView(model: model, folderID: folderID, size: CGFloat(dock.appearance.iconSize))
-                if dock.appearance.showLabels {
-                    Text(folder.name)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.primary.opacity(0.82))
-                        .lineLimit(1)
-                        .frame(width: CGFloat(dock.appearance.iconSize) + 18)
+            let iconSize = CGFloat(dock.appearance.iconSize)
+            let placeholder = folderTilePlaceholderSize(iconSize: iconSize, showLabel: dock.appearance.showLabels)
+            Group {
+                if hideVisuals {
+                    Color.clear.frame(width: placeholder.width, height: placeholder.height)
+                } else {
+                    VStack(spacing: 4) {
+                        FolderIconView(model: model, folderID: folderID, size: iconSize)
+                        if dock.appearance.showLabels {
+                            Text(folder.name)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.primary.opacity(0.82))
+                                .lineLimit(1)
+                                .frame(width: iconSize + 18)
+                        }
+                    }
                 }
             }
-            .opacity(hideVisuals ? 0 : 1)
             .contentShape(Rectangle())
             .dockTileTapFeedback(feedback: tapFeedback, key: feedbackKey) { onFolderTap(folderID) }
             .accessibilityLabel(folder.name)
@@ -853,6 +937,7 @@ struct StripTransientAppContentView: View {
     var hideVisuals: Bool = false
     var tapFeedback: StripTapFeedbackModel? = nil
     var feedbackKey: String? = nil
+    var stateKey: String = ""
 
     var body: some View {
         let showIndicator = dock.behavior.showRunningIndicators
@@ -867,7 +952,9 @@ struct StripTransientAppContentView: View {
             visualHidden: hideVisuals,
             tapFeedback: tapFeedback,
             feedbackKey: feedbackKey,
-            runningApp: app
+            runningApp: app,
+            bounceEdge: dock.edge,
+            stateKey: stateKey
         )
         .overlay(alignment: stripIndicatorAlignment(dock.edge)) {
             if showIndicator && !hideVisuals {
@@ -886,6 +973,10 @@ struct DockStripLiveContent: View {
     let dockID: UUID
     @ObservedObject var presentation: PanelPresentation
     @ObservedObject var magnify: StripMagnificationModel
+    /// Plain reference: only the per-cell `StripMagnifyHitTarget` wrappers observe pointer-driven
+    /// layout changes. Observing it here would invalidate the whole strip body on every move
+    /// (and rebuild every cell's context menu / drag modifiers), defeating the hit-layer split.
+    let hits: StripMagnifyHitModel
     let tapFeedback: StripTapFeedbackModel
     let onLauncher: () -> Void
     let onAppTap: (String) -> Void
@@ -933,38 +1024,30 @@ struct DockStripLiveContent: View {
                 let showMirrorDivider = (!entries.isEmpty || !transient.isEmpty) && !mirrored.isEmpty
                 let transientBaseIndex = entries.count
                 let mirrorBaseIndex = entries.count + transient.count + (showMirrorDivider ? 1 : 0)
-                let layout = DockMagnification.layout(
-                    for: dock,
-                    mirroredWindowCount: mirrored.count,
-                    transientAppCount: transient.count,
-                    pointer: magnifyEnabled ? magnify.pointerAlong : nil
-                )
                 let hideVisuals = magnify.baseHidden
                 GeometryReader { geometry in
                     if dock.edge.isVertical {
                         ScrollView(.vertical, showsIndicators: false) {
                             VStack(spacing: CGFloat(dock.appearance.spacing)) {
                                 ForEach(entries) { entry in
-                                    pinnedCell(entry.item, index: entry.index, dock: dock, layout: layout, hideVisuals: hideVisuals)
+                                    pinnedCell(entry.item, index: entry.index, dock: dock, hideVisuals: hideVisuals)
                                 }
                                 ForEach(Array(transient.enumerated()), id: \.element.bundleID) { item in
                                     transientCell(
                                         item.element,
                                         index: transientBaseIndex + item.offset,
                                         dock: dock,
-                                        layout: layout,
                                         hideVisuals: hideVisuals
                                     )
                                 }
                                 if showMirrorDivider {
-                                    mirrorDivider(dock, index: transientBaseIndex + transient.count, layout: layout, hideVisuals: hideVisuals)
+                                    mirrorDivider(dock, index: transientBaseIndex + transient.count, hideVisuals: hideVisuals)
                                 }
                                 ForEach(Array(mirrored.enumerated()), id: \.element.id) { item in
                                     mirroredWindowCell(
                                         item.element,
                                         dock: dock,
                                         index: mirrorBaseIndex + item.offset,
-                                        layout: layout,
                                         hideVisuals: hideVisuals
                                     )
                                 }
@@ -978,7 +1061,6 @@ struct DockStripLiveContent: View {
                             .animation(PanelMotion.stripLayout, value: dock.pinned)
                             .animation(PanelMotion.stripLayout, value: transient.map { $0.bundleID })
                             .animation(PanelMotion.stripLayout, value: mirrored)
-                            .animation(magnify.animation, value: magnify.pointerAlong)
                             .background(contentOriginReader)
                         }
                         .scrollBounceBehavior(.basedOnSize)
@@ -986,26 +1068,24 @@ struct DockStripLiveContent: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: CGFloat(dock.appearance.spacing)) {
                                 ForEach(entries) { entry in
-                                    pinnedCell(entry.item, index: entry.index, dock: dock, layout: layout, hideVisuals: hideVisuals)
+                                    pinnedCell(entry.item, index: entry.index, dock: dock, hideVisuals: hideVisuals)
                                 }
                                 ForEach(Array(transient.enumerated()), id: \.element.bundleID) { item in
                                     transientCell(
                                         item.element,
                                         index: transientBaseIndex + item.offset,
                                         dock: dock,
-                                        layout: layout,
                                         hideVisuals: hideVisuals
                                     )
                                 }
                                 if showMirrorDivider {
-                                    mirrorDivider(dock, index: transientBaseIndex + transient.count, layout: layout, hideVisuals: hideVisuals)
+                                    mirrorDivider(dock, index: transientBaseIndex + transient.count, hideVisuals: hideVisuals)
                                 }
                                 ForEach(Array(mirrored.enumerated()), id: \.element.id) { item in
                                     mirroredWindowCell(
                                         item.element,
                                         dock: dock,
                                         index: mirrorBaseIndex + item.offset,
-                                        layout: layout,
                                         hideVisuals: hideVisuals
                                     )
                                 }
@@ -1019,7 +1099,6 @@ struct DockStripLiveContent: View {
                             .animation(PanelMotion.stripLayout, value: dock.pinned)
                             .animation(PanelMotion.stripLayout, value: transient.map { $0.bundleID })
                             .animation(PanelMotion.stripLayout, value: mirrored)
-                            .animation(magnify.animation, value: magnify.pointerAlong)
                             .background(contentOriginReader)
                         }
                         .scrollBounceBehavior(.basedOnSize)
@@ -1089,7 +1168,6 @@ struct DockStripLiveContent: View {
         _ app: RunningAppSnapshot,
         index: Int,
         dock: DockConfig,
-        layout: DockMagnifyLayout,
         hideVisuals: Bool
     ) -> some View {
         let feedbackKey = "run-\(app.bundleID)"
@@ -1128,7 +1206,7 @@ struct DockStripLiveContent: View {
                 hover.exit(key: feedbackKey)
             }
         }
-        return magnifyTransform(cell, index: index, layout: layout, dock: dock)
+        return StripMagnifyHitTarget(hits: hits, index: index, edge: dock.edge, content: cell)
     }
 
     @ViewBuilder
@@ -1154,7 +1232,6 @@ struct DockStripLiveContent: View {
         _ item: PinnedItem,
         index: Int,
         dock: DockConfig,
-        layout: DockMagnifyLayout,
         hideVisuals: Bool
     ) -> some View {
         let cell = content(item, dock: dock, hideVisuals: hideVisuals, feedbackKey: "pin-\(index)")
@@ -1243,25 +1320,10 @@ struct DockStripLiveContent: View {
                 hover.exit(key: hoverKey(index: index))
             }
         }
-        return magnifyTransform(interactive, index: index, layout: layout, dock: dock)
-    }
-
-    /// Applies the pointer magnification on top of a cell: anchored on the screen-edge side so
-    /// tiles grow away from their edge, then moved along the strip axis to the fisheye slot.
-    private func magnifyTransform<Content: View>(
-        _ view: Content,
-        index: Int,
-        layout: DockMagnifyLayout,
-        dock: DockConfig
-    ) -> some View {
-        let scale = layout.scale(at: index)
-        let offset = layout.offset(at: index)
-        return view
-            .scaleEffect(scale, anchor: dock.edge.magnificationScaleAnchor)
-            .offset(
-                x: dock.edge.isVertical ? 0 : offset,
-                y: dock.edge.isVertical ? offset : 0
-            )
+        // The hit target applies the magnification transform on top of the whole cell (drag,
+        // context menu, hover and drop modifiers included) so interaction areas follow the
+        // enlarged tiles drawn by the AppKit overlay.
+        return StripMagnifyHitTarget(hits: hits, index: index, edge: dock.edge, content: interactive)
     }
 
     private func hoverKey(index: Int) -> String { "pin-\(index)" }
@@ -1307,9 +1369,11 @@ struct DockStripLiveContent: View {
     private func contextMenu(for item: PinnedItem, at index: Int, dock: DockConfig) -> some View {
         switch item {
         case .launcher:
+            // The Launchpad entry is the strip's primary launcher surface and cannot be
+            // unpinned; offer Settings here instead so it is reachable without opening the panel.
             Button(L10n.t(.contextOpenLaunchpad)) { onLauncher() }
             Divider()
-            Button(L10n.t(.contextUnpin)) { unpin(at: index) }
+            Button(L10n.t(.menuSettings)) { model.onOpenSettings?() }
         case .separator:
             Button(L10n.t(.contextUnpin)) { unpin(at: index) }
         case .folder(let folderID):
@@ -1355,18 +1419,17 @@ struct DockStripLiveContent: View {
     private func mirrorDivider(
         _ dock: DockConfig,
         index: Int,
-        layout: DockMagnifyLayout,
         hideVisuals: Bool
     ) -> some View {
-        magnifyTransform(
-            StripSeparatorVisual(vertical: dock.edge.isVertical)
+        StripMagnifyHitTarget(
+            hits: hits,
+            index: index,
+            edge: dock.edge,
+            content: StripSeparatorVisual(vertical: dock.edge.isVertical)
                 .opacity(hideVisuals ? 0 : 1)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
-                .transition(.opacity),
-            index: index,
-            layout: layout,
-            dock: dock
+                .transition(.opacity)
         )
     }
 
@@ -1374,11 +1437,13 @@ struct DockStripLiveContent: View {
         _ entry: MinimizedWindowEntry,
         dock: DockConfig,
         index: Int,
-        layout: DockMagnifyLayout,
         hideVisuals: Bool
     ) -> some View {
-        magnifyTransform(
-            MinimizedWindowTileView(
+        StripMagnifyHitTarget(
+            hits: hits,
+            index: index,
+            edge: dock.edge,
+            content: MinimizedWindowTileView(
                 model: model,
                 entry: entry,
                 iconSize: CGFloat(dock.appearance.iconSize),
@@ -1393,10 +1458,7 @@ struct DockStripLiveContent: View {
                     insertion: .scale(scale: 0.72).combined(with: .opacity),
                     removal: .scale(scale: 0.55).combined(with: .opacity)
                 )
-            ),
-            index: index,
-            layout: layout,
-            dock: dock
+            )
         )
     }
 
@@ -1457,6 +1519,7 @@ struct DockStripView: View {
     let dockID: UUID
     let presentation: PanelPresentation
     let magnify: StripMagnificationModel
+    let hits: StripMagnifyHitModel
     let tapFeedback: StripTapFeedbackModel
     let onLauncher: () -> Void
     let onAppTap: (String) -> Void
@@ -1481,6 +1544,7 @@ struct DockStripView: View {
                 dockID: dockID,
                 presentation: presentation,
                 magnify: magnify,
+                hits: hits,
                 tapFeedback: tapFeedback,
                 onLauncher: onLauncher,
                 onAppTap: onAppTap,
@@ -1853,6 +1917,7 @@ struct LaunchpadPanelView: View {
                             showBadges: dock?.behavior.showBadges ?? false,
                             metrics: metrics,
                             dragCoordinator: libraryDrag,
+                            edge: edge,
                             onClose: { withAnimation(PanelMotion.contentSwap) { state.openFolderID = nil } },
                             onDismiss: onDismiss
                         )
@@ -2039,7 +2104,8 @@ struct LaunchpadPanelView: View {
                 showBadge: dock?.behavior.showBadges ?? false,
                 onTap: {
                     launchAppWithFeedback(result.appID)
-                }
+                },
+                bounceEdge: edge
             )
             if let folderName = result.folderName {
                 Text(folderName)
@@ -2125,6 +2191,7 @@ struct LaunchpadPanelView: View {
                                 showBadges: dock?.behavior.showBadges ?? false,
                                 metrics: metrics,
                                 dragCoordinator: libraryDrag,
+                                edge: edge,
                                 onOpenFolder: { folderID in
                                     openFolder(folderID)
                                 },
@@ -2385,7 +2452,13 @@ struct LaunchpadPanelView: View {
     @ViewBuilder
     private func shelfContextMenu(for item: PinnedItem, at index: Int) -> some View {
         switch item {
-        case .launcher, .separator:
+        case .launcher:
+            // Same rule as the collapsed strip: the Launchpad entry stays pinned; offer Settings.
+            Button(L10n.t(.menuSettings)) {
+                onDismiss()
+                DispatchQueue.main.async { model.onOpenSettings?() }
+            }
+        case .separator:
             Button(L10n.t(.contextUnpin)) { unpinShelf(at: index) }
         case .trash:
             Button(L10n.t(.contextOpenTrash)) { openTrashImmediately() }
@@ -2519,7 +2592,8 @@ struct LaunchpadPanelView: View {
             showLabel: true,
             showRunningIndicator: true,
             showBadge: dock?.behavior.showBadges ?? false,
-            onTap: { launchAppWithFeedback(appID) }
+            onTap: { launchAppWithFeedback(appID) },
+            bounceEdge: edge
         )
         .frame(width: 88, alignment: .top)
         .contentShape(Rectangle())
@@ -2687,6 +2761,8 @@ struct LibraryNodeTile: View {
     let showBadges: Bool
     let metrics: LaunchpadGridMetrics
     let dragCoordinator: LibraryDropCoordinator
+    /// Panel edge, so a launching app's tile bounces away from the screen edge.
+    let edge: Edge
     let onOpenFolder: (UUID) -> Void
     let onLaunch: (String) -> Void
 
@@ -2701,7 +2777,8 @@ struct LibraryNodeTile: View {
                     showLabel: true,
                     showRunningIndicator: true,
                     showBadge: showBadges,
-                    onTap: { onLaunch(appID) }
+                    onTap: { onLaunch(appID) },
+                    bounceEdge: edge
                 )
                 .onDrag {
                     dragCoordinator.begin(payload: DragPayload.app(appID))
@@ -2756,6 +2833,8 @@ struct FolderOverlayView: View {
     let showBadges: Bool
     let metrics: LaunchpadGridMetrics
     let dragCoordinator: LibraryDropCoordinator
+    /// Panel edge, so a launching app's tile bounces away from the screen edge.
+    let edge: Edge
     let onClose: () -> Void
     let onDismiss: () -> Void
     @StateObject private var state = FolderOverlayState()
@@ -2963,7 +3042,8 @@ struct FolderOverlayView: View {
                                 model.launchApp(appID)
                                 dismiss()
                             }
-                        }
+                        },
+                        bounceEdge: edge
                     )
                     .frame(width: metrics.tileWidth, height: metrics.tileHeight, alignment: .top)
                     .onDrag {

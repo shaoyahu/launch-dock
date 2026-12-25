@@ -23,8 +23,11 @@ echo "== [6/7] menu-bar glyph gate =="
 bash scripts/check_menubar_glyph.sh
 
 echo "== [7/7] docs & hygiene =="
-for f in LICENSE README.md docs/PLAN.md scripts/ui_harness/run.sh scripts/window_avoidance_harness/run.sh scripts/window_avoidance_harness/run.py scripts/check_localization.py scripts/check_menubar_glyph.sh scripts/menubar_glyph_check/main.swift assets/icon/AppIcon.svg assets/icon/AppIcon.icns scripts/make_icon.sh; do
+for f in LICENSE README.md docs/PLAN.md scripts/setup_signing.sh scripts/ui_harness/run.sh scripts/window_avoidance_harness/run.sh scripts/window_avoidance_harness/run.py scripts/check_localization.py scripts/check_menubar_glyph.sh scripts/menubar_glyph_check/main.swift assets/icon/AppIcon.svg assets/icon/AppIcon.icns scripts/make_icon.sh; do
   [ -f "$f" ] || { echo "missing required file: $f" >&2; exit 1; }
+done
+for script in scripts/*.sh; do
+  bash -n "$script"
 done
 # @State requires the SwiftUIMacros plugin, which Command Line Tools lacks; the app uses
 # @StateObject for local view state instead.

@@ -114,7 +114,19 @@ for rep in icon_16x16:16 icon_16x16@2x:32 icon_32x32:32 icon_32x32@2x:64 \
 done
 rm -rf "$ICON_TMP"
 
-# 5) Signature validity (ad-hoc or a stable identity).
+# 5) Signature validity and stable TCC identity. TCC stores Accessibility grants against
+# the designated requirement: ad-hoc signing uses a per-build cdhash, while a certificate
+# yields identifier + certificate/anchor that survives rebuilds and updates.
 codesign --verify --deep --strict "$APP" >/dev/null 2>&1 || fail "codesign --verify failed"
+DR="$(codesign -d -r- "$APP" 2>&1 || true)"
+if printf '%s\n' "$DR" | grep -q 'cdhash'; then
+  fail "ad-hoc signed (cdhash designated requirement changes every rebuild); run scripts/setup_signing.sh and rebuild"
+fi
+if ! printf '%s\n' "$DR" | grep -q 'identifier "com.launchdock.app"'; then
+  fail "designated requirement does not identify com.launchdock.app: ${DR:-missing}"
+fi
+if ! printf '%s\n' "$DR" | grep -Eq 'certificate leaf|anchor apple'; then
+  fail "designated requirement is not certificate-anchored: ${DR:-missing}"
+fi
 
 echo "audit passed: $SOURCES -> $APP"

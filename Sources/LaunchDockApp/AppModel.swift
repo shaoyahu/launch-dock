@@ -71,6 +71,8 @@ final class AppModel: ObservableObject {
 
     let logger: AppLogger
     let store: ConfigStore
+    /// Native-Dock-style launch bounce state; tiles subscribe to it directly.
+    let launchBounce: LaunchBounceCenter
     let accessibility = AccessibilityService()
     let displayManager = DisplayManager()
     let minimizedWindowMonitor: MinimizedWindowMonitor
@@ -112,6 +114,7 @@ final class AppModel: ObservableObject {
         self.store = store
         self.logger = logger
         self.config = loaded
+        self.launchBounce = LaunchBounceCenter(logger: logger)
         self.minimizedWindowMonitor = MinimizedWindowMonitor(logger: logger)
         self.minimizedWindowMonitor.onChange = { [weak self] entries in
             self?.applyMinimizedWindows(entries)
@@ -142,6 +145,7 @@ final class AppModel: ObservableObject {
         directoryWatcher = nil
         badgeTimer?.invalidate()
         badgeTimer = nil
+        launchBounce.stopAll()
         minimizedWindowMonitor.shutdown()
         flushPendingPersistence()
         iconPrewarmGeneration += 1
@@ -830,12 +834,22 @@ final class AppModel: ObservableObject {
             logger.log("app_launch_failed", ["role": "launcher", "bundle_id": app.bundleID, "reason": "missing_path"])
             return
         }
+        // Native-Dock-style launch bounce: only when the app was not running when opened.
+        let wasRunning = runningApplication(for: app.bundleID) != nil
+        if LaunchBouncePolicy.shouldBounce(
+            isRunning: wasRunning,
+            requiresReopen: SystemApps.requiresReopen(app.bundleID),
+            reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        ) {
+            launchBounce.begin(app.bundleID)
+        }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
         NSWorkspace.shared.openApplication(at: url, configuration: configuration) { [weak self] _, error in
             if let error {
                 let message = L10n.t(.statusLaunchFailed, app.name, error.localizedDescription)
                 DispatchQueue.main.async {
+                    self?.launchBounce.cancel(app.bundleID, reason: "launch_failed")
                     self?.logger.log("app_launch_failed", ["role": "launcher", "bundle_id": app.bundleID, "reason": error.localizedDescription])
                     self?.statusMessage = message
                 }
@@ -887,7 +901,15 @@ final class AppModel: ObservableObject {
             return
         }
         let isActive = running?.isActive ?? false
-        let intent = DockClickResolver.intent(isRunning: running != nil, isActive: isActive, axTrusted: axTrusted)
+        // An active app whose windows are all minimized (after the first click) must restore
+        // them on the next click instead of being asked to minimize again.
+        let windowState = running.map { accessibility.windowState(pid: $0.processIdentifier) } ?? .unknown
+        let intent = DockClickResolver.intent(
+            isRunning: running != nil,
+            isActive: isActive,
+            axTrusted: axTrusted,
+            windowState: windowState
+        )
         switch intent {
         case .launch:
             if let libraryApp { openApp(libraryApp) }
@@ -898,9 +920,16 @@ final class AppModel: ObservableObject {
             }
         case .activateAndRestore:
             if let running {
-                _ = accessibility.restoreMinimizedWindows(pid: running.processIdentifier)
+                let restored = accessibility.restoreMinimizedWindows(pid: running.processIdentifier)
                 if running.isHidden { running.unhide() }
                 running.activate(options: [])
+                if restored > 0 {
+                    logger.log("dock_icon_restored", [
+                        "role": "launcher",
+                        "bundle_id": bundleID,
+                        "windows": restored
+                    ])
+                }
             }
         case .minimize:
             if let running {
@@ -914,6 +943,7 @@ final class AppModel: ObservableObject {
             "role": "launcher",
             "bundle_id": bundleID,
             "intent": String(describing: intent),
+            "window_state": String(describing: windowState),
             "ax_trusted": axTrusted
         ])
     }

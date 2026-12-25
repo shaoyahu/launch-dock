@@ -127,6 +127,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func handleDisplaysChanged() {
         model.refreshDisplays()
         coordinator.refreshAll()
+        settingsWindowController?.screenConfigurationDidChange()
         logger.log("displays_changed", ["role": "launcher", "displays": displayDictionaries()])
     }
 
@@ -135,6 +136,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.refreshDisplays()
         model.refreshAccessibility()
         coordinator.refreshNow()
+        settingsWindowController?.screenConfigurationDidChange()
         updateStatusMenu()
     }
 

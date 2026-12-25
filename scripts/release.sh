@@ -6,7 +6,7 @@ cd "$ROOT"
 
 usage() {
   echo "usage: bash scripts/release.sh <version> <build>" >&2
-  echo "  e.g. bash scripts/release.sh 0.4.0 5" >&2
+  echo "  e.g. bash scripts/release.sh 0.5.0 6" >&2
   exit 2
 }
 [ $# -eq 2 ] || usage
@@ -72,6 +72,17 @@ fi
 # Build the app with the requested marketing version and Sparkle build number.
 LAUNCHDOCK_VERSION="$VERSION" LAUNCHDOCK_BUILD="$BUILD" bash scripts/build_app.sh
 APP="$ROOT/dist/LaunchDock.app"
+
+# Release artifacts must keep one TCC identity across updates: reject ad-hoc/cdhash builds.
+RELEASE_DR="$(codesign -d -r- "$APP" 2>&1 || true)"
+if printf '%s\n' "$RELEASE_DR" | grep -q 'cdhash' \
+   || ! printf '%s\n' "$RELEASE_DR" | grep -q 'identifier "com.launchdock.app"' \
+   || ! printf '%s\n' "$RELEASE_DR" | grep -Eq 'certificate leaf|anchor apple'; then
+  echo "release FAIL: app is not signed with a stable certificate identity:" >&2
+  printf '%s\n' "$RELEASE_DR" >&2
+  exit 1
+fi
+echo "Release signing requirement: $(printf '%s\n' "$RELEASE_DR" | grep -E 'designated =>' | head -1 | sed 's/^[#[:space:]]*//')"
 
 GENERATE_APPCAST="$(find "$ROOT/.build/artifacts" -type f -path '*/Sparkle/bin/generate_appcast' 2>/dev/null | head -1)"
 [ -n "$GENERATE_APPCAST" ] || { echo "missing Sparkle generate_appcast under .build/artifacts" >&2; exit 1; }

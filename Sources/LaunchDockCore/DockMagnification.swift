@@ -394,3 +394,184 @@ public enum DockMagnification {
         }
     }
 }
+
+/// Base frame of one cell inside the magnification overlay stage, in unflipped AppKit
+/// coordinates (origin bottom-left, y up), plus the layer anchor position (cell center).
+public struct DockMagnifyCellFrame: Equatable, Sendable {
+    public let frame: CGRect
+    public let center: CGPoint
+
+    public init(frame: CGRect, center: CGPoint) {
+        self.frame = frame
+        self.center = center
+    }
+}
+
+/// Target placement for one overlay layer anchored at its bottom-left origin (`anchorPoint`
+/// `(0, 0)`, matching AppKit layer-backed views).
+public struct DockMagnifyLayerPlacement: Equatable, Sendable {
+    public let scale: CGFloat
+    public let origin: CGPoint
+
+    public init(scale: CGFloat, origin: CGPoint) {
+        self.scale = scale
+        self.origin = origin
+    }
+}
+
+/// Pure geometry shared by the AppKit magnification overlay and its tests. The interactive strip
+/// and the overlay both center the same padded row computed from `DockStripCalculator` cells;
+/// these helpers keep overlay placement and edge-anchored growth verifiable without AppKit.
+public enum DockMagnifyOverlayGeometry {
+    /// Computes the identity (unmagnified) frame for every overlay cell. `pillSize` is the base
+    /// strip frame size, `stageSize` the overlay stage size (grown away from the screen edge by
+    /// `headroom`), and `contentOrigin` the padded row origin reported by the interactive strip
+    /// (scroll offset). Coordinates are AppKit bottom-left y-up.
+    public static func baseFrames(
+        edge: Edge,
+        pillSize: CGSize,
+        headroom: CGFloat,
+        spacing: CGFloat,
+        cells: [DockMagnifyCell],
+        contentOrigin: CGPoint,
+        stageSize: CGSize
+    ) -> [DockMagnifyCellFrame] {
+        guard pillSize.width > 0, pillSize.height > 0, stageSize.width > 0, stageSize.height > 0, !cells.isEmpty else {
+            return []
+        }
+        let vertical = edge.isVertical
+        let pillAlong = vertical ? pillSize.height : pillSize.width
+        let pillCross = vertical ? pillSize.width : pillSize.height
+        let gap = spacing.isFinite ? max(0, spacing) : 0
+        let headroom = headroom.isFinite ? max(0, headroom) : 0
+        let rowAlong = cells.reduce(CGFloat(0)) { $0 + $1.along } + gap * CGFloat(max(0, cells.count - 1))
+        let startAlong = (pillAlong - rowAlong) / 2
+        let crossCenter = pillCross / 2
+        let pillOrigin: CGPoint
+        switch edge {
+        case .bottom: pillOrigin = CGPoint(x: 0, y: headroom)
+        case .top, .left: pillOrigin = .zero
+        case .right: pillOrigin = CGPoint(x: headroom, y: 0)
+        }
+        var result: [DockMagnifyCellFrame] = []
+        result.reserveCapacity(cells.count)
+        var cursor = startAlong
+        for cell in cells {
+            let alongCenter = cursor + cell.along / 2
+            let cellWidth = vertical ? cell.cross : cell.along
+            let cellHeight = vertical ? cell.along : cell.cross
+            let topX: CGFloat
+            let topY: CGFloat
+            if vertical {
+                topX = pillOrigin.x + contentOrigin.x + crossCenter - cellWidth / 2
+                topY = pillOrigin.y + contentOrigin.y + alongCenter - cellHeight / 2
+            } else {
+                topX = pillOrigin.x + contentOrigin.x + alongCenter - cellWidth / 2
+                topY = pillOrigin.y + contentOrigin.y + crossCenter - cellHeight / 2
+            }
+            // Stage coordinates are top-left; AppKit layers are bottom-left y-up.
+            let appKitY = stageSize.height - topY - cellHeight
+            let frame = CGRect(x: topX, y: appKitY, width: cellWidth, height: cellHeight)
+            result.append(DockMagnifyCellFrame(
+                frame: frame,
+                center: CGPoint(x: frame.midX, y: frame.midY)
+            ))
+            cursor += cell.along + gap
+        }
+        return result
+    }
+
+    /// Computes the layer scale and bottom-left origin for a cell whose layer is anchored at
+    /// `(0, 0)`. Scaling mirrors SwiftUI's edge anchors: the screen-edge side stays fixed and
+    /// the cell grows away from it; bottom/top cells stay horizontally centered, left/right
+    /// cells stay vertically centered. The layout offset runs along the strip axis in top-left
+    /// (axis-forward) coordinates, so vertical-axis offsets are negated for AppKit y-up.
+    public static func layerPlacement(
+        edge: Edge,
+        cellSize: CGSize,
+        baseCenter: CGPoint,
+        scale rawScale: CGFloat,
+        offset rawOffset: CGFloat,
+        scales: Bool
+    ) -> DockMagnifyLayerPlacement {
+        let safeScale = rawScale.isFinite && rawScale > 0 ? rawScale : 1
+        let safeOffset = rawOffset.isFinite ? rawOffset : 0
+        let scale = scales ? safeScale : 1
+        let offset = scales ? safeOffset : 0
+        let width = cellSize.width
+        let height = cellSize.height
+        let baseX = baseCenter.x - width / 2
+        let baseY = baseCenter.y - height / 2
+        let scaledWidth = width * scale
+        let scaledHeight = height * scale
+        let origin: CGPoint
+        switch edge {
+        case .bottom:
+            origin = CGPoint(
+                x: baseX + (width - scaledWidth) / 2 + offset,
+                y: baseY
+            )
+        case .top:
+            origin = CGPoint(
+                x: baseX + (width - scaledWidth) / 2 + offset,
+                y: baseY + height - scaledHeight
+            )
+        case .left:
+            origin = CGPoint(
+                x: baseX,
+                y: baseY + (height - scaledHeight) / 2 - offset
+            )
+        case .right:
+            origin = CGPoint(
+                x: baseX + width - scaledWidth,
+                y: baseY + (height - scaledHeight) / 2 - offset
+            )
+        }
+        return DockMagnifyLayerPlacement(scale: scale, origin: origin)
+    }
+}
+
+/// SwiftUI identities for overlaid strip tiles. Each overlay tile is hosted in its own
+/// `NSHostingView` whose root observes `AppModel`, but the leaf tile views receive only stable
+/// references and non-capturing closures. SwiftUI therefore treats their inputs as unchanged
+/// and skips their bodies when a badge, running indicator, name or title changes; keying the
+/// leaf with these fingerprints forces a fresh render exactly when a displayed value changes.
+/// Pure so the covered fields are unit-testable.
+public enum DockMagnifyOverlayIdentity {
+    public static func pinnedStateKey(
+        for item: PinnedItem,
+        app: AppItem?,
+        folder: AppFolder?,
+        isRunning: Bool,
+        badge: String?,
+        language: AppLanguage
+    ) -> String {
+        let languageCode = language.rawValue
+        switch item {
+        case .launcher:
+            return "launcher|\(languageCode)"
+        case .app(let appID):
+            return "app|\(appID)|\(app?.name ?? "")|\(app?.path ?? "")|\(app?.isMissing == true ? 1 : 0)|\(isRunning ? 1 : 0)|\(badge ?? "")|\(languageCode)"
+        case .folder(let folderID):
+            return "folder|\(folderID.uuidString)|\(folder?.name ?? "")|\(languageCode)"
+        case .trash:
+            return "trash|\(languageCode)"
+        case .separator:
+            return "separator"
+        }
+    }
+
+    public static func transientStateKey(
+        appID: String,
+        name: String,
+        libraryApp: AppItem?,
+        badge: String?,
+        language: AppLanguage
+    ) -> String {
+        "\(appID)|\(name)|\(libraryApp?.path ?? "")|\(libraryApp?.isMissing == true ? 1 : 0)|\(badge ?? "")|\(language.rawValue)"
+    }
+
+    public static func minimizedStateKey(_ entry: MinimizedWindowEntry, language: AppLanguage) -> String {
+        "\(entry.id)|\(entry.appName)|\(entry.displayTitle)|\(language.rawValue)"
+    }
+}

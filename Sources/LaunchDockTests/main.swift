@@ -2238,9 +2238,48 @@ let stateAndFullscreenTests: [(String, () throws -> Void)] = [
         try equal(DockClickResolver.intent(isRunning: false, isActive: false, axTrusted: true), .launch)
         try equal(DockClickResolver.intent(isRunning: true, isActive: true, axTrusted: false), .noop, "minimize requires Accessibility")
         try equal(DockClickResolver.intent(isRunning: true, isActive: true, axTrusted: true), .minimize)
+        try equal(
+            DockClickResolver.intent(isRunning: true, isActive: true, axTrusted: true, windowState: .visibleWindows),
+            .minimize
+        )
+        try equal(
+            DockClickResolver.intent(isRunning: true, isActive: true, axTrusted: true, windowState: .unknown),
+            .minimize,
+            "unreadable AX state keeps the old minimize attempt"
+        )
+        try equal(
+            DockClickResolver.intent(isRunning: true, isActive: true, axTrusted: true, windowState: .allMinimized),
+            .activateAndRestore,
+            "second click on a still-active app with minimized windows restores them"
+        )
+        try equal(
+            DockClickResolver.intent(isRunning: true, isActive: true, axTrusted: true, windowState: .noWindows),
+            .noop
+        )
+        try equal(
+            DockClickResolver.intent(isRunning: true, isActive: true, axTrusted: false, windowState: .allMinimized),
+            .noop,
+            "restore still requires Accessibility"
+        )
         try equal(DockClickResolver.intent(isRunning: true, isActive: false, axTrusted: false), .activate)
         try equal(DockClickResolver.intent(isRunning: true, isActive: false, axTrusted: true), .activateAndRestore)
+        try equal(
+            DockClickResolver.intent(isRunning: true, isActive: false, axTrusted: true, windowState: .visibleWindows),
+            .activateAndRestore
+        )
         try equal(AccessibilityService.statusLabelAttribute as String, "AXStatusLabel")
+    }),
+
+    ("accessibility.windowStateClassificationIsConservative", {
+        typealias Classifier = DockWindowStateClassifier
+        try equal(Classifier.classify(windowCount: nil, visible: 0, minimized: 0, unreadable: 0), .unknown, "failed window-list read is unknown, not noWindows")
+        try equal(Classifier.classify(windowCount: 0, visible: 0, minimized: 0, unreadable: 0), .noWindows)
+        try equal(Classifier.classify(windowCount: 2, visible: 2, minimized: 0, unreadable: 0), .visibleWindows)
+        try equal(Classifier.classify(windowCount: 3, visible: 1, minimized: 1, unreadable: 1), .visibleWindows, "one readable visible window is enough to keep minimize")
+        try equal(Classifier.classify(windowCount: 2, visible: 0, minimized: 2, unreadable: 0), .allMinimized)
+        try equal(Classifier.classify(windowCount: 3, visible: 0, minimized: 2, unreadable: 1), .unknown, "an unreadable window may be visible; never claim all minimized")
+        try equal(Classifier.classify(windowCount: 1, visible: 0, minimized: 0, unreadable: 1), .unknown)
+        try equal(Classifier.classify(windowCount: 1, visible: 0, minimized: 0, unreadable: 0), .unknown)
     }),
 
     ("accessibility.settingsLinkOpensAccessibilityPaneWithFallback", {
@@ -4346,10 +4385,276 @@ let windowAndLocalizationTests: [(String, () throws -> Void)] = [
         try check(layout.scale(at: 3) > 1, "mirrored tile scales alongside pinned tiles")
         let layoutMirroredCount = DockMagnification.layout(for: dock, mirroredWindowCount: 0, pointer: 12 + 58 + 24).scales.count
         try equal(layoutMirroredCount, 2, "layout follows mirrored window count")
+    }),
+
+    ("magnification.overlayBaseFramesAlignWithStripOnEveryEdge", {
+        let pins: [PinnedItem] = [.launcher, .app("a"), .app("b"), .separator, .app("c")]
+        let labels = [false, true]
+        let gap: CGFloat = 8
+        for edge in Edge.allCases {
+            for showLabels in labels {
+                let dock = DockConfig(
+                    edge: edge,
+                    pinned: pins,
+                    appearance: DockAppearance(iconSize: 48, spacing: gap, magnification: 1, showLabels: showLabels),
+                    behavior: DockBehavior(showMinimizedWindows: true)
+                )
+                let metrics = DockStripCalculator.metrics(for: dock, mirroredWindowCount: 1)
+                let pillSize = edge.isVertical
+                    ? CGSize(width: metrics.thickness, height: metrics.length)
+                    : CGSize(width: metrics.length, height: metrics.thickness)
+                let headroom = DockMagnification.stageHeadroom(for: dock, mirroredWindowCount: 1)
+                let stripFrame = CGRect(x: 100, y: 200, width: pillSize.width, height: pillSize.height)
+                let stageFrame = DockMagnification.stageFrame(stripFrame: stripFrame, edge: edge, headroom: headroom)
+                let cells = DockMagnification.cells(for: dock, mirroredWindowCount: 1)
+                let frames = DockMagnifyOverlayGeometry.baseFrames(
+                    edge: edge,
+                    pillSize: pillSize,
+                    headroom: headroom,
+                    spacing: gap,
+                    cells: cells,
+                    contentOrigin: .zero,
+                    stageSize: stageFrame.size
+                )
+                try equal(frames.count, cells.count, "one overlay frame per cell (edge \(edge) labels \(showLabels))")
+                let pill = CGRect(
+                    x: stripFrame.minX - stageFrame.minX,
+                    y: stripFrame.minY - stageFrame.minY,
+                    width: stripFrame.width,
+                    height: stripFrame.height
+                )
+                let pad = DockStripCalculator.padding
+                if edge.isVertical {
+                    try check(abs(frames[0].frame.maxY - (pill.maxY - pad)) < 0.001, "first vertical cell starts at the top padding (edge \(edge))")
+                    try check(abs(frames[frames.count - 1].frame.minY - (pill.minY + pad)) < 0.001, "last vertical cell ends at the bottom padding (edge \(edge))")
+                    for (index, entry) in frames.enumerated() {
+                        try check(abs(entry.center.x - pill.midX) < 0.001, "vertical cell \(index) centered across pill")
+                        try check(pill.minX <= entry.frame.minX && entry.frame.maxX <= pill.maxX, "vertical cell stays inside pill cross-axis")
+                    }
+                } else {
+                    try check(abs(frames[0].frame.minX - (pill.minX + pad)) < 0.001, "first horizontal cell starts at the leading padding (edge \(edge))")
+                    try check(abs(frames[frames.count - 1].frame.maxX - (pill.maxX - pad)) < 0.001, "last horizontal cell ends at the trailing padding (edge \(edge))")
+                    for (index, entry) in frames.enumerated() {
+                        try check(abs(entry.center.y - pill.midY) < 0.001, "horizontal cell \(index) centered across pill")
+                        try check(pill.minY <= entry.frame.minY && entry.frame.maxY <= pill.maxY, "horizontal cell stays inside pill cross-axis")
+                    }
+                }
+                // Consecutive cells keep the dock spacing.
+                for index in 1..<frames.count {
+                    let delta = edge.isVertical
+                        ? frames[index - 1].frame.minY - frames[index].frame.maxY
+                        : frames[index].frame.minX - frames[index - 1].frame.maxX
+                    try check(abs(delta - gap) < 0.001, "adjacent cells keep spacing (edge \(edge) index \(index))")
+                }
+                // A scroll offset shifts every cell along the strip axes (y is negated for AppKit y-up).
+                let shifted = DockMagnifyOverlayGeometry.baseFrames(
+                    edge: edge,
+                    pillSize: pillSize,
+                    headroom: headroom,
+                    spacing: gap,
+                    cells: cells,
+                    contentOrigin: CGPoint(x: 5, y: 7),
+                    stageSize: stageFrame.size
+                )
+                for index in 0..<frames.count {
+                    try check(abs(shifted[index].frame.minX - (frames[index].frame.minX + 5)) < 0.001, "content origin shifts x")
+                    try check(abs(shifted[index].frame.minY - (frames[index].frame.minY - 7)) < 0.001, "top-left content origin y-down shifts AppKit y by -7")
+                }
+            }
+        }
+        let empty = DockMagnifyOverlayGeometry.baseFrames(edge: .bottom, pillSize: .zero, headroom: 0, spacing: 0, cells: [], contentOrigin: .zero, stageSize: CGSize(width: 100, height: 100))
+        try check(empty.isEmpty, "no cells produce no frames")
+    }),
+
+    ("magnification.overlayLayerPlacementAnchorsEdgesAndAppliesAxisOffset", {
+        let size = CGSize(width: 40, height: 30)
+        let center = CGPoint(x: 300, y: 200)
+        let baseX = center.x - 20
+        let baseY = center.y - 15
+        let scale: CGFloat = 1.5
+        let scaledW = size.width * scale
+        let scaledH = size.height * scale
+        let offset: CGFloat = 12
+
+        // Top edge: top side fixed, horizontally centered then offset along +x (AppKit y-up).
+        let top = DockMagnifyOverlayGeometry.layerPlacement(edge: .top, cellSize: size, baseCenter: center, scale: scale, offset: offset, scales: true)
+        try equal(top.scale, scale)
+        try check(abs((top.origin.y + scaledH) - (baseY + size.height)) < 0.001, "top edge stays anchored at the screen-edge side")
+        try check(abs((top.origin.x + scaledW / 2) - (center.x + offset)) < 0.001, "top tile stays centered across and moves along x")
+
+        // Bottom edge: bottom side fixed, grows up, offset along +x.
+        let bottom = DockMagnifyOverlayGeometry.layerPlacement(edge: .bottom, cellSize: size, baseCenter: center, scale: scale, offset: offset, scales: true)
+        try check(abs(bottom.origin.y - baseY) < 0.001, "bottom edge stays anchored")
+        try check(abs((bottom.origin.x + scaledW / 2) - (center.x + offset)) < 0.001, "bottom tile moves along x")
+
+        // Left edge: left side fixed, vertically centered then moved down (-y) for a +offset.
+        let left = DockMagnifyOverlayGeometry.layerPlacement(edge: .left, cellSize: size, baseCenter: center, scale: scale, offset: offset, scales: true)
+        try check(abs(left.origin.x - baseX) < 0.001, "left edge stays anchored")
+        try check(abs((left.origin.y + scaledH / 2) - (center.y - offset)) < 0.001, "left tile moves down along the vertical axis")
+
+        // Right edge: right side fixed, grows left, offset moves down.
+        let right = DockMagnifyOverlayGeometry.layerPlacement(edge: .right, cellSize: size, baseCenter: center, scale: scale, offset: offset, scales: true)
+        try check(abs((right.origin.x + scaledW) - (baseX + size.width)) < 0.001, "right edge stays anchored")
+        try check(abs((right.origin.y + scaledH / 2) - (center.y - offset)) < 0.001, "right tile moves down along the vertical axis")
+
+        // Separators/divider never scale or shift.
+        let fixed = DockMagnifyOverlayGeometry.layerPlacement(edge: .bottom, cellSize: size, baseCenter: center, scale: scale, offset: offset, scales: false)
+        try equal(fixed.scale, 1)
+        try equal(fixed.origin.x, baseX)
+        try equal(fixed.origin.y, baseY)
+
+        // Non-finite inputs degrade to identity instead of poisoning layer geometry.
+        let unsafe = DockMagnifyOverlayGeometry.layerPlacement(edge: .top, cellSize: size, baseCenter: center, scale: .nan, offset: .infinity, scales: true)
+        try equal(unsafe.scale, 1)
+        try equal(unsafe.origin.x, baseX)
+        try equal(unsafe.origin.y, baseY)
+    }),
+
+    ("magnification.overlayTileIdentityTracksBadgeRunningAndTitles", {
+        typealias Identity = DockMagnifyOverlayIdentity
+        let app = AppItem(bundleID: "com.example.chat", name: "Chat", path: "/Applications/Chat.app")
+        let appItem = PinnedItem.app(app.bundleID)
+        let defaultApp = app
+        func pinnedKey(
+            app: AppItem? = nil,
+            isRunning: Bool = false,
+            badge: String? = nil,
+            language: AppLanguage = .simplifiedChinese
+        ) -> String {
+            Identity.pinnedStateKey(
+                for: appItem,
+                app: app ?? defaultApp,
+                folder: nil,
+                isRunning: isRunning,
+                badge: badge,
+                language: language
+            )
+        }
+        let base = pinnedKey()
+        try equal(base, pinnedKey(), "same inputs produce the same identity key")
+        try check(base != pinnedKey(badge: "2"), "a new badge must force the overlaid tile to repaint")
+        try check(pinnedKey(badge: "2") != pinnedKey(badge: "22"), "changed badge values must differ")
+        try check(base != pinnedKey(isRunning: true), "running indicator changes must force a repaint")
+        var renamed = app
+        renamed.name = "Chat 2"
+        try check(pinnedKey(app: renamed) != base, "localized name changes must force a repaint")
+        var missing = app
+        missing.isMissing = true
+        try check(pinnedKey(app: missing) != base, "missing state changes must force a repaint")
+        try check(pinnedKey(language: .english) != base, "language changes must force a repaint")
+
+        let folderID = UUID()
+        let folder = AppFolder(id: folderID, name: "Work", appIDs: [app.bundleID])
+        let folderKey = Identity.pinnedStateKey(for: .folder(folderID), app: nil, folder: folder, isRunning: false, badge: nil, language: .simplifiedChinese)
+        var renamedFolder = folder
+        renamedFolder.name = "Play"
+        try check(
+            Identity.pinnedStateKey(for: .folder(folderID), app: nil, folder: renamedFolder, isRunning: false, badge: nil, language: .simplifiedChinese) != folderKey,
+            "folder rename must force a repaint"
+        )
+        try check(
+            Identity.pinnedStateKey(for: .launcher, app: nil, folder: nil, isRunning: false, badge: nil, language: .english)
+                != Identity.pinnedStateKey(for: .launcher, app: nil, folder: nil, isRunning: false, badge: nil, language: .simplifiedChinese),
+            "launcher tooltip/name language change must force a repaint"
+        )
+        try equal(
+            Identity.pinnedStateKey(for: .separator, app: nil, folder: nil, isRunning: false, badge: "ignored", language: .english),
+            "separator",
+            "separators have no model-derived content"
+        )
+
+        let transient = Identity.transientStateKey(appID: app.bundleID, name: "Chat", libraryApp: app, badge: nil, language: .english)
+        try check(
+            transient != Identity.transientStateKey(appID: app.bundleID, name: "Chat", libraryApp: app, badge: "2", language: .english),
+            "transient tile badge changes must force a repaint"
+        )
+        try check(
+            transient != Identity.transientStateKey(appID: app.bundleID, name: "Chat 2", libraryApp: app, badge: nil, language: .english),
+            "transient tile name changes must force a repaint"
+        )
+        let entry = MinimizedWindowEntry(id: "window-1", pid: 42, bundleID: "com.example.chat", appName: "Chat", title: "Hello")
+        try equal(Identity.minimizedStateKey(entry, language: .english), Identity.minimizedStateKey(entry, language: .english))
+        let otherTitle = MinimizedWindowEntry(id: "window-1", pid: 42, bundleID: "com.example.chat", appName: "Chat", title: "Other")
+        try check(Identity.minimizedStateKey(otherTitle, language: .english) != Identity.minimizedStateKey(entry, language: .english), "minimized window title changes must force a repaint")
+        try check(Identity.minimizedStateKey(entry, language: .simplifiedChinese) != Identity.minimizedStateKey(entry, language: .english), "minimized tile language changes must force a repaint")
     })
 ]
 
-let tests = coreTests + stateAndFullscreenTests + windowAndLocalizationTests
+let launchBounceTests: [(String, () throws -> Void)] = [
+    ("launchBounce.policyAmplitudeAndEligibility", {
+        try equal(LaunchBouncePolicy.amplitude(iconSize: 48), 12, "default strip icon hops 12pt")
+        try equal(LaunchBouncePolicy.amplitude(iconSize: 16), LaunchBouncePolicy.minimumAmplitude)
+        try equal(LaunchBouncePolicy.amplitude(iconSize: 200), LaunchBouncePolicy.maximumAmplitude)
+        try equal(LaunchBouncePolicy.amplitude(iconSize: 0), LaunchBouncePolicy.minimumAmplitude)
+        try check(LaunchBouncePolicy.amplitude(iconSize: 58) <= LaunchBouncePolicy.maximumAmplitude, "never exceeds the cap")
+        // The strip always reserves 14pt between tile artwork and the pill edge, so the peak
+        // hop must stay within that margin or the clipped strip surface would cut it off.
+        try check(LaunchBouncePolicy.maximumAmplitude <= DockStripCalculator.padding + DockStripCalculator.thicknessExtra / 2, "peak hop fits inside the strip margin")
+        try check(LaunchBouncePolicy.minimumDuration >= 2 * LaunchBouncePolicy.hopDuration, "at least one full hop out and back")
+        try check(LaunchBouncePolicy.maximumDuration > LaunchBouncePolicy.minimumDuration, "cap exceeds minimum")
+
+        try check(LaunchBouncePolicy.shouldBounce(isRunning: false, requiresReopen: false, reduceMotion: false), "launching a non-running app bounces")
+        try check(!LaunchBouncePolicy.shouldBounce(isRunning: true, requiresReopen: false, reduceMotion: false), "running app is activated, not launched")
+        try check(!LaunchBouncePolicy.shouldBounce(isRunning: false, requiresReopen: true, reduceMotion: false), "reopen-only apps (Finder) never bounce")
+        try check(!LaunchBouncePolicy.shouldBounce(isRunning: false, requiresReopen: false, reduceMotion: true), "Reduce Motion skips the hop")
+    }),
+    ("launchBounce.trackerHoldsMinimumThenStopsAfterFinishedLaunching", {
+        var tracker = LaunchBounceTracker(minimumDuration: 0.9, maximumDuration: 3.0)
+        try check(tracker.begin("com.example.fast", now: 10), "begins tracking")
+        try check(!tracker.begin("com.example.fast", now: 10.05), "a second click during launch never restarts the bounce")
+        try check(tracker.isBouncing("com.example.fast", now: 10.1), "bouncing while waiting for finish")
+        try check(tracker.markFinishedLaunching("com.example.fast", now: 10.2), "records finished launching")
+        try check(!tracker.markFinishedLaunching("com.example.fast", now: 10.3), "only the first finish time counts")
+        try check(tracker.isBouncing("com.example.fast", now: 10.89), "a fast launch still completes the minimum bounce")
+        try equal(tracker.prune(now: 10.89), [])
+        try check(!tracker.isBouncing("com.example.fast", now: 10.9), "stops at the minimum window")
+        try equal(tracker.prune(now: 10.9), ["com.example.fast"])
+        try check(tracker.entries.isEmpty, "pruned entry is gone")
+    }),
+    ("launchBounce.trackerKeepsBouncingUntilSlowLaunchFinishes", {
+        var tracker = LaunchBounceTracker(minimumDuration: 0.9, maximumDuration: 3.0)
+        try check(tracker.begin("com.example.slow", now: 20), "begins tracking slow launch")
+        try check(tracker.isBouncing("com.example.slow", now: 20.9), "still launching after the minimum window")
+        try check(tracker.isBouncing("com.example.slow", now: 21.5), "continues past the minimum while not finished")
+        try equal(tracker.prune(now: 21.5), [])
+        try check(tracker.markFinishedLaunching("com.example.slow", now: 21.6), "records slow finish")
+        try check(tracker.isBouncing("com.example.slow", now: 21.59), "still bouncing just before the finish time")
+        try equal(tracker.endTime(for: tracker.entries["com.example.slow"]!), 21.6, "end time follows finished launching once past the minimum")
+        try check(!tracker.isBouncing("com.example.slow", now: 21.6), "stops once the process reports finished launching")
+        try equal(tracker.prune(now: 21.6), ["com.example.slow"])
+        try check(tracker.entries.isEmpty, "finished entry is pruned")
+    }),
+    ("launchBounce.trackerCapsSlowLaunchesAndCancelsFailures", {
+        var tracker = LaunchBounceTracker(minimumDuration: 0.9, maximumDuration: 3.0)
+        try check(tracker.begin("com.example.hung", now: 30), "begins tracking hung launch")
+        try check(tracker.isBouncing("com.example.hung", now: 32.99), "keeps bouncing until the hard cap")
+        try equal(tracker.prune(now: 32.99), [])
+        try check(!tracker.isBouncing("com.example.hung", now: 33.0), "hard cap stops a bounce that never reports finished launching")
+        try equal(tracker.prune(now: 33.0), ["com.example.hung"])
+
+        try check(tracker.begin("com.example.slower", now: 40), "begins second slow launch")
+        try check(tracker.markFinishedLaunching("com.example.slower", now: 44), "finish recorded after the cap")
+        try equal(tracker.endTime(for: tracker.entries["com.example.slower"]!), 43.0, "a late finish never extends past the cap")
+
+        try check(tracker.begin("com.example.fail", now: 50), "begins failing launch")
+        try check(tracker.cancel("com.example.fail"), "cancel removes the entry")
+        try check(!tracker.isBouncing("com.example.fail", now: 50.1), "cancelled launch stops immediately")
+        try check(!tracker.cancel("com.example.fail"), "cancel is idempotent")
+    }),
+    ("launchBounce.edgeOffsetsHopAwayFromTheEdge", {
+        try equal(Edge.left.launchBounceOffset(amplitude: 12), CGSize(width: 12, height: 0))
+        try equal(Edge.right.launchBounceOffset(amplitude: 12), CGSize(width: -12, height: 0))
+        try equal(Edge.bottom.launchBounceOffset(amplitude: 12), CGSize(width: 0, height: -12))
+        try equal(Edge.top.launchBounceOffset(amplitude: 12), CGSize(width: 0, height: 12))
+        for edge in Edge.allCases {
+            let offset = edge.launchBounceOffset(amplitude: 10)
+            try equal(abs(offset.width) + abs(offset.height), 10, "hop moves only across the dock thickness (\(edge))")
+            try equal(edge.isVertical, abs(offset.width) > 0, "vertical docks hop horizontally, horizontal docks hop vertically")
+        }
+    })
+]
+
+let tests = coreTests + stateAndFullscreenTests + windowAndLocalizationTests + launchBounceTests
 
 // MARK: - Runner
 

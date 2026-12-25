@@ -127,6 +127,7 @@ final class DockInstance {
     private var triggerPanel: DockHostPanel!
     private var stripPanel: DockHostPanel!
     private var magnifyOverlayPanel: DockHostPanel!
+    private var magnifyOverlayView: MagnifyOverlayView!
     private var expandedPanel: DockHostPanel!
     private var hoverLabelPanel: HoverLabelPanel!
     private var triggerView: TriggerTrackingView!
@@ -272,6 +273,7 @@ final class DockInstance {
             dockID: dockID,
             presentation: stripPresentation,
             magnify: magnify,
+            hits: magnify.hits,
             tapFeedback: stripTapFeedback,
             onLauncher: { [weak self] in self?.launcherClicked() },
             onAppTap: { [weak self] appID in self?.model.handleDockIconTap(appID) },
@@ -312,7 +314,9 @@ final class DockInstance {
         expandedPanel.contentView = panelHosting
 
         // Pointer-magnification overlay: a click-through stage window above the strip but below
-        // the expanded panel. It hosts the oversized tiles so they can extend past the pill.
+        // the expanded panel. It hosts one small NSHostingView per cell inside an AppKit view
+        // that moves cells with Core Animation layer transforms, so tracking the pointer never
+        // triggers a SwiftUI layout pass or icon re-render.
         let initialOverlayFrame = stageFrame()
         magnifyOverlayPanel = DockHostPanel(
             frame: initialOverlayFrame,
@@ -322,21 +326,16 @@ final class DockInstance {
             spansAllSpaces: spansAllSpaces
         )
         magnifyOverlayPanel.ignoresMouseEvents = true
-        let overlayRoot = DockStripOverlayView(
+        let overlayView = MagnifyOverlayView(
             model: model,
             displayUUID: displayUUID,
             dockID: dockID,
-            presentation: stripPresentation,
-            magnify: magnify,
             tapFeedback: stripTapFeedback
         )
-        let overlayHosting = NSHostingView(rootView: overlayRoot)
-        overlayHosting.frame = NSRect(origin: .zero, size: initialOverlayFrame.size)
-        overlayHosting.autoresizingMask = [.width, .height]
-        overlayHosting.wantsLayer = true
-        overlayHosting.layer?.backgroundColor = NSColor.clear.cgColor
-        overlayHosting.layer?.isOpaque = false
-        magnifyOverlayPanel.contentView = overlayHosting
+        overlayView.frame = NSRect(origin: .zero, size: initialOverlayFrame.size)
+        overlayView.autoresizingMask = [.width, .height]
+        magnifyOverlayPanel.contentView = overlayView
+        magnifyOverlayView = overlayView
         magnifyOverlayPanel.orderOut(nil)
 
         // Hover name bubble (system-Dock style tooltip) above every other dock surface.
@@ -345,6 +344,50 @@ final class DockInstance {
 
         magnify.onActiveChange = { [weak self] active in
             self?.handleMagnifyActive(active)
+        }
+        magnify.onOverlayLayout = { [weak self] layout, origin, animated, duration in
+            self?.magnifyOverlayView?.apply(
+                layout: layout,
+                contentOrigin: origin,
+                animated: animated,
+                duration: duration
+            )
+        }
+        syncMagnifyOverlay(resetIfChanged: false)
+    }
+
+    private var currentDock: DockConfig? {
+        model.config.displays[displayUUID]?.docks.first(where: { $0.id == dockID })
+    }
+
+    /// Rebuilds/relayouts the AppKit magnification overlay and feeds the same cell geometry to
+    /// the magnification model (hit targets and overlay share one layout computation).
+    private func syncMagnifyOverlay(resetIfChanged: Bool) {
+        guard let dock = currentDock, let overlay = magnifyOverlayView else { return }
+        let transient = model.transientRunningApps(for: dock)
+        let mirrored = dock.behavior.showMinimizedWindows ? model.minimizedWindows : []
+        let rebuilt = overlay.rebuild(
+            edge: dock.edge,
+            pillSize: layout.stripFrame.size,
+            headroom: magnificationHeadroom,
+            spacing: CGFloat(dock.appearance.spacing),
+            dock: dock,
+            transient: transient,
+            mirrored: mirrored
+        )
+        let cells = DockMagnification.cells(
+            for: dock,
+            mirroredWindowCount: mirrored.count,
+            transientAppCount: transient.count
+        )
+        magnify.configure(
+            cells: cells,
+            spacing: CGFloat(dock.appearance.spacing),
+            iconSize: CGFloat(dock.appearance.iconSize),
+            strength: dock.appearance.magnification
+        )
+        if rebuilt && resetIfChanged {
+            resetMagnification()
         }
     }
 
@@ -364,6 +407,7 @@ final class DockInstance {
             }
             let frame = stageFrame()
             magnifyOverlayPanel.setFrame(frame, display: true)
+            magnifyOverlayView.frame = NSRect(origin: .zero, size: frame.size)
             magnifyOverlayPanel.orderFrontRegardless()
             logger.log("magnify_overlay_shown", baseLogFields.merging([
                 "state": phase.rawValue,
@@ -479,6 +523,7 @@ final class DockInstance {
                 "magnify_headroom": Double(magnificationHeadroom)
             ]) { _, new in new })
         }
+        syncMagnifyOverlay(resetIfChanged: true)
         if (layoutChanged || headroomChanged) && magnify.isActive {
             if magnificationHeadroom <= 0 {
                 resetMagnification()
@@ -599,6 +644,7 @@ final class DockInstance {
         guard !destroyed else { return }
         destroyed = true
         magnify.onActiveChange = nil
+        magnify.onOverlayLayout = nil
         magnify.reset()
         stripTapFeedback.reset()
         revealWork?.cancel()
