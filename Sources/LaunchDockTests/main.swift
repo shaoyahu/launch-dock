@@ -1,6 +1,7 @@
 import Foundation
 import CoreGraphics
 import SQLite3
+import ApplicationServices
 import LaunchDockCore
 
 struct TestFailure: Error, CustomStringConvertible {
@@ -4654,7 +4655,397 @@ let launchBounceTests: [(String, () throws -> Void)] = [
     })
 ]
 
-let tests = coreTests + stateAndFullscreenTests + windowAndLocalizationTests + launchBounceTests
+// MARK: - Running app menus (Accessibility)
+
+final class AppMenuTestScheduler {
+    private struct Item {
+        let due: TimeInterval
+        let sequence: Int
+        let work: () -> Void
+    }
+
+    private var items: [Item] = []
+    private var current: TimeInterval = 0
+    private var nextSequence = 0
+    private(set) var scheduledDelays: [TimeInterval] = []
+
+    func schedule(_ delay: TimeInterval, _ work: @escaping () -> Void) {
+        scheduledDelays.append(delay)
+        items.append(Item(due: current + max(0, delay), sequence: nextSequence, work: work))
+        nextSequence += 1
+    }
+
+    @discardableResult
+    func runNext() -> Bool {
+        guard let index = items.indices.min(by: {
+            let lhs = items[$0]
+            let rhs = items[$1]
+            return lhs.due != rhs.due ? lhs.due < rhs.due : lhs.sequence < rhs.sequence
+        }) else { return false }
+        let item = items.remove(at: index)
+        current = max(current, item.due)
+        item.work()
+        return true
+    }
+
+    var pendingCount: Int { items.count }
+
+    func drain(limit: Int = 64) {
+        var steps = 0
+        while pendingCount > 0, steps < limit {
+            _ = runNext()
+            steps += 1
+        }
+    }
+}
+
+func appMenuTestRawMenu(_ title: String, items: [AppMenuRawItem]) -> AppMenuRawItem {
+    AppMenuRawItem(role: .menuBarItem, title: title, children: [
+        AppMenuRawItem(role: .menu, title: "", children: items)
+    ])
+}
+
+func appMenuTestTree(_ title: String, nodeID: String = "0.1.0", leaf: String = "Do Thing") -> [AppMenuNode] {
+    [
+        AppMenuNode(
+            id: "0",
+            title: title,
+            kind: .submenu([AppMenuNode(id: nodeID, title: leaf, kind: .item)])
+        )
+    ]
+}
+
+func appMenuTestLeafTitles(_ nodes: [AppMenuNode]) -> [String] {
+    var titles: [String] = []
+    for node in nodes {
+        switch node.kind {
+        case .separator:
+            break
+        case .item:
+            titles.append(node.title)
+        case .submenu(let children):
+            titles += appMenuTestLeafTitles(children)
+        }
+    }
+    return titles
+}
+
+let appMenuTests: [(String, () throws -> Void)] = [
+    ("appMenu.builderFiltersAppleAlternatesSeparatorsAndHiddenContainers", {
+        let apple = appMenuTestRawMenu("Apple", items: [
+            AppMenuRawItem(title: "Sleep", isEnabled: false)
+        ])
+        let file = AppMenuRawItem(uid: "file", role: .menuBarItem, title: " File \n", children: [
+            AppMenuRawItem(role: .menu, title: "", children: [
+                AppMenuRawItem(uid: "file.new", title: "New Window", commandChar: "n", commandModifiers: 0),
+                AppMenuRawItem(uid: "file.alt", title: "New Window", commandChar: "n", commandModifiers: 2),
+                AppMenuRawItem(uid: "file.sep1", title: "", isEnabled: false),
+                AppMenuRawItem(uid: "file.sep2", title: "  ", isEnabled: false),
+                AppMenuRawItem(uid: "file.close", title: "Close Window", isEnabled: false, commandChar: "w", commandModifiers: 0),
+                AppMenuRawItem(uid: "file.tags", title: "", children: [AppMenuRawItem(role: .other, title: "Tags")]),
+                AppMenuRawItem(uid: "file.radio", role: .other, title: "Radio"),
+                AppMenuRawItem(uid: "file.sep3", title: "", isEnabled: false)
+            ])
+        ])
+        let empty = appMenuTestRawMenu("Empty", items: [
+            AppMenuRawItem(title: "", isEnabled: false),
+            AppMenuRawItem(title: "   ", isEnabled: false)
+        ])
+        let menus = AppMenuBuilder.build(from: [apple, file, empty])
+        try equal(menus.map(\.title), ["File"], "Apple / empty top-level menus are dropped and titles are trimmed")
+        guard let items = menus.first?.children else { throw TestFailure(description: "File submenu missing") }
+        try equal(items.map(\.title), ["New Window", "", "Close Window"], "alternates, hidden containers and repeated separators collapse")
+        try equal(appMenuTestLeafTitles(menus), ["New Window", "Close Window"], "duplicate titles from Option alternates are removed")
+        try check(items[0].id == "file.new" && items[2].id == "file.close", "raw uids become node ids")
+        try equal(items[0].shortcut?.display, "⌘N")
+        try equal(items[1].kind, .separator)
+        try equal(items[2].isEnabled, false, "disabled state is preserved")
+        try equal(items[2].shortcut?.display, "⌘W")
+        let allIDs = items.map(\.id)
+        try equal(Set(allIDs).count, allIDs.count, "ids are unique")
+    }),
+    ("appMenu.builderBuildsRecursiveSubmenusChecksAndMarks", {
+        let view = appMenuTestRawMenu("View", items: [
+            AppMenuRawItem(uid: "view.zoom", title: "Zoom", children: [
+                AppMenuRawItem(role: .menu, title: "", children: [
+                    AppMenuRawItem(uid: "view.zoom.in", title: "Zoom In", commandChar: "+", commandModifiers: 0),
+                    AppMenuRawItem(uid: "view.zoom.actual", title: "Actual Size", commandChar: "0", commandModifiers: 0, markChar: "✓"),
+                    AppMenuRawItem(uid: "view.zoom.deep", title: "Deep", children: [
+                        AppMenuRawItem(role: .menu, title: "", children: [
+                            AppMenuRawItem(uid: "view.zoom.deep.level", title: "Level 3", commandChar: "3", commandModifiers: 0)
+                        ])
+                    ])
+                ])
+            ]),
+            AppMenuRawItem(uid: "view.empty", title: "Empty Submenu", children: [
+                AppMenuRawItem(role: .menu, title: "", children: [AppMenuRawItem(title: "", isEnabled: false)])
+            ]),
+            AppMenuRawItem(uid: "view.disabled", title: "Disabled Item", isEnabled: false)
+        ])
+        let menus = AppMenuBuilder.build(from: [view])
+        try equal(menus.map(\.title), ["View"])
+        guard let items = menus.first?.children else { throw TestFailure(description: "View submenu missing") }
+        try equal(items.map(\.title), ["Zoom", "Disabled Item"], "empty submenu is dropped")
+        try equal(items[1].isEnabled, false)
+        guard case .submenu(let zoomItems) = items[0].kind else { throw TestFailure(description: "Zoom is not a submenu") }
+        try equal(zoomItems.map(\.title), ["Zoom In", "Actual Size", "Deep"])
+        try equal(zoomItems[0].shortcut?.display, "⌘+")
+        try equal(zoomItems[1].isChecked, true, "check mark becomes checked state")
+        try equal(zoomItems[1].shortcut?.display, "⌘0")
+        guard case .submenu(let deepItems) = zoomItems[2].kind else { throw TestFailure(description: "Deep is not a submenu") }
+        try equal(deepItems.map(\.title), ["Level 3"])
+        try equal(deepItems[0].shortcut?.display, "⌘3")
+        try equal(appMenuTestLeafTitles(menus), ["Zoom In", "Actual Size", "Level 3", "Disabled Item"], "recursive leaves")
+        var ids: [String] = []
+        func collect(_ nodes: [AppMenuNode]) {
+            for node in nodes {
+                ids.append(node.id)
+                if case .submenu(let children) = node.kind { collect(children) }
+            }
+        }
+        collect(menus)
+        try equal(Set(ids).count, ids.count, "auto-generated ids stay unique")
+    }),
+    ("appMenu.shortcutNormalizesModifiersAndSpecialKeys", {
+        func shortcut(_ char: String, vk: Int? = nil, mods: Int? = 0) -> AppMenuShortcut? {
+            AppMenuShortcut(commandChar: char, virtualKey: vk, rawModifiers: mods)
+        }
+        let commandT = shortcut("T")
+        try equal(commandT?.key, "t", "letters normalize to lowercase")
+        try equal(commandT?.display, "⌘T")
+        try equal(commandT?.modifiers, [.command])
+        try equal(commandT?.isKeyboardChord, true)
+
+        try equal(shortcut("N", mods: 1)?.display, "⇧⌘N")
+        try equal(shortcut("E", mods: 2)?.display, "⌥⌘E")
+        try equal(shortcut("F", mods: 4)?.display, "⌃⌘F")
+        try equal(shortcut("X", mods: 15)?.display, "⌃⌥⇧X")
+        try check(shortcut("X", mods: 15)?.modifiers.contains(.command) == false, "NoCommand clears Command")
+
+        let up = shortcut("", vk: 126, mods: 0)
+        try equal(up?.specialKey, .upArrow)
+        try equal(up?.display, "⌘↑")
+        try equal(up?.isKeyboardChord, true)
+        try equal(shortcut("", vk: 123, mods: 4)?.display, "⌃⌘←")
+        let delete = shortcut("\u{8}", vk: 51, mods: 0)
+        try equal(delete?.specialKey, .delete)
+        try equal(delete?.display, "⌘⌫")
+        let escape = shortcut("", vk: 53, mods: 2)
+        try equal(escape?.specialKey, .escape)
+        try equal(escape?.display, "⌥⌘⎋")
+
+        let dictation = shortcut("🎤", vk: 128, mods: 8)
+        try equal(dictation?.key, "🎤")
+        try equal(dictation?.modifiers, [])
+        try equal(dictation?.display, "🎤")
+        try equal(dictation?.isKeyboardChord, false, "glyph pseudo-equivalent is not a chord")
+
+        try equal(shortcut("", vk: 123, mods: 28), nil, "unknown Fn/Globe flag skips the shortcut")
+        try equal(shortcut("", mods: 0), nil, "no character and no virtual key")
+        try equal(shortcut("\u{E000}", vk: nil, mods: 0), nil, "Private Use scalars need a virtual key")
+    }),
+    ("appMenu.storeCachesSnapshotAndRefreshesInBackground", {
+        let scheduler = AppMenuTestScheduler()
+        var clock = Date(timeIntervalSince1970: 1_000)
+        var readCalls: [(pid: pid_t, timeout: Float)] = []
+        var results: [AppMenuReadResult] = [
+            AppMenuReadResult(menus: appMenuTestTree("First"), elements: [:]),
+            AppMenuReadResult(menus: appMenuTestTree("Second"), elements: [:])
+        ]
+        let store = AppMenuStore(
+            configuration: AppMenuStoreConfiguration(refreshInterval: 2.0, launchRetryDelays: [0, 0.5, 1.5], readTimeout: 0.6),
+            now: { clock },
+            reader: { pid, timeout in
+                readCalls.append((pid, timeout))
+                return results.isEmpty ? nil : results.removeFirst()
+            },
+            presser: { _, _ in false },
+            schedule: { delay, work in scheduler.schedule(delay, work) },
+            isTrusted: { true }
+        )
+        try equal(store.state(for: "com.example.a"), .loading)
+
+        store.prefetch(bundleID: "com.example.a", pid: 42)
+        try equal(scheduler.scheduledDelays, [0, 0.5, 1.5], "launch prefetch schedules the retry chain")
+        try equal(readCalls.count, 0, "prefetch never reads synchronously")
+        _ = scheduler.runNext()
+        _ = scheduler.runNext()
+        try equal(readCalls.count, 1)
+        try equal(readCalls.first?.pid, 42)
+        try equal(readCalls.first?.timeout, 0.6)
+        try equal(store.state(for: "com.example.a"), .ready(appMenuTestTree("First")))
+        try equal(store.snapshot(for: "com.example.a")?.readAt, Date(timeIntervalSince1970: 1_000))
+
+        scheduler.drain()
+        try equal(readCalls.count, 1, "retry chain stops once a snapshot exists")
+
+        clock = clock.addingTimeInterval(10)
+        store.requestRefresh(bundleID: "com.example.a", pid: 42)
+        try equal(scheduler.pendingCount, 1, "stale snapshot schedules one background refresh")
+        try equal(store.state(for: "com.example.a"), .ready(appMenuTestTree("First")), "cache is served while refreshing")
+        _ = scheduler.runNext()
+        try equal(readCalls.count, 2)
+        try equal(store.state(for: "com.example.a"), .ready(appMenuTestTree("Second")), "background result replaces the snapshot")
+        try equal(store.snapshot(for: "com.example.a")?.readAt, Date(timeIntervalSince1970: 1_010))
+
+        store.requestRefresh(bundleID: "com.example.a", pid: 42)
+        try equal(scheduler.pendingCount, 0, "fresh snapshot suppresses duplicate refreshes")
+        clock = clock.addingTimeInterval(1.9)
+        store.requestRefresh(bundleID: "com.example.a", pid: 42)
+        try equal(scheduler.pendingCount, 0, "still within refreshInterval")
+        clock = clock.addingTimeInterval(0.2)
+        store.requestRefresh(bundleID: "com.example.a", pid: 42)
+        try equal(scheduler.pendingCount, 1, "refresh allowed after refreshInterval")
+    }),
+    ("appMenu.storeRetriesUntilMenuAppearsThenPublishesUnavailable", {
+        let scheduler = AppMenuTestScheduler()
+        var reads = 0
+        var logEvents: [String] = []
+        var lastLoadedItems: Int?
+        let tree = AppMenuReadResult(menus: appMenuTestTree("Late"), elements: [:])
+        let store = AppMenuStore(
+            configuration: AppMenuStoreConfiguration(refreshInterval: 2.0, launchRetryDelays: [0.35, 1.5, 4.0], readTimeout: 0.5),
+            reader: { _, _ in
+                reads += 1
+                return reads == 1 ? nil : tree
+            },
+            presser: { _, _ in false },
+            schedule: { delay, work in scheduler.schedule(delay, work) },
+            isTrusted: { true },
+            log: { event, fields in
+                logEvents.append(event)
+                if event == "app_menu_snapshot_loaded" {
+                    lastLoadedItems = fields["items"] as? Int
+                }
+            }
+        )
+        store.prefetch(bundleID: "com.example.slow", pid: 77)
+        try equal(scheduler.scheduledDelays, [0.35, 1.5, 4.0], "menu-install retries use the configured delays")
+        _ = scheduler.runNext()
+        _ = scheduler.runNext()
+        try equal(reads, 1)
+        try equal(store.state(for: "com.example.slow"), AppMenuState.unavailable, "failed first read publishes unavailable")
+        try check(store.unavailableBundleIDs.contains("com.example.slow"), "unavailable set includes the app")
+        try equal(logEvents.last, "app_menu_snapshot_failed")
+
+        _ = scheduler.runNext()
+        _ = scheduler.runNext()
+        try equal(reads, 2)
+        try equal(store.state(for: "com.example.slow"), .ready(appMenuTestTree("Late")))
+        try check(!store.unavailableBundleIDs.contains("com.example.slow"), "successful retry clears unavailable")
+        try equal(logEvents.last, "app_menu_snapshot_loaded")
+        try equal(lastLoadedItems, 1)
+
+        scheduler.drain()
+        try equal(reads, 2, "final retry is skipped after a snapshot exists")
+    }),
+    ("appMenu.storeDropsLateResultsAndClearsOnForgetOrRevocation", {
+        let scheduler = AppMenuTestScheduler()
+        var storeRef: AppMenuStore?
+        var reads = 0
+        var forgetDuringRead = false
+        let tree = AppMenuReadResult(menus: appMenuTestTree("Ghost"), elements: [:])
+        let store = AppMenuStore(
+            configuration: AppMenuStoreConfiguration(refreshInterval: 1.0, launchRetryDelays: [0], readTimeout: 0.4),
+            reader: { _, _ in
+                reads += 1
+                if forgetDuringRead, let store = storeRef {
+                    store.forget(bundleID: "com.example.late")
+                }
+                return tree
+            },
+            presser: { _, _ in false },
+            schedule: { delay, work in scheduler.schedule(delay, work) },
+            isTrusted: { true }
+        )
+        storeRef = store
+
+        store.prefetch(bundleID: "com.example.gone", pid: 7)
+        store.forget(bundleID: "com.example.gone")
+        scheduler.drain()
+        try equal(reads, 0, "forget invalidates the pending retry chain")
+
+        forgetDuringRead = true
+        store.prefetch(bundleID: "com.example.late", pid: 8)
+        _ = scheduler.runNext()
+        _ = scheduler.runNext()
+        try equal(reads, 1, "the read did run")
+        try equal(store.state(for: "com.example.late"), .loading, "result of a terminated app is discarded")
+        try equal(store.snapshot(for: "com.example.late"), nil)
+
+        forgetDuringRead = false
+        store.prefetch(bundleID: "com.example.ok", pid: 9)
+        _ = scheduler.runNext()
+        _ = scheduler.runNext()
+        try equal(store.state(for: "com.example.ok"), .ready(appMenuTestTree("Ghost")))
+        store.invalidateAll()
+        try equal(store.state(for: "com.example.ok"), .loading)
+        try check(store.snapshots.isEmpty, "revocation clears published snapshots")
+    }),
+    ("appMenu.storePressesCachedElementAndFallsBackToFreshTree", {
+        let scheduler = AppMenuTestScheduler()
+        let cachedElement = AXUIElementCreateApplication(1)
+        let freshElement = AXUIElementCreateApplication(2)
+        var reads = 0
+        var pressed: [AXUIElement] = []
+        var logEvents: [String] = []
+        let firstTree = AppMenuReadResult(
+            menus: appMenuTestTree("File", nodeID: "0.1.0", leaf: "Do Thing"),
+            elements: ["0.1.0": cachedElement]
+        )
+        let secondTree = AppMenuReadResult(
+            menus: appMenuTestTree("File", nodeID: "0.9.4", leaf: "Do Thing"),
+            elements: ["0.9.4": freshElement]
+        )
+        var nextResults: [AppMenuReadResult] = [firstTree, secondTree, secondTree]
+        let store = AppMenuStore(
+            configuration: AppMenuStoreConfiguration(refreshInterval: 0, launchRetryDelays: [0], readTimeout: 0.4),
+            reader: { _, _ in
+                reads += 1
+                return nextResults.isEmpty ? nil : nextResults.removeFirst()
+            },
+            presser: { element, _ in
+                pressed.append(element)
+                return CFEqual(element, freshElement)
+            },
+            schedule: { delay, work in scheduler.schedule(delay, work) },
+            isTrusted: { true },
+            log: { event, _ in logEvents.append(event) }
+        )
+        store.prefetch(bundleID: "com.example.press", pid: 55)
+        _ = scheduler.runNext()
+        _ = scheduler.runNext()
+        try equal(store.state(for: "com.example.press"), .ready(firstTree.menus))
+        try equal(reads, 1)
+
+        var completions: [Bool] = []
+        store.press(bundleID: "com.example.press", nodeID: "0.1.0", expectedTitle: "Do Thing") { completions.append($0) }
+        try equal(completions, [], "press is scheduled off the caller")
+        _ = scheduler.runNext()
+        try equal(completions, [true])
+        try equal(reads, 2, "stale cached element triggers one fresh read")
+        try equal(pressed.count, 2, "cached element first, then the fresh element")
+        try check(CFEqual(pressed[0], cachedElement), "cached element was tried first")
+        try check(CFEqual(pressed[1], freshElement), "fresh element was pressed")
+        try equal(logEvents.last, "app_menu_pressed")
+        try equal(store.state(for: "com.example.press"), .ready(secondTree.menus), "fresh tree updates the cache")
+
+        let pressedBefore = pressed.count
+        store.press(bundleID: "com.example.press", nodeID: "0.1.0", expectedTitle: "Missing Item") { completions.append($0) }
+        _ = scheduler.runNext()
+        try equal(completions, [true, false])
+        try equal(pressed.count, pressedBefore)
+        try equal(logEvents.last, "app_menu_press_failed")
+        try equal(reads, 3)
+
+        let secondMenus = secondTree.menus
+        try equal(AppMenuStore.findLeaf(in: secondMenus, nodeID: "0.1.0", title: "Do Thing")?.id, "0.9.4")
+        try equal(AppMenuStore.findLeaf(in: secondMenus, nodeID: "0.9.4", title: "Do Thing")?.id, "0.9.4")
+        try equal(AppMenuStore.findLeaf(in: secondMenus, nodeID: "0", title: "File"), nil, "submenu titles are not items")
+    })
+]
+
+let tests = coreTests + stateAndFullscreenTests + windowAndLocalizationTests + launchBounceTests + appMenuTests
 
 // MARK: - Runner
 

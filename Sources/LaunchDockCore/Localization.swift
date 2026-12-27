@@ -123,6 +123,9 @@ public enum L10nKey: String, CaseIterable, Sendable {
     case contextQuit
     case contextPinToTop
     case contextUnpinTop
+    case contextAppMenu
+    case contextAppMenuLoading
+    case contextAppMenuUnavailable
 
     // Launchpad panel
     case removedAppLabel
@@ -426,6 +429,9 @@ public enum L10n {
         .contextQuit: ("Quit", "退出"),
         .contextPinToTop: ("Pin to Top", "置顶"),
         .contextUnpinTop: ("Unpin from Top", "取消置顶"),
+        .contextAppMenu: ("App Menu", "应用菜单"),
+        .contextAppMenuLoading: ("Loading App Menu…", "正在读取应用菜单…"),
+        .contextAppMenuUnavailable: ("App Menu Unavailable", "无法读取应用菜单"),
 
         // Launchpad panel
         .removedAppLabel: ("Removed", "已移除"),

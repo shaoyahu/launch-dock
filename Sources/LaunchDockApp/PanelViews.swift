@@ -13,6 +13,9 @@ func launchpadAppContextMenu(model: AppModel, appID: String, onOpen: @escaping (
     let manageable = running && SystemApps.supportsHideQuit(appID)
     let pinnedTop = model.config.library.pinnedTopApps.contains(appID)
     Button(L10n.t(.contextOpen)) { onOpen() }
+    if model.canShowAppMenu(for: appID) {
+        RunningAppMenuSubmenu(model: model, appID: appID)
+    }
     Divider()
     Button(L10n.t(.contextHide)) { _ = model.hideApp(appID) }
         .disabled(!manageable)
@@ -1211,12 +1214,19 @@ struct DockStripLiveContent: View {
 
     @ViewBuilder
     private func transientContextMenu(for app: RunningAppSnapshot) -> some View {
-        if let item = model.config.library.apps[app.bundleID], !item.isMissing {
+        let hasPinOption = model.config.library.apps[app.bundleID].map { !$0.isMissing } ?? false
+        let hasAppMenu = model.canShowAppMenu(for: app.bundleID)
+        if hasPinOption {
             Button(L10n.t(.pinToDock)) {
                 withAnimation(PanelMotion.stripLayout) {
                     model.pinAppToDock(appID: app.bundleID, displayUUID: displayUUID, dockID: dockID)
                 }
             }
+        }
+        if hasAppMenu {
+            RunningAppMenuSubmenu(model: model, appID: app.bundleID)
+        }
+        if hasPinOption || hasAppMenu {
             Divider()
         }
         let manageable = SystemApps.supportsHideQuit(app.bundleID)
@@ -1387,6 +1397,9 @@ struct DockStripLiveContent: View {
         case .app(let appID):
             let manageable = model.isRunning(appID) && SystemApps.supportsHideQuit(appID)
             Button(L10n.t(.contextOpen)) { model.launchApp(appID) }
+            if model.canShowAppMenu(for: appID) {
+                RunningAppMenuSubmenu(model: model, appID: appID)
+            }
             Divider()
             Button(L10n.t(.contextHide)) { model.hideApp(appID) }
                 .disabled(!manageable)

@@ -74,6 +74,8 @@ final class AppModel: ObservableObject {
     /// Native-Dock-style launch bounce state; tiles subscribe to it directly.
     let launchBounce: LaunchBounceCenter
     let accessibility = AccessibilityService()
+    /// Cached Accessibility menu bars of running apps for the context-menu App Menu submenu.
+    let appMenus: AppMenuStore
     let displayManager = DisplayManager()
     let minimizedWindowMonitor: MinimizedWindowMonitor
 
@@ -113,6 +115,7 @@ final class AppModel: ObservableObject {
         let loaded = store.load()
         self.store = store
         self.logger = logger
+        self.appMenus = AppMenuStore(log: { event, fields in logger.log(event, fields) })
         self.config = loaded
         self.launchBounce = LaunchBounceCenter(logger: logger)
         self.minimizedWindowMonitor = MinimizedWindowMonitor(logger: logger)
@@ -147,6 +150,7 @@ final class AppModel: ObservableObject {
         badgeTimer = nil
         launchBounce.stopAll()
         minimizedWindowMonitor.shutdown()
+        appMenus.invalidateAll()
         flushPendingPersistence()
         iconPrewarmGeneration += 1
         for observer in workspaceObservers {
@@ -307,14 +311,31 @@ final class AppModel: ObservableObject {
             NSWorkspace.didActivateApplicationNotification
         ]
         for name in names {
-            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                self?.syncRunningApps()
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                guard let self else { return }
+                self.syncRunningApps()
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                switch name {
+                case NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didActivateApplicationNotification:
+                    if let app { self.prefetchAppMenu(for: app) }
+                case NSWorkspace.didTerminateApplicationNotification:
+                    if let app, let bundleID = app.bundleIdentifier, !bundleID.isEmpty {
+                        self.appMenus.forget(bundleID: bundleID)
+                    }
+                default:
+                    break
+                }
             }
             workspaceObservers.append(token)
         }
         let appCenter = NotificationCenter.default
         appObservers.append(appCenter.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.refreshAccessibility()
+        })
+        // Any AppKit context menu begins tracking before it displays: refresh stale app menus so
+        // the App Menu submenu gets a fresh snapshot (and an open menu updates in place).
+        appObservers.append(appCenter.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.refreshAppMenusForContextMenu()
         })
     }
 
@@ -358,6 +379,76 @@ final class AppModel: ObservableObject {
     /// Display name for a transient running app: library names (language-aware) win.
     func displayName(forRunning app: RunningAppSnapshot) -> String {
         config.library.apps[app.bundleID]?.name ?? app.name
+    }
+
+    // MARK: Running app menus (Accessibility)
+
+    /// The App Menu submenu is offered only for a running app when Accessibility is granted;
+    /// LaunchDock itself never offers its own menu bar.
+    func canShowAppMenu(for appID: String) -> Bool {
+        guard accessibilityTrusted, isRunning(appID) else { return false }
+        guard let running = runningApplication(for: appID), !running.isTerminated else { return false }
+        return running.processIdentifier != getpid()
+    }
+
+    /// Presses one item from the application's cached menu tree via Accessibility.
+    func pressAppMenuItem(_ appID: String, node: AppMenuNode) {
+        guard case .item = node.kind else { return }
+        appMenus.press(bundleID: appID, nodeID: node.id, expectedTitle: node.title)
+    }
+
+    private func prefetchAppMenu(for app: NSRunningApplication) {
+        guard accessibilityTrusted,
+              !app.isTerminated,
+              app.processIdentifier != getpid(),
+              let bundleID = app.bundleIdentifier,
+              !bundleID.isEmpty,
+              bundleID != "com.apple.dock" else { return }
+        guard isAppMenuCandidate(app, bundleID: bundleID) else { return }
+        appMenus.prefetch(bundleID: bundleID, pid: app.processIdentifier)
+    }
+
+    /// Regular apps always qualify (they appear as transient strip tiles and in the Launchpad
+    /// library); background/accessory processes only when they are in the app library, since
+    /// only then can the user right-click them. System agents stay untouched.
+    private func isAppMenuCandidate(_ app: NSRunningApplication, bundleID: String) -> Bool {
+        app.activationPolicy == .regular || config.library.apps[bundleID] != nil
+    }
+
+    private func prefetchRunningAppMenus() {
+        guard accessibilityTrusted else { return }
+        for target in runningAppMenuTargets() {
+            appMenus.prefetch(bundleID: target.bundleID, pid: target.pid)
+        }
+    }
+
+    private func refreshAppMenusForContextMenu() {
+        guard accessibilityTrusted else { return }
+        for target in runningAppMenuTargets() {
+            appMenus.requestRefresh(bundleID: target.bundleID, pid: target.pid)
+        }
+    }
+
+    /// One deterministic pid per bundle ID among candidate apps (see
+    /// `isAppMenuCandidate`), preferring the earliest-launched instance.
+    private func runningAppMenuTargets() -> [(bundleID: String, pid: pid_t)] {
+        var chosen: [String: NSRunningApplication] = [:]
+        for app in NSWorkspace.shared.runningApplications {
+            guard !app.isTerminated,
+                  app.processIdentifier != getpid(),
+                  let bundleID = app.bundleIdentifier,
+                  !bundleID.isEmpty,
+                  bundleID != "com.apple.dock" else { continue }
+            guard isAppMenuCandidate(app, bundleID: bundleID) else { continue }
+            if let existing = chosen[bundleID] {
+                if (app.launchDate ?? .distantFuture) < (existing.launchDate ?? .distantFuture) {
+                    chosen[bundleID] = app
+                }
+            } else {
+                chosen[bundleID] = app
+            }
+        }
+        return chosen.map { (bundleID: $0.key, pid: $0.value.processIdentifier) }
     }
 
     private func runningAppSnapshots(from applications: [NSRunningApplication]) -> [RunningAppSnapshot] {
@@ -423,6 +514,11 @@ final class AppModel: ObservableObject {
         let trusted = accessibility.isTrusted
         if trusted != accessibilityTrusted {
             accessibilityTrusted = trusted
+            if trusted {
+                prefetchRunningAppMenus()
+            } else {
+                appMenus.invalidateAll()
+            }
             logger.log("accessibility_state_changed", ["role": "launcher", "trusted": trusted])
         }
         startOrStopBadgeTimer()
