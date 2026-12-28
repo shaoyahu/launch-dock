@@ -4,8 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-VERSION="${LAUNCHDOCK_VERSION:-0.6.0}"
-BUILD="${LAUNCHDOCK_BUILD:-7}"
+VERSION="${LAUNCHDOCK_VERSION:-0.7.0}"
+BUILD="${LAUNCHDOCK_BUILD:-8}"
 case "$BUILD" in
   ''|*[!0-9]*) echo "LAUNCHDOCK_BUILD must be a positive integer (got: $BUILD)" >&2; exit 1 ;;
 esac

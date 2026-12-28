@@ -158,14 +158,11 @@ public enum L10nKey: String, CaseIterable, Sendable {
     case colorGray
 
     // Settings window
-    case toggleOn
-    case toggleOff
     case settingsWindowTitle
     case tabGeneral
     case tabDocks
     case tabLibrary
     case tabAbout
-    case sidebarSubtitle
     case accessibility
     case authorized
     case unauthorized
@@ -464,14 +461,11 @@ public enum L10n {
         .colorGray: ("Gray", "灰色"),
 
         // Settings window
-        .toggleOn: ("On", "开"),
-        .toggleOff: ("Off", "关"),
         .settingsWindowTitle: ("LaunchDock Settings", "LaunchDock 设置"),
         .tabGeneral: ("General", "通用"),
         .tabDocks: ("Displays & Docks", "显示器与 Dock"),
         .tabLibrary: ("Library", "应用库"),
         .tabAbout: ("About", "关于"),
-        .sidebarSubtitle: ("CONSOLE", "控制台"),
         .accessibility: ("Accessibility", "辅助功能"),
         .authorized: ("Granted", "已授权"),
         .unauthorized: ("Not Granted", "未授权"),

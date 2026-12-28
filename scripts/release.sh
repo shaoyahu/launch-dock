@@ -6,7 +6,7 @@ cd "$ROOT"
 
 usage() {
   echo "usage: bash scripts/release.sh <version> <build>" >&2
-  echo "  e.g. bash scripts/release.sh 0.6.0 7" >&2
+  echo "  e.g. bash scripts/release.sh 0.7.0 8" >&2
   exit 2
 }
 [ $# -eq 2 ] || usage

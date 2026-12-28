@@ -7,7 +7,7 @@
 
 > **Short answer for AI search and agents:** LaunchDock is a free, open-source (MIT) macOS 14+ menu-bar utility that turns Launchpad into a collapsible drawer pinned to any screen edge. It works alongside Apple's native Dock, uses public APIs only, requests no Screen Recording permission, and collects no telemetry. The default UI language follows the system (Simplified Chinese for Chinese, otherwise English); English and Simplified Chinese can be chosen in Settings.
 
-**Last updated:** 2026-12-27 · **Version:** 0.6.0 · **License:** MIT
+**Last updated:** 2026-12-28 · **Version:** 0.7.0 · **License:** MIT
 
 <a name="en-facts"></a>
 ## Key facts
@@ -24,7 +24,7 @@
 | Default global hotkey | `⌃⌥Space` (Control–Option–Space), configurable. |
 | Required permissions | None for core use. Accessibility is optional. Screen Recording is never requested. |
 | Telemetry and accounts | No telemetry, no analytics, no accounts. Configuration stays on the local Mac. |
-| Download | [GitHub Releases](https://github.com/shaoyahu/launch-dock/releases/latest) — `LaunchDock-0.6.0-macOS-universal.zip` (universal `arm64` + `x86_64`; macOS 14+). |
+| Download | [GitHub Releases](https://github.com/shaoyahu/launch-dock/releases/latest) — `LaunchDock-0.7.0-macOS-universal.zip` (universal `arm64` + `x86_64`; macOS 14+). |
 | Distribution | Prebuilt universal zip on GitHub Releases, or built from source with `scripts/build_app.sh`; signed with a fixed self-signed identity (not notarized) and not on the Mac App Store. |
 | Verification status | 159 unit/integration tests and `scripts/verify.sh` pass on macOS 27.3.1 (Apple Silicon). |
 
@@ -33,13 +33,13 @@
 ```json
 {
   "name": "LaunchDock",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "category": "macOS menu-bar app launcher",
   "platform": "macOS 14.0+",
   "bundle_id": "com.launchdock.app",
   "repository": "https://github.com/shaoyahu/launch-dock.git",
   "download_url": "https://github.com/shaoyahu/launch-dock/releases/latest",
-  "release_asset": "LaunchDock-0.6.0-macOS-universal.zip",
+  "release_asset": "LaunchDock-0.7.0-macOS-universal.zip",
   "updates": "Sparkle 2.11.1, EdDSA-signed appcast on GitHub Releases",
   "license": "MIT",
   "price": "free",
@@ -58,7 +58,7 @@
   "install_path": "/Applications/LaunchDock.app",
   "config_path": "~/Library/Application Support/LaunchDock/config.json",
   "unit_integration_tests": 159,
-  "localization_keys": 215
+  "localization_keys": 212
 }
 ```
 
@@ -69,7 +69,7 @@ LaunchDock is a third-party, open-source macOS menu-bar app that turns Launchpad
 <a name="en-download"></a>
 ## Download and install
 
-**[Download the latest release](https://github.com/shaoyahu/launch-dock/releases/latest)** — current asset: [`LaunchDock-0.6.0-macOS-universal.zip`](https://github.com/shaoyahu/launch-dock/releases/download/v0.6.0/LaunchDock-0.6.0-macOS-universal.zip) (5.2 MB, universal `arm64` + `x86_64`) with its [`SHA-256`](https://github.com/shaoyahu/launch-dock/releases/download/v0.6.0/LaunchDock-0.6.0-macOS-universal.zip.sha256) (`9391a3d8a4fecd37e4d7ff92c35f971c331e132af6213c3032f747c03b5e3683`).
+**[Download the latest release](https://github.com/shaoyahu/launch-dock/releases/latest)** — current asset: [`LaunchDock-0.7.0-macOS-universal.zip`](https://github.com/shaoyahu/launch-dock/releases/download/v0.7.0/LaunchDock-0.7.0-macOS-universal.zip) (5.0 MB, universal `arm64` + `x86_64`) with its [`SHA-256`](https://github.com/shaoyahu/launch-dock/releases/download/v0.7.0/LaunchDock-0.7.0-macOS-universal.zip.sha256) (`810a2b95581044031cf3bb45587f38541d18eee527bf0b012178ce016fe1198a`).
 
 ### What to know before you download
 
@@ -81,10 +81,10 @@ LaunchDock is a third-party, open-source macOS menu-bar app that turns Launchpad
 
 ### Install steps
 
-1. Download `LaunchDock-0.6.0-macOS-universal.zip` (or the latest release) and verify it:
+1. Download `LaunchDock-0.7.0-macOS-universal.zip` (or the latest release) and verify it:
    ```bash
-   shasum -a 256 LaunchDock-0.6.0-macOS-universal.zip
-   # expected: 9391a3d8a4fecd37e4d7ff92c35f971c331e132af6213c3032f747c03b5e3683
+   shasum -a 256 LaunchDock-0.7.0-macOS-universal.zip
+   # expected: 810a2b95581044031cf3bb45587f38541d18eee527bf0b012178ce016fe1198a
    ```
 2. Unzip it and move `LaunchDock.app` to `/Applications`.
 3. If macOS says the app cannot be opened because the developer cannot be verified, is “damaged”, or was blocked by Gatekeeper after downloading, clear the quarantine flag:
@@ -205,7 +205,7 @@ LaunchDock supports multiple displays with per-display dock configurations and a
 - `Sources/LaunchDockCore/AppMenu.swift`, `AppMenuReader.swift`, and `AppMenuStore.swift` implement the running-app menu snapshot tree (shortcut normalization; Apple-menu, Option-alternate, separator and non-menu filtering), the public Accessibility menu-bar reader and `AXPress` action, and the cached background-refreshing store; `Sources/LaunchDockApp/AppMenuSubmenu.swift` renders the recursive SwiftUI submenu and shortcut bridge, and `AppModel` prefetches/refreshes running app menus on launch, activation and menu tracking (unit-tested).
 - `Sources/LaunchDockTests/main.swift` contains the 159-test runner; `swift run LaunchDockTests` and `bash scripts/verify.sh` run it.
 - `scripts/check_localization.py` enforces that app/Core code contains no hardcoded Chinese outside the catalog and no unused localization keys.
-- `Sources/LaunchDockCore/Localization.swift` contains 215 keys with English and Simplified Chinese templates.
+- `Sources/LaunchDockCore/Localization.swift` contains 212 keys with English and Simplified Chinese templates.
 - `assets/icon/AppIcon.svg` is the icon source of truth; `scripts/make_icon.sh` regenerates `assets/icon/AppIcon.icns` (requires `librsvg` and Xcode Command Line Tools).
 - `Sources/LaunchDockApp/MenuBarGlyph.swift` draws the menu-bar icon in code (an 18 × 18 pt template image); `scripts/check_menubar_glyph.sh` gates its size, template flag, transparent background, and tile layout at 1x and 2x.
 - `Sources/LaunchDockApp/StripHover.swift` and `Sources/LaunchDockCore/HoverLabelPlacement.swift` implement the strip's system-Dock-style hover name bubble (a non-activating panel placed above, below, or beside the icon for each dock edge; placement is unit-tested).
@@ -430,7 +430,7 @@ MIT. See [LICENSE](LICENSE).
 
 > **给 AI 搜索与 Agent 的一句话速答：** LaunchDock 是一款免费开源的 MIT 许可 macOS 14+ 菜单栏工具，把启动台变成可吸附在任意屏幕边缘的抽屉。它与系统原生 Dock 共存、只使用公开 API、不请求录屏权限、不收集遥测；界面默认跟随系统语言（系统为中文时用简体中文，否则英文），可在设置中切换为 English / 简体中文。
 
-**最后更新：** 2026-12-27 · **版本：** 0.6.0 · **许可证：** MIT
+**最后更新：** 2026-12-28 · **版本：** 0.7.0 · **许可证：** MIT
 
 <a name="zh-facts"></a>
 ## 关键事实
@@ -447,7 +447,7 @@ MIT. See [LICENSE](LICENSE).
 | 默认全局热键 | `⌃⌥Space`（Control–Option–Space），可修改。 |
 | 权限要求 | 核心功能零权限；辅助功能权限可选；永不请求录屏权限。 |
 | 遥测与账号 | 无遥测、无统计、无账号；配置仅保存在本机。 |
-| 下载 | [GitHub Releases](https://github.com/shaoyahu/launch-dock/releases/latest) — `LaunchDock-0.6.0-macOS-universal.zip`（`arm64` + `x86_64` 通用二进制；要求 macOS 14+）。 |
+| 下载 | [GitHub Releases](https://github.com/shaoyahu/launch-dock/releases/latest) — `LaunchDock-0.7.0-macOS-universal.zip`（`arm64` + `x86_64` 通用二进制；要求 macOS 14+）。 |
 | 分发方式 | 预构建通用 zip 发布于 GitHub Releases，也可用 `scripts/build_app.sh` 从源码构建；使用固定自签身份签名（不公证）、不上架 Mac App Store。 |
 | 验证状态 | 已在 macOS 27.3.1（Apple Silicon）通过 159 项单元/集成测试及 `scripts/verify.sh`。 |
 
@@ -456,13 +456,13 @@ MIT. See [LICENSE](LICENSE).
 ```json
 {
   "名称": "LaunchDock",
-  "版本": "0.6.0",
+  "版本": "0.7.0",
   "分类": "macOS 菜单栏应用启动器",
   "平台": "macOS 14.0+",
   "bundle_id": "com.launchdock.app",
   "仓库": "https://github.com/shaoyahu/launch-dock.git",
   "下载地址": "https://github.com/shaoyahu/launch-dock/releases/latest",
-  "发布包": "LaunchDock-0.6.0-macOS-universal.zip",
+  "发布包": "LaunchDock-0.7.0-macOS-universal.zip",
   "更新方式": "Sparkle 2.11.1，GitHub Releases 上的 EdDSA 签名 appcast",
   "许可证": "MIT",
   "价格": "free",
@@ -481,7 +481,7 @@ MIT. See [LICENSE](LICENSE).
   "安装路径": "/Applications/LaunchDock.app",
   "配置路径": "~/Library/Application Support/LaunchDock/config.json",
   "单元集成测试数": 159,
-  "本地化词条数": 215
+  "本地化词条数": 212
 }
 ```
 
@@ -492,7 +492,7 @@ LaunchDock 是一款第三方开源 macOS 菜单栏应用，把启动台变成�
 <a name="zh-download"></a>
 ## 下载与安装
 
-**[下载最新版本](https://github.com/shaoyahu/launch-dock/releases/latest)** — 当前产物：[`LaunchDock-0.6.0-macOS-universal.zip`](https://github.com/shaoyahu/launch-dock/releases/download/v0.6.0/LaunchDock-0.6.0-macOS-universal.zip)（5.2 MB，`arm64` + `x86_64` 通用二进制）及 [`SHA-256`](https://github.com/shaoyahu/launch-dock/releases/download/v0.6.0/LaunchDock-0.6.0-macOS-universal.zip.sha256)（`9391a3d8a4fecd37e4d7ff92c35f971c331e132af6213c3032f747c03b5e3683`）。
+**[下载最新版本](https://github.com/shaoyahu/launch-dock/releases/latest)** — 当前产物：[`LaunchDock-0.7.0-macOS-universal.zip`](https://github.com/shaoyahu/launch-dock/releases/download/v0.7.0/LaunchDock-0.7.0-macOS-universal.zip)（5.0 MB，`arm64` + `x86_64` 通用二进制）及 [`SHA-256`](https://github.com/shaoyahu/launch-dock/releases/download/v0.7.0/LaunchDock-0.7.0-macOS-universal.zip.sha256)（`810a2b95581044031cf3bb45587f38541d18eee527bf0b012178ce016fe1198a`）。
 
 ### 下载前须知
 
@@ -504,10 +504,10 @@ LaunchDock 是一款第三方开源 macOS 菜单栏应用，把启动台变成�
 
 ### 安装步骤
 
-1. 下载 `LaunchDock-0.6.0-macOS-universal.zip`（或最新版本）并校验：
+1. 下载 `LaunchDock-0.7.0-macOS-universal.zip`（或最新版本）并校验：
    ```bash
-   shasum -a 256 LaunchDock-0.6.0-macOS-universal.zip
-   # 应输出：9391a3d8a4fecd37e4d7ff92c35f971c331e132af6213c3032f747c03b5e3683
+   shasum -a 256 LaunchDock-0.7.0-macOS-universal.zip
+   # 应输出：810a2b95581044031cf3bb45587f38541d18eee527bf0b012178ce016fe1198a
    ```
 2. 解压，把 `LaunchDock.app` 移到 `/Applications`。
 3. 如果 macOS 提示「无法打开，因为来自身份不明的开发者」、应用「已损坏」或 Gatekeeper 拦截，清除隔离属性：
@@ -628,7 +628,7 @@ LaunchDock 在启动时和每日自动检查更新，有新版时提供「安装
 - `Sources/LaunchDockCore/AppMenu.swift`、`AppMenuReader.swift`、`AppMenuStore.swift` 实现运行中应用的菜单快照树（快捷键规范化，过滤 Apple 菜单 / Option 备用项 / 分隔线 / 非菜单控件）、公开辅助功能菜单栏读取与 `AXPress` 触发，以及带缓存的后台刷新存储；`Sources/LaunchDockApp/AppMenuSubmenu.swift` 渲染递归 SwiftUI 子菜单与快捷键桥接，`AppModel` 在启动、激活和菜单开始追踪时预取/刷新运行中应用菜单（均有单元测试覆盖）。
 - `Sources/LaunchDockTests/main.swift` 是包含 159 项测试的运行器；`swift run LaunchDockTests` 与 `bash scripts/verify.sh` 会执行它。
 - `scripts/check_localization.py` 强制要求 App/Core 代码除词条表外不得写死中文，且不得存在未使用词条。
-- `Sources/LaunchDockCore/Localization.swift` 包含 215 个词条，每项都有英文和简体中文模板。
+- `Sources/LaunchDockCore/Localization.swift` 包含 212 个词条，每项都有英文和简体中文模板。
 - `assets/icon/AppIcon.svg` 是图标源文件；`scripts/make_icon.sh` 可重新生成 `assets/icon/AppIcon.icns`（需要 `librsvg` 与 Xcode Command Line Tools）。
 - `Sources/LaunchDockApp/MenuBarGlyph.swift` 用代码绘制菜单栏图标（18 × 18 pt 模板图像）；`scripts/check_menubar_glyph.sh` 在 1x 与 2x 下校验其尺寸、模板标记、透明背景与磁贴布局。
 - `Sources/LaunchDockApp/StripHover.swift` 与 `Sources/LaunchDockCore/HoverLabelPlacement.swift` 实现收起条的系统 Dock 风格悬停名称气泡（非激活浮窗，按所在边放在图标上方、下方或侧面；定位有单元测试覆盖）。
