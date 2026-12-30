@@ -199,6 +199,43 @@ public enum FullscreenHeuristic {
         }
     }
 
+    /// Drops candidate windows that Accessibility places on an inactive Space.
+    ///
+    /// `CGWindowListCopyWindowInfo(.optionOnScreenOnly)` keeps listing the windows of every
+    /// Space as onscreen (observed on macOS 27: a full-screen app left running in its own Space
+    /// still reports its full-screen-sized window after switching to the desktop, and desktop
+    /// windows stay listed while another Space is active). `kAXWindowsAttribute` only lists an
+    /// app's windows on the active Space of their display, so when the AX window list was read
+    /// for an owner PID, any CG window of that PID whose frame does not match one of its AX
+    /// windows belongs to another Space and must not mark the display as full-screen. PIDs
+    /// without an AX entry keep the geometry fallback, and `exemptPIDs` (apps whose AX window
+    /// list stays empty even on their active Space) are left untouched.
+    public static func restrictingToActiveSpace(
+        windows: [WindowSnapshot],
+        axWindowsByPID: [Int32: [CGRect]],
+        exemptPIDs: Set<Int32> = [],
+        tolerance: CGFloat = 12
+    ) -> [WindowSnapshot] {
+        guard !axWindowsByPID.isEmpty else { return windows }
+        return windows.filter { window in
+            guard !exemptPIDs.contains(window.ownerPID),
+                  let frames = axWindowsByPID[window.ownerPID] else { return true }
+            return frames.contains { framesNear($0, window.bounds, tolerance: tolerance) }
+        }
+    }
+
+    /// Single-display fallback when Accessibility is unavailable: the CG window list cannot be
+    /// filtered by Space, but only the frontmost application can be showing on the active
+    /// Space, so a full-screen-sized window owned by another app belongs to an inactive Space
+    /// (e.g. a full-screen app left running in its own Space while the desktop is active).
+    public static func restrictingToFrontmostApp(
+        windows: [WindowSnapshot],
+        frontmostPID: Int32?
+    ) -> [WindowSnapshot] {
+        guard let frontmostPID else { return windows }
+        return windows.filter { $0.ownerPID == frontmostPID }
+    }
+
     /// Whether `window` reaches into the menu-bar area reserved on `display`. Used only to
     /// override a stale `AXFullScreenButton` verdict: a plain zoomed/filled window sits exactly
     /// at the top of `visibleFrame`, while a native full-screen window covers at least the

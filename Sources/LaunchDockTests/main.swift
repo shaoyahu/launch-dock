@@ -2014,6 +2014,44 @@ let stateAndFullscreenTests: [(String, () throws -> Void)] = [
         try equal(FullscreenHeuristic.fullscreenDisplayUUIDs(windows: [maximized], displays: [primary], ownPID: 100), [], "maximized window stops above Dock")
     }),
 
+    ("fullscreenHeuristic.activeSpaceFilterDropsWindowsLeftInInactiveSpaces", {
+        let primary = ScreenGeometry(uuid: "primary", name: "Built-in", frame: CGRect(x: 0, y: 0, width: 1800, height: 1169), visibleFrame: CGRect(x: 0, y: 0, width: 1800, height: 1129), safeAreaTop: 38, isBuiltin: true, isPrimary: true, cgFrame: CGRect(x: 0, y: 0, width: 1800, height: 1169))
+        // A native full-screen app left running in its own Space. CGWindowList keeps reporting
+        // its window as onscreen after switching to the desktop; AX only lists windows on the
+        // active Space, so its AX window list is empty while the desktop is active.
+        let fullscreen = WindowSnapshot(ownerPID: 901, ownerName: "Dia", layer: 0, bounds: CGRect(x: 0, y: 39, width: 1800, height: 1130), isOnscreen: true)
+        let desktopWindow = WindowSnapshot(ownerPID: 902, ownerName: "Notes", layer: 0, bounds: CGRect(x: 100, y: 100, width: 600, height: 400), isOnscreen: true)
+        try equal(FullscreenHeuristic.fullscreenDisplayUUIDs(windows: [fullscreen], displays: [primary], ownPID: 100), ["primary"], "geometry alone mistakes the inactive-Space window for the active full-screen Space")
+        let dropped = FullscreenHeuristic.restrictingToActiveSpace(windows: [fullscreen], axWindowsByPID: [901: []])
+        try equal(dropped, [], "window whose app has no AX windows on the active Space is dropped")
+        try equal(FullscreenHeuristic.fullscreenDisplayUUIDs(windows: dropped, displays: [primary], ownPID: 100), [], "desktop Space stays a desktop after the inactive-Space window is dropped")
+
+        // Same app, full-screen window on the active Space: AX lists a matching frame.
+        let kept = FullscreenHeuristic.restrictingToActiveSpace(windows: [fullscreen], axWindowsByPID: [901: [fullscreen.bounds]])
+        try equal(kept, [fullscreen], "window on the active Space is kept")
+        try equal(FullscreenHeuristic.fullscreenDisplayUUIDs(windows: kept, displays: [primary], ownPID: 100), ["primary"], "active full-screen Space still hides the dock")
+
+        // CG bounds and AX frames can differ by a few points; only clearly different frames are dropped.
+        let nearFrame = CGRect(x: 2, y: 42, width: 1798, height: 1127)
+        try equal(FullscreenHeuristic.restrictingToActiveSpace(windows: [fullscreen], axWindowsByPID: [901: [nearFrame]]), [fullscreen], "AX frame within tolerance still matches")
+        let otherSpaceWindow = CGRect(x: 0, y: 40, width: 1800, height: 1062)
+        try equal(FullscreenHeuristic.restrictingToActiveSpace(windows: [fullscreen], axWindowsByPID: [901: [otherSpaceWindow]]), [], "AX window at a different frame does not keep the off-Space window")
+
+        // Missing AX data keeps the geometry fallback; other PIDs are untouched.
+        try equal(FullscreenHeuristic.restrictingToActiveSpace(windows: [fullscreen], axWindowsByPID: [:]), [fullscreen], "no AX data keeps the geometry fallback")
+        try equal(FullscreenHeuristic.restrictingToActiveSpace(windows: [fullscreen, desktopWindow], axWindowsByPID: [902: [desktopWindow.bounds]]), [fullscreen, desktopWindow], "PIDs without an AX entry are untouched")
+
+        // AX-opaque app (no AX windows even on its active Space) stays on the geometry fallback.
+        try equal(FullscreenHeuristic.restrictingToActiveSpace(windows: [fullscreen], axWindowsByPID: [901: []], exemptPIDs: [901]), [fullscreen], "exempt apps keep the geometry fallback")
+
+        // Single-display fallback without Accessibility: only the frontmost app's windows count.
+        let front = FullscreenHeuristic.restrictingToFrontmostApp(windows: [fullscreen, desktopWindow], frontmostPID: 902)
+        try equal(front, [desktopWindow], "non-AX fallback keeps only the frontmost app's windows")
+        try equal(FullscreenHeuristic.fullscreenDisplayUUIDs(windows: front, displays: [primary], ownPID: 100), [], "inactive-Space full-screen window does not hide the desktop without Accessibility")
+        try equal(FullscreenHeuristic.restrictingToFrontmostApp(windows: [fullscreen], frontmostPID: nil), [fullscreen], "unknown frontmost app keeps the geometry fallback")
+        try equal(FullscreenHeuristic.restrictingToFrontmostApp(windows: [fullscreen], frontmostPID: 901), [fullscreen], "frontmost full-screen app still hides the dock")
+    }),
+
     ("fullscreenHeuristic.periodicScanHoldsTransientFullscreenExitUntilSpaceSettles", {
         let current: Set<String> = ["primary"]
         // A periodic 0.5s scan during the closing animation can see no full-screen window

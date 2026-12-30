@@ -220,6 +220,10 @@ final class FullscreenMonitor {
     private var removalFallback: DispatchWorkItem?
     // Queue-owned cache so normal window lists never trigger per-app LaunchServices queries.
     private var regularPolicyCache: [Int32: Bool] = [:]
+    // Queue-owned: candidate apps observed frontmost with a readable, empty AX window list.
+    // Such apps do not expose their windows through Accessibility, so the active-Space filter
+    // must keep the geometry fallback for them instead of treating every window as off-Space.
+    private var axOpaquePIDs: Set<Int32> = []
 
     init(displaysProvider: @escaping () -> [ScreenGeometry]) {
         self.displaysProvider = displaysProvider
@@ -276,6 +280,7 @@ final class FullscreenMonitor {
         let gen = generation
         let displays = displaysProvider()
         let ownPID = getpid()
+        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         // Window enumeration and activation-policy lookups can block on LaunchServices; run them
         // on a private queue and only hop back to main when the fullscreen set actually changes.
         queue.async { [weak self] in
@@ -299,17 +304,56 @@ final class FullscreenMonitor {
             self.regularPolicyCache = nextCache
             var found = Set<String>()
             if !regularPIDs.isEmpty {
-                // With Accessibility granted, veto geometry matches whose window button says the
-                // window is zoomed/filled instead of in a native full-screen Space. Windows whose
-                // state cannot be read keep the geometry fallback.
-                let verdicts = AccessibilityPermission.isTrusted()
-                    ? Self.accessibilityVerdicts(for: regularPIDs)
-                    : []
-                let verifiedWindows = FullscreenHeuristic.verifyingNativeFullscreen(
+                // With Accessibility granted:
+                // (a) veto geometry matches whose window button says the window is zoomed/filled
+                //     instead of in a native full-screen Space (unreadable windows keep the
+                //     geometry fallback), and
+                // (b) drop windows of inactive Spaces — kAXWindowsAttribute only lists windows on
+                //     the active Space of their display, while CGWindowList still reports every
+                //     Space's windows as onscreen. Without this, a full-screen app left running
+                //     in its own Space keeps the desktop marked full-screen after a Space switch.
+                let trusted = AccessibilityPermission.isTrusted()
+                var verdicts: [FullscreenWindowVerdict] = []
+                var axWindowsByPID: [Int32: [CGRect]] = [:]
+                if trusted {
+                    let survey = Self.accessibilitySurvey(for: regularPIDs)
+                    verdicts = survey.verdicts
+                    axWindowsByPID = survey.activeSpaceFrames
+                    for pid in regularPIDs {
+                        guard let frames = survey.activeSpaceFrames[pid] else { continue }
+                        if frames.isEmpty {
+                            // A frontmost app with candidate windows but no AX windows cannot
+                            // expose its windows through Accessibility; treat it as opaque.
+                            if pid == frontmostPID {
+                                self.axOpaquePIDs.insert(pid)
+                            }
+                        } else {
+                            self.axOpaquePIDs.remove(pid)
+                        }
+                    }
+                    self.axOpaquePIDs.formIntersection(candidates)
+                }
+                var verifiedWindows = FullscreenHeuristic.verifyingNativeFullscreen(
                     windows: windows,
                     verdicts: verdicts,
                     displays: displays
                 )
+                if trusted {
+                    verifiedWindows = FullscreenHeuristic.restrictingToActiveSpace(
+                        windows: verifiedWindows,
+                        axWindowsByPID: axWindowsByPID,
+                        exemptPIDs: self.axOpaquePIDs
+                    )
+                } else if displays.count == 1 {
+                    // Single-display fallback without Accessibility: only the frontmost app can
+                    // be showing on the active Space. Multi-display setups keep the geometry
+                    // heuristic because the system-wide frontmost app may live on another
+                    // display while this one shows a full-screen Space.
+                    verifiedWindows = FullscreenHeuristic.restrictingToFrontmostApp(
+                        windows: verifiedWindows,
+                        frontmostPID: frontmostPID
+                    )
+                }
                 found = FullscreenHeuristic.fullscreenDisplayUUIDs(
                     windows: verifiedWindows,
                     displays: displays,
@@ -367,26 +411,45 @@ final class FullscreenMonitor {
         WindowListSnapshot.snapshots(options: [.optionOnScreenOnly, .excludeDesktopElements]) ?? []
     }
 
-    /// Per-window Accessibility verdicts for candidate apps: frame + whether the green button's
-    /// subrole says the window is in a native full-screen Space. Query failures contribute no
-    /// verdict, leaving the geometry heuristic untouched.
-    private static func accessibilityVerdicts(for pids: Set<Int32>) -> [FullscreenWindowVerdict] {
+    /// Accessibility snapshot of candidate apps.
+    ///
+    /// - `verdicts`: frame + whether the green button's subrole says the window is in a native
+    ///   full-screen Space. Query failures contribute no verdict, leaving the geometry heuristic
+    ///   untouched.
+    /// - `activeSpaceFrames`: per-PID frames of the windows Accessibility reports for the active
+    ///   Spaces, recorded only when the app's whole AX window list was readable. This list is the
+    ///   only public signal of which windows belong to the currently active Space of a display.
+    private struct AccessibilitySurvey {
         var verdicts: [FullscreenWindowVerdict] = []
+        var activeSpaceFrames: [Int32: [CGRect]] = [:]
+    }
+
+    private static func accessibilitySurvey(for pids: Set<Int32>) -> AccessibilitySurvey {
+        var survey = AccessibilitySurvey()
         for pid in pids {
             let appElement = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(appElement, 0.25)
             guard let windows = AXRead.raw(appElement, kAXWindowsAttribute as CFString) as? [AXUIElement] else { continue }
+            var frames: [CGRect] = []
+            var readable = true
             for window in windows {
-                guard let frame = AXRead.frame(of: window) else { continue }
+                guard let frame = AXRead.frame(of: window) else {
+                    readable = false
+                    continue
+                }
+                frames.append(frame)
                 let subrole = fullscreenButtonSubrole(of: window)
-                verdicts.append(FullscreenWindowVerdict(
+                survey.verdicts.append(FullscreenWindowVerdict(
                     ownerPID: pid,
                     bounds: frame,
                     nativeFullscreen: FullscreenButtonSignal.isNativeFullscreen(subrole: subrole)
                 ))
             }
+            if readable {
+                survey.activeSpaceFrames[pid] = frames
+            }
         }
-        return verdicts
+        return survey
     }
 
     private static func fullscreenButtonSubrole(of window: AXUIElement) -> String? {
