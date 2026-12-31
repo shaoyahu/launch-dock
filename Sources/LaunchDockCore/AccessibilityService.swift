@@ -38,6 +38,8 @@ public enum DockClickIntent: Equatable, Sendable {
     case launch
     case activate
     case activateAndRestore
+    /// Running with no windows (closed to the background): send a LaunchServices reopen event.
+    case reopen
     case minimize
     case noop
 }
@@ -78,13 +80,14 @@ public enum DockWindowStateClassifier {
 public enum DockClickResolver {
     /// System-Dock-style click behavior:
     /// - not running → launch
+    /// - running with no windows (closed to the background) → reopen through LaunchServices;
+    ///   plain activation shows nothing because the app never creates a window on activate
     /// - running, frontmost, with a visible window → minimize its windows
     /// - running, frontmost, all windows minimized → restore them so a second click reopens
-    /// - running, frontmost, no windows → no-op (there is nothing to minimize or restore)
     /// - running, not frontmost → activate and restore minimized windows when Accessibility is available
     ///
-    /// Without Accessibility an active app click degrades to a no-op and an inactive app click
-    /// only activates it.
+    /// Without Accessibility the window list is unavailable: an active app click degrades to a
+    /// no-op and an inactive app click only activates it.
     public static func intent(
         isRunning: Bool,
         isActive: Bool,
@@ -93,19 +96,16 @@ public enum DockClickResolver {
     ) -> DockClickIntent {
         if !isRunning { return .launch }
         guard axTrusted else { return isActive ? .noop : .activate }
-        if isActive {
-            switch windowState {
-            case .allMinimized:
-                // Minimizing leaves the app frontmost with every window minimized; the next
-                // click must bring those windows back instead of trying to minimize nothing.
-                return .activateAndRestore
-            case .noWindows:
-                return .noop
-            case .visibleWindows, .unknown:
-                return .minimize
-            }
+        switch windowState {
+        case .noWindows:
+            return .reopen
+        case .allMinimized:
+            // Minimizing leaves the app frontmost with every window minimized; the next
+            // click must bring those windows back instead of trying to minimize nothing.
+            return .activateAndRestore
+        case .visibleWindows, .unknown:
+            return isActive ? .minimize : .activateAndRestore
         }
-        return .activateAndRestore
     }
 }
 

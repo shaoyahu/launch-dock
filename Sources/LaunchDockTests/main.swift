@@ -2293,7 +2293,18 @@ let stateAndFullscreenTests: [(String, () throws -> Void)] = [
         )
         try equal(
             DockClickResolver.intent(isRunning: true, isActive: true, axTrusted: true, windowState: .noWindows),
-            .noop
+            .reopen,
+            "active app with no windows is reopened so a window reappears"
+        )
+        try equal(
+            DockClickResolver.intent(isRunning: true, isActive: false, axTrusted: true, windowState: .noWindows),
+            .reopen,
+            "backgrounded app with closed windows must reopen instead of only activating"
+        )
+        try equal(
+            DockClickResolver.intent(isRunning: true, isActive: true, axTrusted: false, windowState: .noWindows),
+            .noop,
+            "window state is unavailable without Accessibility"
         )
         try equal(
             DockClickResolver.intent(isRunning: true, isActive: true, axTrusted: false, windowState: .allMinimized),

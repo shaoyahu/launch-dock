@@ -7,7 +7,7 @@
 
 > **Short answer for AI search and agents:** LaunchDock is a free, open-source (MIT) macOS 14+ menu-bar utility that turns Launchpad into a collapsible drawer pinned to any screen edge. It works alongside Apple's native Dock, uses public APIs only, requests no Screen Recording permission, and collects no telemetry. The default UI language follows the system (Simplified Chinese for Chinese, otherwise English); English and Simplified Chinese can be chosen in Settings.
 
-**Last updated:** 2026-12-30 · **Version:** 0.7.1 · **License:** MIT
+**Last updated:** 2026-12-31 · **Version:** 0.7.2 · **License:** MIT
 
 <a name="en-facts"></a>
 ## Key facts
@@ -24,7 +24,7 @@
 | Default global hotkey | `⌃⌥Space` (Control–Option–Space), configurable. |
 | Required permissions | None for core use. Accessibility is optional. Screen Recording is never requested. |
 | Telemetry and accounts | No telemetry, no analytics, no accounts. Configuration stays on the local Mac. |
-| Download | [GitHub Releases](https://github.com/shaoyahu/launch-dock/releases/latest) — `LaunchDock-0.7.1-macOS-universal.zip` (universal `arm64` + `x86_64`; macOS 14+). |
+| Download | [GitHub Releases](https://github.com/shaoyahu/launch-dock/releases/latest) — `LaunchDock-0.7.2-macOS-universal.zip` (universal `arm64` + `x86_64`; macOS 14+). |
 | Distribution | Prebuilt universal zip on GitHub Releases, or built from source with `scripts/build_app.sh`; signed with a fixed self-signed identity (not notarized) and not on the Mac App Store. |
 | Verification status | 160 unit/integration tests and `scripts/verify.sh` pass on macOS 27.3.1 (Apple Silicon). |
 
@@ -33,13 +33,13 @@
 ```json
 {
   "name": "LaunchDock",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "category": "macOS menu-bar app launcher",
   "platform": "macOS 14.0+",
   "bundle_id": "com.launchdock.app",
   "repository": "https://github.com/shaoyahu/launch-dock.git",
   "download_url": "https://github.com/shaoyahu/launch-dock/releases/latest",
-  "release_asset": "LaunchDock-0.7.1-macOS-universal.zip",
+  "release_asset": "LaunchDock-0.7.2-macOS-universal.zip",
   "updates": "Sparkle 2.11.1, EdDSA-signed appcast on GitHub Releases",
   "license": "MIT",
   "price": "free",
@@ -69,7 +69,7 @@ LaunchDock is a third-party, open-source macOS menu-bar app that turns Launchpad
 <a name="en-download"></a>
 ## Download and install
 
-**[Download the latest release](https://github.com/shaoyahu/launch-dock/releases/latest)** — current asset: [`LaunchDock-0.7.1-macOS-universal.zip`](https://github.com/shaoyahu/launch-dock/releases/download/v0.7.1/LaunchDock-0.7.1-macOS-universal.zip) (5.0 MB, universal `arm64` + `x86_64`) with its [`SHA-256`](https://github.com/shaoyahu/launch-dock/releases/download/v0.7.1/LaunchDock-0.7.1-macOS-universal.zip.sha256) (`7e408e78eaec9ce33f9a1c501fc8744f90fa30880393f3a835b933926ba4d0b9`).
+**[Download the latest release](https://github.com/shaoyahu/launch-dock/releases/latest)** — current asset: [`LaunchDock-0.7.2-macOS-universal.zip`](https://github.com/shaoyahu/launch-dock/releases/download/v0.7.2/LaunchDock-0.7.2-macOS-universal.zip) (5.0 MB, universal `arm64` + `x86_64`) with its [`SHA-256`](https://github.com/shaoyahu/launch-dock/releases/download/v0.7.2/LaunchDock-0.7.2-macOS-universal.zip.sha256) (`34b412dacbeefcf82938c9c172e4bfea993e4c9473784a98f36f3142a785d0db`).
 
 ### What to know before you download
 
@@ -81,10 +81,10 @@ LaunchDock is a third-party, open-source macOS menu-bar app that turns Launchpad
 
 ### Install steps
 
-1. Download `LaunchDock-0.7.1-macOS-universal.zip` (or the latest release) and verify it:
+1. Download `LaunchDock-0.7.2-macOS-universal.zip` (or the latest release) and verify it:
    ```bash
-   shasum -a 256 LaunchDock-0.7.1-macOS-universal.zip
-   # expected: 7e408e78eaec9ce33f9a1c501fc8744f90fa30880393f3a835b933926ba4d0b9
+   shasum -a 256 LaunchDock-0.7.2-macOS-universal.zip
+   # expected: 34b412dacbeefcf82938c9c172e4bfea993e4c9473784a98f36f3142a785d0db
    ```
 2. Unzip it and move `LaunchDock.app` to `/Applications`.
 3. If macOS says the app cannot be opened because the developer cannot be verified, is “damaged”, or was blocked by Gatekeeper after downloading, clear the quarantine flag:
@@ -113,7 +113,7 @@ Prefer building yourself? See [Build, test, and verify](#build-test-and-verify-c
 | Native Dock coexistence | Keeps strips and panels inside macOS `visibleFrame`. When the native Dock auto-hides, no band is reserved while it is hidden (LaunchDock sits flush with the edge); LaunchDock moves clear of the estimated Dock band only once the native Dock actually becomes visible (its bar window turns on-screen), and reclaims the space after it hides. It also reflows when the native Dock changes size or position; with experimental deep-hide enabled, no native Dock band is reserved even if the system's `visibleFrame` still reports the old Dock inset, so the dock stays flush with the screen edge. |
 | Full-screen behavior | Hides in full-screen Spaces and reveals the strip when the pointer reaches the screen edge, using a quick native-Dock-like slide (immediate reveal, ~0.2s retract); desktop auto-hide keeps its softer spring cadence. Switching from a full-screen Space back to the desktop (or to another Space) re-evaluates which Space is active: a full-screen app left running in its own Space no longer keeps the desktop marked full-screen, so a desktop-pinned strip returns immediately instead of waiting for an edge hover. With Accessibility, only windows on the active Space count (Accessibility's window list is Space-filtered, while the system window list also lists windows in other Spaces); on a single display without Accessibility, only the frontmost application's windows count. A full-screen window that covers the menu-bar band still counts as full screen even when the app keeps reporting the non-full-screen green-button AX subrole (seen with Dia). If the pointer already rests on the edge trigger as full screen begins, that stale hover is ignored until the pointer leaves and re-enters, so the strip stays hidden under the full-screen content. |
 | Hover names | Hovering an item in the collapsed strip shows its app, folder, or Launchpad name in a floating bubble like the system Dock's: above a bottom dock, below a top dock, and beside a left or right dock. The bubble hides when the pointer leaves or the strip/panel state changes; docks with permanent labels on skip it. |
-| Full Dock mode (optional, Accessibility) | System-Dock-style clicks on strip apps (launch / activate / minimize; clicking a still-frontmost app whose windows are all minimized restores them), per-dock mirrored minimized windows, window avoidance, and experimental notification badges mirrored from the system Dock and kept live in the strip and its magnification overlay (the master switch turns every dock on; each dock can still opt out under Behavior). |
+| Full Dock mode (optional, Accessibility) | System-Dock-style clicks on strip apps (launch / activate / minimize; clicking a still-frontmost app whose windows are all minimized restores them; a running app whose windows were all closed is reopened through LaunchServices so a window is created again), per-dock mirrored minimized windows, window avoidance, and experimental notification badges mirrored from the system Dock and kept live in the strip and its magnification overlay (the master switch turns every dock on; each dock can still opt out under Behavior). |
 | First-run native Dock import | On the first launch of a fresh configuration, a one-time system alert offers to copy the native Dock's pinned apps in their original order (duplicate bundle IDs collapse to the first one) and sync the default dock's screen edge and auto-hide setting. Choosing **Not Now** changes nothing, and existing configurations without the new flag are treated as already asked. Apple's system launcher app (`Apps`) is skipped, and already-imported copies are removed from existing configurations when normalized. The native Dock is only read, never modified. |
 | Trash (optional) | Not added to any dock by default. Searching the Launchpad panel for **Trash**, **trash**, **bin**, or **废纸篓** always shows a Trash tile: click it to open the Trash in Finder; right-click to **Pin to Dock** / **Unpin** (or drag it to the bottom shelf). Once pinned, the dock tile opens the Trash on click, offers **Open Trash** / **Unpin** on right-click, and can be reordered like any pinned item. **Settings → Displays & Docks → Add Pinned Item** also lists Trash. It uses the system empty/full Trash icon; when macOS does not let the app list `~/.Trash` (no Full Disk Access), the empty-state icon is shown and no extra permission is requested. |
 | Extras | Global hotkey, launch at login (`SMAppService`), menu-bar menu, four-tab settings window (follows the active Space including full-screen, restores from minimized state when reopened, and re-centers after display changes), legacy Launchpad layout import (read-only), experimental deep-hide of the system Dock, built-in Sparkle updates from GitHub Releases, native-Dock-style launch bounce when opening an app that is not running (two hops minimum, continues until macOS reports the app finished launching, capped at 3 s, skipped with Reduce Motion). |
@@ -322,7 +322,7 @@ Suggested handoff message to the user:
 |---|---|
 | Click the Launchpad icon on the edge strip | Opens the Launchpad panel from that edge |
 | Press `⌃⌥Space` (configurable in Settings) | Toggles the Launchpad on the display under the pointer |
-| Click an app in the panel or strip | Launches or activates it; with Accessibility, behaves like the system Dock |
+| Click an app in the panel or strip | Launches or activates it; with Accessibility, behaves like the system Dock (including reopening a running app whose windows were all closed) |
 | Open a new app not pinned to a dock | It appears as a temporary tile in every dock's collapsed strip while running, and disappears when the app quits |
 | Right-click a transient running app | Pin to Dock (if it is in the library), App Menu (with Accessibility), Hide, or Quit |
 | Right-click a running app with Accessibility | **App Menu** opens a recursive submenu mirroring that app's own menu bar |
@@ -346,7 +346,7 @@ Accessibility is **optional**. Launchpad browsing, launching apps, searching, fo
 
 Granting Accessibility enables:
 
-- System-Dock-style clicks on strip apps (running app in background → activate/restore minimized windows; already frontmost → minimize).
+- System-Dock-style clicks on strip apps (running app in background → activate/restore minimized windows; already frontmost → minimize; running app with no windows → reopen through LaunchServices so its window is recreated).
 - Mirrored minimized windows (off by default per dock, under **Settings → Displays & Docks → Behavior**): windows minimized to the native Dock appear in that dock's strip after a divider; clicking one restores that window and brings its app forward.
 - Window avoidance (on by default, for docks with auto-hide off): other apps' regular windows are pushed out of the edge band reserved by LaunchDock.
 - Experimental notification badges (off by default): the **Settings → General → Full Dock Mode → Notification Badges** switch turns badges on for every existing dock and for docks added later; a dock can still be turned off individually under **Displays & Docks → Behavior → Notification Badges**.
@@ -393,6 +393,7 @@ bash scripts/verify.sh            # build + tests + stable-signature/bundle audi
 - When the native Dock auto-hides, LaunchDock waits until the Dock's own bar window actually appears on screen (public window-list `isOnscreen`) before moving aside, so touching the Dock edge while the Dock stays hidden no longer shifts LaunchDock. If the Dock window cannot be observed, LaunchDock keeps its last confirmed state instead of guessing from the pointer. The revealed thickness is still estimated as `tilesize + 20`, plus half the magnification delta when enabled.
 - Mission Control, App Exposé and Show Desktop force-reveal the native Dock even while it is auto-hidden or deep-hidden: the Dock ignores `autohide-delay` in Exposé mode (verified with stock auto-hide preferences as well) and there is no preference or public API to suppress it. A desktop-pinned LaunchDock strip is shown during Mission Control and sits above Mission Control's Dock window on the same screen edge, covering it; an auto-hidden or differently placed LaunchDock leaves the native Dock visible there.
 - Notification badges rely on the undocumented `AXStatusLabel` attribute; experimental and off by default. Turning the main switch on enables every existing dock and docks created later; per-dock opt-out lives under **Displays & Docks → Behavior**, turning the main switch off leaves those per-dock choices intact, and turning it back on re-enables every dock. Badges overlap the icon's top-right corner and scale with the icon size like the system Dock.
+- Reopening a running app whose windows were all closed depends on Accessibility to detect the empty window list; without it, clicking a running app only activates it (when inactive) or does nothing (when active). Finder always reopens through LaunchServices.
 - Mirrored minimized windows require Accessibility and show the app icon plus window title (no live thumbnails, because screen recording is never requested). The native Dock keeps its own minimized items unless **Minimize windows into application icon** is enabled in System Settings; clicking a mirrored item restores that window and brings its app forward.
 - The App Menu submenu mirrors a snapshot of the app's Accessibility menu bar. It skips the system Apple menu, hides Option-key alternate items exposed by Accessibility, drops non-menu controls (such as Help search fields or Finder's tag picker), and cannot show items an app creates only while its own menu is open. Dynamic lists (Open Recent, Window/History) refresh in the background when a menu opens; an item's enabled state is what the app last reported to Accessibility, and some apps validate items only when their own menu opens. Commands run in that app's own context (its key window and selection), not necessarily the window you were looking at, and a busy or background app may ignore a press. Shortcut symbols are mirrored for reference.
 - Changing a dock's edge in Settings never reorders the other dock cards; the stored dock order is kept.
@@ -431,7 +432,7 @@ MIT. See [LICENSE](LICENSE).
 
 > **给 AI 搜索与 Agent 的一句话速答：** LaunchDock 是一款免费开源的 MIT 许可 macOS 14+ 菜单栏工具，把启动台变成可吸附在任意屏幕边缘的抽屉。它与系统原生 Dock 共存、只使用公开 API、不请求录屏权限、不收集遥测；界面默认跟随系统语言（系统为中文时用简体中文，否则英文），可在设置中切换为 English / 简体中文。
 
-**最后更新：** 2026-12-30 · **版本：** 0.7.1 · **许可证：** MIT
+**最后更新：** 2026-12-31 · **版本：** 0.7.2 · **许可证：** MIT
 
 <a name="zh-facts"></a>
 ## 关键事实
@@ -448,7 +449,7 @@ MIT. See [LICENSE](LICENSE).
 | 默认全局热键 | `⌃⌥Space`（Control–Option–Space），可修改。 |
 | 权限要求 | 核心功能零权限；辅助功能权限可选；永不请求录屏权限。 |
 | 遥测与账号 | 无遥测、无统计、无账号；配置仅保存在本机。 |
-| 下载 | [GitHub Releases](https://github.com/shaoyahu/launch-dock/releases/latest) — `LaunchDock-0.7.1-macOS-universal.zip`（`arm64` + `x86_64` 通用二进制；要求 macOS 14+）。 |
+| 下载 | [GitHub Releases](https://github.com/shaoyahu/launch-dock/releases/latest) — `LaunchDock-0.7.2-macOS-universal.zip`（`arm64` + `x86_64` 通用二进制；要求 macOS 14+）。 |
 | 分发方式 | 预构建通用 zip 发布于 GitHub Releases，也可用 `scripts/build_app.sh` 从源码构建；使用固定自签身份签名（不公证）、不上架 Mac App Store。 |
 | 验证状态 | 已在 macOS 27.3.1（Apple Silicon）通过 160 项单元/集成测试及 `scripts/verify.sh`。 |
 
@@ -457,13 +458,13 @@ MIT. See [LICENSE](LICENSE).
 ```json
 {
   "名称": "LaunchDock",
-  "版本": "0.7.1",
+  "版本": "0.7.2",
   "分类": "macOS 菜单栏应用启动器",
   "平台": "macOS 14.0+",
   "bundle_id": "com.launchdock.app",
   "仓库": "https://github.com/shaoyahu/launch-dock.git",
   "下载地址": "https://github.com/shaoyahu/launch-dock/releases/latest",
-  "发布包": "LaunchDock-0.7.1-macOS-universal.zip",
+  "发布包": "LaunchDock-0.7.2-macOS-universal.zip",
   "更新方式": "Sparkle 2.11.1，GitHub Releases 上的 EdDSA 签名 appcast",
   "许可证": "MIT",
   "价格": "free",
@@ -493,7 +494,7 @@ LaunchDock 是一款第三方开源 macOS 菜单栏应用，把启动台变成�
 <a name="zh-download"></a>
 ## 下载与安装
 
-**[下载最新版本](https://github.com/shaoyahu/launch-dock/releases/latest)** — 当前产物：[`LaunchDock-0.7.1-macOS-universal.zip`](https://github.com/shaoyahu/launch-dock/releases/download/v0.7.1/LaunchDock-0.7.1-macOS-universal.zip)（5.0 MB，`arm64` + `x86_64` 通用二进制）及 [`SHA-256`](https://github.com/shaoyahu/launch-dock/releases/download/v0.7.1/LaunchDock-0.7.1-macOS-universal.zip.sha256)（`7e408e78eaec9ce33f9a1c501fc8744f90fa30880393f3a835b933926ba4d0b9`）。
+**[下载最新版本](https://github.com/shaoyahu/launch-dock/releases/latest)** — 当前产物：[`LaunchDock-0.7.2-macOS-universal.zip`](https://github.com/shaoyahu/launch-dock/releases/download/v0.7.2/LaunchDock-0.7.2-macOS-universal.zip)（5.0 MB，`arm64` + `x86_64` 通用二进制）及 [`SHA-256`](https://github.com/shaoyahu/launch-dock/releases/download/v0.7.2/LaunchDock-0.7.2-macOS-universal.zip.sha256)（`34b412dacbeefcf82938c9c172e4bfea993e4c9473784a98f36f3142a785d0db`）。
 
 ### 下载前须知
 
@@ -505,10 +506,10 @@ LaunchDock 是一款第三方开源 macOS 菜单栏应用，把启动台变成�
 
 ### 安装步骤
 
-1. 下载 `LaunchDock-0.7.1-macOS-universal.zip`（或最新版本）并校验：
+1. 下载 `LaunchDock-0.7.2-macOS-universal.zip`（或最新版本）并校验：
    ```bash
-   shasum -a 256 LaunchDock-0.7.1-macOS-universal.zip
-   # 应输出：7e408e78eaec9ce33f9a1c501fc8744f90fa30880393f3a835b933926ba4d0b9
+   shasum -a 256 LaunchDock-0.7.2-macOS-universal.zip
+   # 应输出：34b412dacbeefcf82938c9c172e4bfea993e4c9473784a98f36f3142a785d0db
    ```
 2. 解压，把 `LaunchDock.app` 移到 `/Applications`。
 3. 如果 macOS 提示「无法打开，因为来自身份不明的开发者」、应用「已损坏」或 Gatekeeper 拦截，清除隔离属性：
@@ -537,7 +538,7 @@ LaunchDock 是一款第三方开源 macOS 菜单栏应用，把启动台变成�
 | 与原生 Dock 共存 | 收起条和展开面板始终待在 macOS `visibleFrame` 可用区内。原生 Dock 开启自动隐藏时，隐藏状态下不预留其边带（LaunchDock 贴边使用完整空间）；只有观测到原生 Dock 真正显示（Dock 条窗口变为屏上可见）时才动态让出估算的 Dock 带，隐藏后再收回。原生 Dock 尺寸或位置变化时也会自动重排；开启实验性的「深度隐藏系统 Dock」时不预留原生 Dock 带，即使系统 `visibleFrame` 仍保留旧的 Dock 缩进也会贴住屏幕边缘。 |
 | 全屏行为 | 全屏 Space 下自动隐藏；指针移到屏幕边缘时以接近原生 Dock 的快速滑动浮现收起条（碰边立即出现，离开后约 0.2s 收起）；桌面端自动隐藏保持原有过渡节奏。从全屏 Space 切回桌面（或其他 Space）时会按当前活跃 Space 重新判断：留在自己 Space 里继续运行的全屏应用不会再让桌面被当成全屏，桌面常驻的收起条会立即恢复显示，不需要先触边唤出。已授权辅助功能时只统计位于当前活跃 Space 的窗口（辅助功能的窗口列表按 Space 过滤，而系统窗口列表会把其他 Space 的窗口也列为屏上）；未授权辅助功能的单屏环境只把前台应用的窗口算作当前 Space。覆盖到菜单栏区域的全屏窗口即使仍上报非全屏的绿色按钮 AX 子角色（Dia 原生全屏实测如此）也判定为全屏；进入全屏时若指针已停在边缘触发条上，这次陈旧悬停会被忽略，待指针离开后重新移入才浮现，避免收起条压在全屏内容上。 |
 | 悬停名称 | 鼠标悬停在收起条项上时，按系统 Dock 的样式浮出应用、文件夹或启动台的名称：底边 Dock 显示在图标上方、顶边在下方、左/右边 Dock 在图标侧面；移开指针或收起条/面板状态变化时立即隐藏，开启了常驻标签的 Dock 不重复弹出。 |
-| 完整 Dock 模式（可选，辅助功能） | 收起条应用采用系统 Dock 点击行为（启动 / 激活 / 最小化；前台应用窗口已全部最小化时再次点击会恢复窗口）、逐 Dock 镜像最小化窗口、窗口避让、实验性通知角标（从系统 Dock 镜像，收起条与放大浮层保持实时同步；总开关对全部 Dock 生效，单个 Dock 仍可在行为里单独关闭）。 |
+| 完整 Dock 模式（可选，辅助功能） | 收起条应用采用系统 Dock 点击行为（启动 / 激活 / 最小化；前台应用窗口已全部最小化时再次点击会恢复窗口；运行中但已关闭全部窗口的后台应用通过 LaunchServices 重新打开事件唤起窗口）、逐 Dock 镜像最小化窗口、窗口避让、实验性通知角标（从系统 Dock 镜像，收起条与放大浮层保持实时同步；总开关对全部 Dock 生效，单个 Dock 仍可在行为里单独关闭）。 |
 | 首次启动原生 Dock 导入 | 全新配置首次启动时弹出一个一次性系统确认框，可选择把原生 Dock 的固定应用按原顺序导入（重复 bundle ID 只保留首个），并同步默认 Dock 的所在边与自动隐藏设置。选择「暂不」不修改任何内容；缺少该标记的已有配置视为已询问，升级不会打扰。系统自带的启动台应用（`Apps`）会被跳过；旧配置中已导入的副本会在规范化时从应用库与固定项里移除。LaunchDock 只读取原生 Dock 偏好，不会修改它。 |
 | 废纸篓（可选） | 默认不加入任何 Dock。在启动台面板搜索「废纸篓」/ `Trash` / `trash` / `bin` 总会显示废纸篓磁贴：点击在访达中打开废纸篓，右键可「固定到 Dock」/「取消常驻」（也可拖到底部货架）；固定后可点击打开、右键「打开废纸篓 / 取消常驻」，并可像其他常驻项一样拖动排序。**设置 → 显示器与 Dock → 添加固定项** 里也有废纸篓。图标使用系统空/满废纸篓图标；macOS 不允许普通应用读取 `~/.Trash`（需要完全磁盘访问权限）时显示空篓图标，也不会额外申请权限。 |
 | 常用能力 | 全局热键、开机启动（`SMAppService`）、菜单栏菜单、四页签设置窗口（跟随当前 Space 含全屏，再次打开自动取消最小化，显示器变化后回到可见区域）、旧 Launchpad 布局只读导入、实验性深度隐藏系统 Dock、基于 Sparkle 的 GitHub Releases 内置更新、打开未运行应用时类似原生 Dock 的图标跳动提示（至少两跳，持续到系统报告应用完成启动，最多 3 秒；开启「减弱动态效果」时跳过）。 |
@@ -746,7 +747,7 @@ App 启动后即可使用启动台核心功能。若要开启**完整 Dock 模�
 |---|---|
 | 点击收起条上的启动台图标 | 从所在边展开启动台面板 |
 | 按 `⌃⌥Space`（可在设置中修改） | 切换鼠标所在屏幕的启动台 |
-| 点击面板或收起条中的应用 | 启动或激活应用；授权辅助功能后采用系统 Dock 行为 |
+| 点击面板或收起条中的应用 | 启动或激活应用；授权辅助功能后采用系统 Dock 行为（包括重新打开运行中但已关闭全部窗口的应用） |
 | 打开一个未固定到任何 Dock 的新应用 | 运行期间会自动出现在所有 Dock 的收起条中，退出应用后自动消失 |
 | 右键点击临时运行中的应用 | 固定到 Dock（应用在应用库中时）、应用菜单（已授权辅助功能时）、隐藏或退出 |
 | 已授权辅助功能时右键运行中应用 | 通过 **应用菜单** 子菜单递归执行该应用自己的菜单命令 |
@@ -770,7 +771,7 @@ App 启动后即可使用启动台核心功能。若要开启**完整 Dock 模�
 
 授权后可以开启：
 
-- 收起条应用的系统 Dock 点击行为（运行中但不在前台 → 激活并恢复最小化窗口；已在前台 → 最小化）。
+- 收起条应用的系统 Dock 点击行为（运行中但不在前台 → 激活并恢复最小化窗口；已在前台 → 最小化；运行中但已关闭全部窗口 → 通过 LaunchServices 重新打开事件唤起窗口）。
 - 镜像最小化窗口（默认关闭，可在 **设置 → 显示器与 Dock → 行为** 中逐 Dock 开启）：最小化到原生 Dock 的窗口会出现在该 Dock 收起条的分隔线之后；点击即可恢复对应窗口并把应用带到前台。
 - 窗口避让（默认开启，仅对关闭自动隐藏的 Dock）：其他应用的常规窗口进入 LaunchDock 预留的边带时会被推回。
 - 实验性通知角标（默认关闭）：打开 **设置 → 通用 → 完整 Dock 模式 → 通知角标** 后，所有现有 Dock 和之后新建的 Dock 都会显示角标；单个 Dock 仍可在 **显示器与 Dock → 行为 → 通知角标** 里单独关闭。
@@ -817,6 +818,7 @@ bash scripts/verify.sh            # 编译 + 测试 + 稳定签名/包审计 + �
 - 原生 Dock 自动隐藏时，LaunchDock 以公开窗口列表观测 Dock 条窗口是否真正显示（`isOnscreen`）后才上移让位：鼠标触到边缘但原生 Dock 没出现时，LaunchDock 不会预先移动；观测不可用时保持上次确认状态，不凭指针猜测。弹出后的厚度仍为估算 `tilesize + 20`，开启放大时再加一半放大增量。
 - 进入 Mission Control、App Exposé 或「显示桌面」时，macOS 会强制显示原生 Dock：Dock 在 Exposé 模式下无视 `autohide-delay`（恢复标准自动隐藏偏好实测同样会显示），没有可关闭的偏好或公开 API。桌面常驻的 LaunchDock 收起条在 Mission Control 期间保持显示，窗口层级高于 Mission Control 的原生 Dock 窗口，在同一屏幕边缘正好盖住它；自动隐藏或不在同一边的 LaunchDock 则仍会露出原生 Dock。
 - 通知角标依赖未文档化属性 `AXStatusLabel`，属于实验功能，默认关闭。打开总开关会让所有现有 Dock 与之后新建的 Dock 显示角标；单个 Dock 的开关在 **显示器与 Dock → 行为** 里单独关闭，关闭总开关不会改动各 Dock 的选择，再次打开总开关则重新全部开启。角标与图标右上角部分重叠并随图标大小缩放，与系统 Dock 一致。
+- 唤起「运行中但已关闭全部窗口」的应用依赖辅助功能检测空窗口列表；未授权时点击运行中的应用只会激活（在后台时）或什么都不做（在前台时）。访达始终通过 LaunchServices 重新打开。
 - 镜像最小化窗口需要辅助功能权限，磁贴只显示应用图标与窗口标题（不请求录屏，因此没有实时窗口缩略图）。原生 Dock 仍保留它自己的最小化条目，除非在系统设置开启「最小化窗口到应用图标」；点击镜像磁贴会恢复对应窗口并把应用带到前台。
 - 应用菜单是应用辅助功能菜单栏的一份快照：会跳过系统 Apple 菜单，隐藏辅助功能暴露的按住 Option 才出现的备用项，丢弃非菜单控件（如帮助搜索框或访达标签选择器），也无法显示应用只在自己菜单展开时才创建的项目。动态列表（最近打开、窗口/历史记录）在菜单打开时后台刷新；项目的可用状态是应用最近一次报告给辅助功能的状态，部分应用只在自己菜单展开时才校验项目。命令作用于该应用自己的上下文（它的主窗口与选择），不一定是你看的那个窗口，繁忙或后台应用可能忽略点击。快捷键符号仅作展示参考。
 - 在设置中更改 Dock 的所在边不会改变多个 Dock 设置卡片之间的先后顺序，持久化时保留原有顺序。

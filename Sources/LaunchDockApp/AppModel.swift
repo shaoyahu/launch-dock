@@ -925,32 +925,55 @@ final class AppModel: ObservableObject {
     }
 
     private func openApp(_ app: AppItem) {
-        let url = URL(fileURLWithPath: app.path)
         guard !app.path.isEmpty, FileManager.default.fileExists(atPath: app.path) else {
             logger.log("app_launch_failed", ["role": "launcher", "bundle_id": app.bundleID, "reason": "missing_path"])
             return
         }
+        openApplication(at: URL(fileURLWithPath: app.path), bundleID: app.bundleID, name: app.name)
+    }
+
+    /// Opens `url` through LaunchServices. For an already-running app this sends a reopen
+    /// event (plus activation) to the existing instance, which is what lets apps that keep
+    /// running after their last window closes (e.g. NeteaseMusic) create a window again;
+    /// `NSRunningApplication.activate` alone never asks them to open one.
+    private func openApplication(at url: URL, bundleID: String, name: String) {
         // Native-Dock-style launch bounce: only when the app was not running when opened.
-        let wasRunning = runningApplication(for: app.bundleID) != nil
+        let wasRunning = runningApplication(for: bundleID) != nil
         if LaunchBouncePolicy.shouldBounce(
             isRunning: wasRunning,
-            requiresReopen: SystemApps.requiresReopen(app.bundleID),
+            requiresReopen: SystemApps.requiresReopen(bundleID),
             reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         ) {
-            launchBounce.begin(app.bundleID)
+            launchBounce.begin(bundleID)
         }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
         NSWorkspace.shared.openApplication(at: url, configuration: configuration) { [weak self] _, error in
             if let error {
-                let message = L10n.t(.statusLaunchFailed, app.name, error.localizedDescription)
+                let message = L10n.t(.statusLaunchFailed, name, error.localizedDescription)
                 DispatchQueue.main.async {
-                    self?.launchBounce.cancel(app.bundleID, reason: "launch_failed")
-                    self?.logger.log("app_launch_failed", ["role": "launcher", "bundle_id": app.bundleID, "reason": error.localizedDescription])
+                    self?.launchBounce.cancel(bundleID, reason: "launch_failed")
+                    self?.logger.log("app_launch_failed", ["role": "launcher", "bundle_id": bundleID, "reason": error.localizedDescription])
                     self?.statusMessage = message
                 }
             }
         }
+    }
+
+    /// Reopens a running app that has no windows through LaunchServices. Prefers the running
+    /// instance's own bundle so duplicate copies of the app elsewhere are not opened instead;
+    /// falls back to the library's recorded path, then to plain activation.
+    private func reopenRunningApp(_ running: NSRunningApplication, libraryApp: AppItem?, bundleID: String) {
+        if let url = running.bundleURL, FileManager.default.fileExists(atPath: url.path) {
+            openApplication(at: url, bundleID: bundleID, name: libraryApp?.name ?? running.localizedName ?? bundleID)
+            return
+        }
+        if let libraryApp, !libraryApp.path.isEmpty, FileManager.default.fileExists(atPath: libraryApp.path) {
+            openApp(libraryApp)
+            return
+        }
+        if running.isHidden { running.unhide() }
+        running.activate(options: [])
     }
 
     /// Used by the expanded panel (Launchpad-style): open or bring forward; never minimizes.
@@ -964,6 +987,12 @@ final class AppModel: ObservableObject {
             return
         }
         if let running = runningApplication(for: bundleID) {
+            if accessibility.windowState(pid: running.processIdentifier) == .noWindows {
+                // Closed to the background: activate alone shows nothing, reopen creates a window.
+                reopenRunningApp(running, libraryApp: app, bundleID: bundleID)
+                logger.log("app_reopened", ["role": "launcher", "bundle_id": bundleID])
+                return
+            }
             if running.isHidden { running.unhide() }
             running.activate(options: [])
             logger.log("app_activated", ["role": "launcher", "bundle_id": bundleID])
@@ -1026,6 +1055,12 @@ final class AppModel: ObservableObject {
                         "windows": restored
                     ])
                 }
+            }
+        case .reopen:
+            if let running {
+                reopenRunningApp(running, libraryApp: libraryApp, bundleID: bundleID)
+            } else if let libraryApp {
+                openApp(libraryApp)
             }
         case .minimize:
             if let running {
