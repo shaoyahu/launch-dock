@@ -9,6 +9,9 @@ A disposable ordinary-window app (ResizeTest) is then driven with real mouse eve
      must be pushed back so its bottom rests exactly on the band boundary (top edge kept).
   2. Zoom/maximize to the screen's visibleFrame -> the window must be pushed back to the
      band boundary (bottom = band top, top = screen top, width = screen width).
+  3. Real drag of the window's title bar downward into the LaunchDock band (a pure move) ->
+     the window must stay where it was released and LaunchDock must not push it back,
+     including after the periodic rescan.
 
 Artifacts (logs, screenshots) are written to artifacts/window_avoidance/.
 Exit codes: 0 PASS, 1 FAIL, 3 Accessibility permission required.
@@ -253,6 +256,45 @@ def main():
                   f"zoom: width fills the screen (frame={zf}, visibleFrame={visible_s})", log_file)
         subprocess.run(["screencapture", "-x", str(ART / "02_after_zoom.png")], check=True)
 
+        # --- 3. Real mouse drag of the title bar downward into the band (pure move) ----------
+        if zf is not None:
+            title_x = zf[0] + zf[2] / 2
+            title_cg_y = H - (zf[1] + zf[3] - 14)
+            move_delta = 140
+            move_cg_y = title_cg_y + move_delta
+            base_move = len(read_events(helper_log))
+            base_move_app = len(read_events(app_log))
+            note(f"drag title bar CG ({title_x:.0f},{title_cg_y:.0f}) -> ({title_x:.0f},{move_cg_y:.0f})", log_file)
+            subprocess.run([str(MOUSE), "drag", f"{title_x:.0f}", f"{title_cg_y:.0f}", f"{title_x:.0f}", f"{move_cg_y:.0f}"],
+                           check=True, stdout=subprocess.DEVNULL)
+            # Wait past the 1.5s fallback scan so a timer-driven push would show up.
+            time.sleep(2.2)
+
+            move_frames = [
+                r["frame_appkit"] for r in read_events(helper_log)[base_move:]
+                if r.get("event") in ("window_moved", "window_resized") and r.get("frame_appkit")
+            ]
+            in_band = any(f[1] < band - 10 for f in move_frames)
+            check(in_band, f"title-bar drag moved the window into the band (saw minY < {band - 10}; frames={len(move_frames)})", log_file)
+
+            settled = last_resized_frame(helper_log)
+            mf = settled.get("frame_appkit") if settled else None
+            check(mf is not None, "helper logged a settled frame after title-bar drag", log_file)
+            if mf is not None:
+                expected_min_y = zf[1] - move_delta
+                check(mf[1] < band - 10, f"dragged window stays inside the band (minY={mf[1]}, band={band})", log_file)
+                check(abs(mf[1] - expected_min_y) <= 12,
+                      f"dragged window stays where it was released (minY={mf[1]}, expected~{expected_min_y})", log_file)
+                check(abs(mf[3] - zf[3]) <= 1.5,
+                      f"pure move keeps the window height (height={mf[3]}, before={zf[3]})", log_file)
+            pushed = [
+                r for r in read_events(app_log)[base_move_app:]
+                if r.get("event") == "window_avoidance_adjusted"
+                and r.get("bundle_id") == "com.launchdock.resizetest"
+            ]
+            check(len(pushed) == 0, f"LaunchDock did not push the dragged window back (adjustments={len(pushed)})", log_file)
+            subprocess.run(["screencapture", "-x", str(ART / "03_after_move_drag.png")], check=True)
+
         check(app_proc.poll() is None, "LaunchDock still running at the end", log_file)
     finally:
         if helper_pid:
@@ -273,7 +315,7 @@ def main():
     if FAILURES:
         print(f"RESULT: FAIL ({len(FAILURES)} checks failed)", flush=True)
         return 1
-    print("RESULT: PASS - AX window avoidance keeps other apps' windows outside the LaunchDock band", flush=True)
+    print("RESULT: PASS - AX window avoidance keeps resized windows outside the LaunchDock band and leaves dragged windows in place", flush=True)
     return 0
 
 

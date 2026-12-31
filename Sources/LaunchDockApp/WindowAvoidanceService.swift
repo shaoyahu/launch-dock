@@ -50,6 +50,8 @@ final class WindowAvoidanceService {
     private var hooksInstalled = false
     private var scanTimer: Timer?
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var dragMonitor: Any?
+    private let dragTracker = DragSessionTracker()
 
     init(logger: AppLogger) {
         self.logger = logger
@@ -141,6 +143,21 @@ final class WindowAvoidanceService {
         }
         RunLoop.main.add(timer, forMode: .common)
         scanTimer = timer
+        // Track real left-button drags system-wide. The session stays valid briefly after the
+        // last drag event so AX callbacks and the periodic scan that run slightly after release
+        // still see the same drag instead of racing the release.
+        dragMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged]) { [weak self] event in
+            guard let self else { return }
+            if event.type == .leftMouseDown {
+                self.dragTracker.noteMouseDown()
+                return
+            }
+            self.dragTracker.noteDrag(
+                pid: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                pointer: CGEvent(source: nil)?.location,
+                now: ProcessInfo.processInfo.systemUptime
+            )
+        }
     }
 
     private func removeHooks() {
@@ -148,6 +165,11 @@ final class WindowAvoidanceService {
             timer.invalidate()
             scanTimer = nil
         }
+        if let monitor = dragMonitor {
+            NSEvent.removeMonitor(monitor)
+            dragMonitor = nil
+        }
+        dragTracker.reset()
         if !workspaceObservers.isEmpty {
             let center = NSWorkspace.shared.notificationCenter
             for token in workspaceObservers {
@@ -155,6 +177,17 @@ final class WindowAvoidanceService {
             }
             workspaceObservers.removeAll()
         }
+    }
+
+    /// True when the live drag session (global left-drag events, with a short grace period)
+    /// belongs to this window: once the drag's window is locked, only that key matches.
+    private func isUserDragging(key: Int64, pid: pid_t, cgFrame: CGRect) -> Bool {
+        dragTracker.snapshot().isDragging(
+            windowKey: key,
+            windowPid: pid,
+            windowFrameCG: cgFrame,
+            now: ProcessInfo.processInfo.systemUptime
+        )
     }
 
     // MARK: Queue-side state updates
@@ -352,7 +385,8 @@ final class WindowAvoidanceService {
                 pid: observation.pid,
                 bundleID: observation.bundleID,
                 frame: appKitFrame,
-                isEligible: true
+                isEligible: true,
+                isUserDragging: isUserDragging(key: tracked.key, pid: observation.pid, cgFrame: cgFrame)
             ))
         }
 
@@ -456,12 +490,19 @@ final class WindowAvoidanceService {
             return
         }
         let appKitFrame = appKitRect(fromCG: cgFrame)
+        let dragging = isUserDragging(key: tracked.key, pid: observation.pid, cgFrame: cgFrame)
+        if dragging {
+            // Lock the live drag session to this exact window so an overlapping sibling window
+            // of the same app cannot match by geometry on later callbacks or timer scans.
+            dragTracker.lock(key: tracked.key)
+        }
         let state = WindowAvoidanceWindowState(
             key: tracked.key,
             pid: observation.pid,
             bundleID: observation.bundleID,
             frame: appKitFrame,
-            isEligible: true
+            isEligible: true,
+            isUserDragging: dragging
         )
         let adjustments = engine.evaluate([state], reason: reason)
         for adjustment in adjustments where active {
@@ -680,6 +721,48 @@ final class WindowAvoidanceService {
 
     private func cgRect(fromAppKit rect: CGRect) -> CGRect {
         CGRect(x: rect.minX, y: primaryHeight - rect.maxY, width: rect.width, height: rect.height)
+    }
+}
+
+// MARK: - Drag session tracker
+
+/// Thread-safe store for the latest real left-button drag (updated on the main thread from the
+/// global mouse monitor, read on the AX queue).
+private final class DragSessionTracker {
+    private let lock = NSLock()
+    private var session = WindowDragSession(pid: nil, pointerCG: .zero, lastDragTime: 0)
+
+    /// A new press begins a new gesture: the window locked by the previous drag no longer applies.
+    func noteMouseDown() {
+        lock.lock()
+        defer { lock.unlock() }
+        session.lockedKey = nil
+    }
+
+    func noteDrag(pid: pid_t?, pointer: CGPoint?, now: TimeInterval) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let pid { session.pid = pid }
+        if let pointer { session.pointerCG = pointer }
+        session.lastDragTime = now
+    }
+
+    func lock(key: Int64) {
+        lock.lock()
+        defer { lock.unlock() }
+        if session.lockedKey == nil { session.lockedKey = key }
+    }
+
+    func snapshot() -> WindowDragSession {
+        lock.lock()
+        defer { lock.unlock() }
+        return session
+    }
+
+    func reset() {
+        lock.lock()
+        defer { lock.unlock() }
+        session = WindowDragSession(pid: nil, pointerCG: .zero, lastDragTime: 0)
     }
 }
 

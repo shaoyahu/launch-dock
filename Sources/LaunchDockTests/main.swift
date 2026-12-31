@@ -3453,33 +3453,31 @@ let windowAndLocalizationTests: [(String, () throws -> Void)] = [
         // Dragging the bottom edge down: height grows, top edge stays -> shrink back to the band top.
         let resized = WindowAvoidancePlanner.adjustedFrame(
             windowFrame: CGRect(x: 100, y: 90, width: 600, height: 461),
-            previousFrame: CGRect(x: 100, y: 151, width: 600, height: 400),
             bands: bands,
             limits: limits
         )
         try equal(resized, CGRect(x: 100, y: 151, width: 600, height: 400), "bottom-edge resize stops at the band top, keeping the top edge")
 
-        // Pure move downward: pushed back up as a whole, size unchanged.
-        let moved = WindowAvoidancePlanner.adjustedFrame(
-            windowFrame: CGRect(x: 100, y: 120, width: 600, height: 400),
-            previousFrame: CGRect(x: 100, y: 151, width: 600, height: 400),
+        // A resize that only changes the width still avoids a bottom band the frame overlaps
+        // (e.g. a zoom that keeps the height of a low window).
+        let widened = WindowAvoidancePlanner.adjustedFrame(
+            windowFrame: CGRect(x: 100, y: 120, width: 700, height: 400),
             bands: bands,
             limits: limits
         )
-        try equal(moved, CGRect(x: 100, y: 151, width: 600, height: 400), "pure move is pushed out without shrinking")
+        try equal(widened, CGRect(x: 100, y: 151, width: 700, height: 369), "width-only resize overlapping the bottom band is still pulled back")
 
         // Maximize / zoom: fills the screen -> bottom is clamped to the band top, top stays.
         let zoomed = WindowAvoidancePlanner.adjustedFrame(
             windowFrame: CGRect(x: 0, y: 0, width: 1800, height: 1129),
-            previousFrame: CGRect(x: 100, y: 200, width: 600, height: 400),
             bands: bands,
             limits: limits
         )
         try equal(zoomed, CGRect(x: 0, y: 151, width: 1800, height: 978), "zoom keeps the top edge and shrinks to the band")
 
         // Compliant or within tolerance -> nil (no AX write).
-        try check(WindowAvoidancePlanner.adjustedFrame(windowFrame: CGRect(x: 100, y: 151, width: 600, height: 400), previousFrame: nil, bands: bands, limits: limits) == nil, "compliant frame untouched")
-        try check(WindowAvoidancePlanner.adjustedFrame(windowFrame: CGRect(x: 100, y: 150.8, width: 600, height: 400.2), previousFrame: nil, bands: bands, limits: limits) == nil, "sub-tolerance deviation ignored")
+        try check(WindowAvoidancePlanner.adjustedFrame(windowFrame: CGRect(x: 100, y: 151, width: 600, height: 400), bands: bands, limits: limits) == nil, "compliant frame untouched")
+        try check(WindowAvoidancePlanner.adjustedFrame(windowFrame: CGRect(x: 100, y: 150.8, width: 600, height: 400.2), bands: bands, limits: limits) == nil, "sub-tolerance deviation ignored")
     }),
 
     ("avoidance.plannerTopLeftRightBands", {
@@ -3487,23 +3485,14 @@ let windowAndLocalizationTests: [(String, () throws -> Void)] = [
         let top = [ReservedBand(edge: .top, boundary: 900)]
         let topResize = WindowAvoidancePlanner.adjustedFrame(
             windowFrame: CGRect(x: 100, y: 500, width: 600, height: 450),
-            previousFrame: CGRect(x: 100, y: 500, width: 600, height: 400),
             bands: top,
             limits: limits
         )
         try equal(topResize, CGRect(x: 100, y: 500, width: 600, height: 400), "top band shrinks keeping the bottom edge")
-        let topMove = WindowAvoidancePlanner.adjustedFrame(
-            windowFrame: CGRect(x: 100, y: 520, width: 600, height: 400),
-            previousFrame: CGRect(x: 100, y: 500, width: 600, height: 400),
-            bands: top,
-            limits: limits
-        )
-        try equal(topMove, CGRect(x: 100, y: 500, width: 600, height: 400), "pure move up is pushed down")
 
         let left = [ReservedBand(edge: .left, boundary: 76)]
         let leftResize = WindowAvoidancePlanner.adjustedFrame(
             windowFrame: CGRect(x: 20, y: 100, width: 600, height: 400),
-            previousFrame: CGRect(x: 76, y: 100, width: 544, height: 400),
             bands: left,
             limits: limits
         )
@@ -3512,7 +3501,6 @@ let windowAndLocalizationTests: [(String, () throws -> Void)] = [
         let right = [ReservedBand(edge: .right, boundary: 1724)]
         let rightResize = WindowAvoidancePlanner.adjustedFrame(
             windowFrame: CGRect(x: 1200, y: 100, width: 600, height: 400),
-            previousFrame: CGRect(x: 1200, y: 100, width: 524, height: 400),
             bands: right,
             limits: limits
         )
@@ -3521,7 +3509,6 @@ let windowAndLocalizationTests: [(String, () throws -> Void)] = [
         // Multi-edge: bottom + left at once.
         let multi = WindowAvoidancePlanner.adjustedFrame(
             windowFrame: CGRect(x: 20, y: 100, width: 600, height: 400),
-            previousFrame: nil,
             bands: [ReservedBand(edge: .bottom, boundary: 151), ReservedBand(edge: .left, boundary: 76)],
             limits: limits
         )
@@ -3534,111 +3521,82 @@ let windowAndLocalizationTests: [(String, () throws -> Void)] = [
         let leftBands = [ReservedBand(edge: .left, boundary: 76)]
         let rightBands = [ReservedBand(edge: .right, boundary: 1724)]
 
-        // Full-width window dragged into a side band: it cannot be translated without pushing
+        // Full-width window resized into a side band: it cannot be translated without pushing
         // the opposite edge off screen, so its width is shrunk to the remaining work area.
-        let leftFullMove = WindowAvoidancePlanner.adjustedFrame(
+        let leftFullResize = WindowAvoidancePlanner.adjustedFrame(
             windowFrame: CGRect(x: 0, y: 100, width: 1800, height: 600),
-            previousFrame: CGRect(x: 80, y: 100, width: 1800, height: 600),
             bands: leftBands,
             displayBounds: display,
             limits: limits
         )
-        try equal(leftFullMove, CGRect(x: 76, y: 100, width: 1724, height: 600), "left band: full-width move shrinks width instead of overflowing the right edge")
+        try equal(leftFullResize, CGRect(x: 76, y: 100, width: 1724, height: 600), "left band: full-width resize shrinks width instead of overflowing the right edge")
 
-        // A normal-width window dragged into the band is still pushed back without resizing.
-        let leftNormalMove = WindowAvoidancePlanner.adjustedFrame(
-            windowFrame: CGRect(x: 40, y: 100, width: 600, height: 600),
-            previousFrame: CGRect(x: 120, y: 100, width: 600, height: 600),
-            bands: leftBands,
-            displayBounds: display,
-            limits: limits
-        )
-        try equal(leftNormalMove, CGRect(x: 76, y: 100, width: 600, height: 600), "left band: normal window is pushed to the boundary without resizing")
-
-        // A window left at the boundary but still wider than the display (stale/partial state)
-        // is narrowed to fit the display instead of sticking out past the far edge.
+        // A window resized past the display's far edge is narrowed to fit instead of sticking out.
         let leftBoundaryOverflow = WindowAvoidancePlanner.adjustedFrame(
             windowFrame: CGRect(x: 76, y: 100, width: 1800, height: 600),
-            previousFrame: CGRect(x: 76, y: 100, width: 1800, height: 600),
             bands: leftBands,
             displayBounds: display,
             limits: limits
         )
         try equal(leftBoundaryOverflow, CGRect(x: 76, y: 100, width: 1724, height: 600), "left band: boundary-aligned overflow is narrowed to the opposite display edge")
 
-        let rightFullMove = WindowAvoidancePlanner.adjustedFrame(
+        let rightFullResize = WindowAvoidancePlanner.adjustedFrame(
             windowFrame: CGRect(x: 0, y: 100, width: 1800, height: 600),
-            previousFrame: CGRect(x: -20, y: 100, width: 1800, height: 600),
             bands: rightBands,
             displayBounds: display,
             limits: limits
         )
-        try equal(rightFullMove, CGRect(x: 0, y: 100, width: 1724, height: 600), "right band: full-width move shrinks width instead of overflowing the left edge")
-
-        let rightNormalMove = WindowAvoidancePlanner.adjustedFrame(
-            windowFrame: CGRect(x: 1600, y: 100, width: 600, height: 600),
-            previousFrame: CGRect(x: 1500, y: 100, width: 600, height: 600),
-            bands: rightBands,
-            displayBounds: display,
-            limits: limits
-        )
-        try equal(rightNormalMove, CGRect(x: 1124, y: 100, width: 600, height: 600), "right band: normal window is pushed left without resizing")
+        try equal(rightFullResize, CGRect(x: 0, y: 100, width: 1724, height: 600), "right band: full-width resize shrinks width instead of overflowing the left edge")
 
         // Side display with negative AppKit origin (external display above the built-in one):
         // a full-width window on the left band is narrowed from 2560 to 2484, keeping the right edge.
         let external = CGRect(x: -437, y: 1169, width: 2560, height: 1440)
         let externalBands = [ReservedBand(edge: .left, boundary: -361)]
-        let externalMove = WindowAvoidancePlanner.adjustedFrame(
+        let externalResize = WindowAvoidancePlanner.adjustedFrame(
             windowFrame: CGRect(x: -437, y: 1169, width: 2560, height: 1409),
-            previousFrame: CGRect(x: -361, y: 1169, width: 2560, height: 1409),
             bands: externalBands,
             displayBounds: external,
             limits: limits
         )
-        try equal(externalMove, CGRect(x: -361, y: 1169, width: 2484, height: 1409), "external display: full-width window shrinks from 2560 to 2484")
+        try equal(externalResize, CGRect(x: -361, y: 1169, width: 2484, height: 1409), "external display: full-width window shrinks from 2560 to 2484")
         let externalPartial = WindowAvoidancePlanner.adjustedFrame(
             windowFrame: CGRect(x: -361, y: 1169, width: 2560, height: 1409),
-            previousFrame: CGRect(x: -361, y: 1169, width: 2560, height: 1409),
             bands: externalBands,
             displayBounds: external,
             limits: limits
         )
-        try equal(externalPartial, CGRect(x: -361, y: 1169, width: 2484, height: 1409), "external display: width stuck at 2560 is corrected to 2484")
+        try equal(externalPartial, CGRect(x: -361, y: 1169, width: 2484, height: 1409), "external display: width resized past the far edge is narrowed to 2484")
 
         // Windows that do not touch a band and stay inside the display are left untouched even
         // when the display has side bands.
         let untouched = WindowAvoidancePlanner.adjustedFrame(
             windowFrame: CGRect(x: 100, y: 100, width: 600, height: 600),
-            previousFrame: nil,
             bands: leftBands,
             displayBounds: display,
             limits: limits
         )
         try check(untouched == nil, "a compliant window on a side-band display is not resized")
 
-        // Dragging a normal window across a display edge toward a neighbouring display must not
-        // be snapped back: the display's far edge only constrains windows too large to fit.
+        // A normal window crossing a display edge toward a neighbouring display must not be
+        // snapped back: the display's far edge only constrains windows too large to fit.
         let topCrossMove = WindowAvoidancePlanner.adjustedFrame(
             windowFrame: CGRect(x: 100, y: 900, width: 600, height: 450),
-            previousFrame: CGRect(x: 100, y: 860, width: 600, height: 450),
             bands: [ReservedBand(edge: .bottom, boundary: 151)],
             displayBounds: display,
             limits: limits
         )
-        try check(topCrossMove == nil, "bottom band: normal window dragged past the top edge crosses to the next display freely")
+        try check(topCrossMove == nil, "bottom band: normal window past the top edge crosses to the next display freely")
         let rightCrossMove = WindowAvoidancePlanner.adjustedFrame(
             windowFrame: CGRect(x: 1400, y: 100, width: 600, height: 600),
-            previousFrame: CGRect(x: 1300, y: 100, width: 600, height: 600),
             bands: leftBands,
             displayBounds: display,
             limits: limits
         )
-        try check(rightCrossMove == nil, "left band: normal window dragged past the right edge is not pulled back")
+        try check(rightCrossMove == nil, "left band: normal window past the right edge is not pulled back")
 
         // A window too tall for the work area is still fitted inside the display.
         let tooTall = WindowAvoidancePlanner.adjustedFrame(
             windowFrame: CGRect(x: 0, y: 50, width: 1800, height: 1129),
-            previousFrame: nil,
             bands: [ReservedBand(edge: .bottom, boundary: 151)],
             displayBounds: display,
             limits: limits
@@ -3651,7 +3609,6 @@ let windowAndLocalizationTests: [(String, () throws -> Void)] = [
         // Short window crossing the bottom band: cannot shrink to >= minHeight keeping top -> lift.
         let lift = WindowAvoidancePlanner.adjustedFrame(
             windowFrame: CGRect(x: 100, y: 130, width: 300, height: 60),
-            previousFrame: nil,
             bands: [ReservedBand(edge: .bottom, boundary: 151)],
             limits: limits
         )
@@ -3659,7 +3616,6 @@ let windowAndLocalizationTests: [(String, () throws -> Void)] = [
 
         let topPush = WindowAvoidancePlanner.adjustedFrame(
             windowFrame: CGRect(x: 100, y: 850, width: 300, height: 120),
-            previousFrame: nil,
             bands: [ReservedBand(edge: .top, boundary: 900)],
             limits: limits
         )
@@ -3667,7 +3623,6 @@ let windowAndLocalizationTests: [(String, () throws -> Void)] = [
 
         let leftPush = WindowAvoidancePlanner.adjustedFrame(
             windowFrame: CGRect(x: 60, y: 100, width: 40, height: 100),
-            previousFrame: nil,
             bands: [ReservedBand(edge: .left, boundary: 76)],
             limits: limits
         )
@@ -3676,7 +3631,6 @@ let windowAndLocalizationTests: [(String, () throws -> Void)] = [
         let bands = [ReservedBand(edge: .bottom, boundary: 151), ReservedBand(edge: .top, boundary: 900)]
         let fit = WindowAvoidancePlanner.adjustedFrame(
             windowFrame: CGRect(x: 0, y: 0, width: 1800, height: 1129),
-            previousFrame: nil,
             bands: bands,
             limits: limits
         )
@@ -3687,13 +3641,12 @@ let windowAndLocalizationTests: [(String, () throws -> Void)] = [
         let narrowBands = [ReservedBand(edge: .bottom, boundary: 200), ReservedBand(edge: .top, boundary: 250)]
         let pinned = WindowAvoidancePlanner.adjustedFrame(
             windowFrame: CGRect(x: 0, y: 0, width: 600, height: 400),
-            previousFrame: nil,
             bands: narrowBands,
             limits: limits
         )
         try equal(pinned, CGRect(x: 0, y: 200, width: 600, height: 80), "minimum size wins over fitting; pinned to lower boundary")
         if let pinned {
-            let secondPass = WindowAvoidancePlanner.adjustedFrame(windowFrame: pinned, previousFrame: pinned, bands: narrowBands, limits: limits)
+            let secondPass = WindowAvoidancePlanner.adjustedFrame(windowFrame: pinned, bands: narrowBands, limits: limits)
             try check(secondPass == nil, "already-pinned impossible constraint must be stable")
         }
     }),
@@ -3735,15 +3688,24 @@ let windowAndLocalizationTests: [(String, () throws -> Void)] = [
         engine.confirm(key: 1, actualFrame: CGRect(x: 100, y: 151, width: 600, height: 400))
         try check(!engine.hasPending(1) && !engine.isRejected(1), "confirmed cleanly")
         try equal(engine.evaluate([WindowAvoidanceWindowState(key: 1, pid: 42, bundleID: "com.example.app", frame: CGRect(x: 100, y: 151, width: 600, height: 400), isEligible: true)], reason: "resized").count, 0)
-        // A compliant frame also has to be observed to become the gesture baseline; drive it once more through evaluate.
-        let movedState = WindowAvoidanceWindowState(key: 1, pid: 42, bundleID: "com.example.app", frame: CGRect(x: 100, y: 120, width: 600, height: 400), isEligible: true)
+        // Pure move after compliant baseline while the user is dragging into the band: parked.
+        let movedState = WindowAvoidanceWindowState(key: 1, pid: 42, bundleID: "com.example.app", frame: CGRect(x: 100, y: 120, width: 600, height: 400), isEligible: true, isUserDragging: true)
         let moved = engine.evaluate([movedState], reason: "moved")
-        try equal(moved.count, 1)
-        try equal(moved[0].newFrame, CGRect(x: 100, y: 151, width: 600, height: 400), "pure move after compliant baseline is pushed, not shrunk")
+        try equal(moved.count, 0, "pure move into the band is not adjusted")
+        // A later scan (no drag flag) with the same size keeps the window parked.
+        let parkedRescan = WindowAvoidanceWindowState(key: 1, pid: 42, bundleID: "com.example.app", frame: CGRect(x: 100, y: 120, width: 600, height: 400), isEligible: true)
+        try equal(engine.evaluate([parkedRescan], reason: "timer").count, 0, "parked window stays put on rescans")
+
+        // A real size change on that parked window clears the placement exemption and the band
+        // is enforced again on both axes — even when only the width changed.
+        let widthResized = WindowAvoidanceWindowState(key: 1, pid: 42, bundleID: "com.example.app", frame: CGRect(x: 100, y: 120, width: 700, height: 400), isEligible: true)
+        let resizedAdjustment = engine.evaluate([widthResized], reason: "resized")
+        try equal(resizedAdjustment.count, 1)
+        try equal(resizedAdjustment[0].newFrame, CGRect(x: 100, y: 151, width: 700, height: 369), "width-only resize of a parked window is still pulled back to the band top")
 
         // Ineligible windows are ignored and their state forgotten.
-        engine.confirm(key: 1, actualFrame: moved[0].newFrame)
-        try equal(engine.evaluate([WindowAvoidanceWindowState(key: 1, pid: 42, bundleID: "com.example.app", frame: movedState.frame, isEligible: false)], reason: "minimized").count, 0)
+        engine.confirm(key: 1, actualFrame: resizedAdjustment[0].newFrame)
+        try equal(engine.evaluate([WindowAvoidanceWindowState(key: 1, pid: 42, bundleID: "com.example.app", frame: widthResized.frame, isEligible: false)], reason: "minimized").count, 0)
         try check(!engine.hasPending(1), "ineligible window dropped")
 
         // No bands (e.g., fullscreen Space) means no adjustment.
@@ -3794,7 +3756,8 @@ let windowAndLocalizationTests: [(String, () throws -> Void)] = [
         try check(!engine.isRejected(10), "converged after retry")
         try equal(engine.evaluate([WindowAvoidanceWindowState(key: 10, pid: 9, bundleID: "com.slow", frame: afterNewGesture[0].newFrame, isEligible: true)], reason: "resized").count, 0)
 
-        // Reservation changes clear rejection bookkeeping and retry the same frame.
+        // Reservation changes clear rejection bookkeeping and retry the same frame (a window
+        // that was never dragged is still kept out of the band when the reservation changes).
         let engine2 = WindowAvoidanceEngine()
         engine2.updateDisplays([display])
         let s = WindowAvoidanceWindowState(key: 11, pid: 8, bundleID: "com.other", frame: frame, isEligible: true)
@@ -3842,7 +3805,8 @@ let windowAndLocalizationTests: [(String, () throws -> Void)] = [
         try equal(engine.evaluate([partialState], reason: "timer").count, 0, "unchanged partial frame is not adjusted again")
 
         // When the window settles back to its original full-width frame, retry still narrows it
-        // to 2484 (never the old translate-only 2560 target).
+        // to 2484 (never the old translate-only 2560 target). This same-size jump does not come
+        // from a compliant frame, so it is NOT mistaken for a user placement.
         let retried = engine.evaluate([wide], reason: "timer")
         try equal(retried.count, 1, "a new frame clears the rejection")
         try equal(retried[0].newFrame, CGRect(x: -361, y: 1169, width: 2484, height: 1409), "retry keeps the width correction even when the frame was moved")
@@ -3867,6 +3831,72 @@ let windowAndLocalizationTests: [(String, () throws -> Void)] = [
         try check(engine.isPending(key: 21, target: replacement[0].newFrame), "replacement target is pending")
         engine.confirm(key: 21, actualFrame: replacement[0].newFrame)
         try check(!engine.isPending(key: 21, target: replacement[0].newFrame), "replacement confirmed cleanly")
+    }),
+
+    ("avoidance.engineParkingNeedsDragAndClearsWhenCompliant", {
+        let engine = WindowAvoidanceEngine()
+        let display = WindowAvoidanceDisplay(
+            displayUUID: "p",
+            frame: CGRect(x: 0, y: 0, width: 1800, height: 1169),
+            visibleFrame: CGRect(x: 0, y: 67, width: 1800, height: 1062),
+            bands: [ReservedBand(edge: .bottom, boundary: 151)]
+        )
+        engine.updateDisplays([display])
+
+        // A same-size move into the band without an active drag (an app repositioning its own
+        // window) is not a user placement: it is still corrected.
+        let base = WindowAvoidanceWindowState(key: 1, pid: 1, bundleID: "com.app", frame: CGRect(x: 100, y: 200, width: 600, height: 400), isEligible: true)
+        try equal(engine.evaluate([base], reason: "start").count, 0)
+        let appMoved = WindowAvoidanceWindowState(key: 1, pid: 1, bundleID: "com.app", frame: CGRect(x: 100, y: 120, width: 600, height: 400), isEligible: true)
+        let appAdjusted = engine.evaluate([appMoved], reason: "moved")
+        try equal(appAdjusted.count, 1, "a non-drag move into the band is corrected, not parked")
+        try equal(appAdjusted[0].newFrame, CGRect(x: 100, y: 151, width: 600, height: 369), "the band shrinks the moved frame from the band side")
+        engine.confirm(key: 1, actualFrame: appAdjusted[0].newFrame)
+
+        // A real drag (isUserDragging from a live drag session) from a compliant frame into the
+        // band parks the window.
+        let start = WindowAvoidanceWindowState(key: 2, pid: 2, bundleID: "com.app", frame: CGRect(x: 100, y: 200, width: 600, height: 400), isEligible: true)
+        try equal(engine.evaluate([start], reason: "start").count, 0)
+        let draggedIn = WindowAvoidanceWindowState(key: 2, pid: 2, bundleID: "com.app", frame: CGRect(x: 100, y: 120, width: 600, height: 400), isEligible: true, isUserDragging: true)
+        try equal(engine.evaluate([draggedIn], reason: "moved").count, 0, "a drag into the band is parked")
+        let draggedInRescan = WindowAvoidanceWindowState(key: 2, pid: 2, bundleID: "com.app", frame: CGRect(x: 100, y: 120, width: 600, height: 400), isEligible: true)
+        try equal(engine.evaluate([draggedInRescan], reason: "timer").count, 0, "a parked window stays put on rescans")
+
+        // A window still parked inside the band keeps its exemption when the band grows.
+        let stillIn = WindowAvoidanceWindowState(key: 3, pid: 3, bundleID: "com.app", frame: CGRect(x: 100, y: 120, width: 600, height: 400), isEligible: true, isUserDragging: true)
+        try equal(engine.evaluate([WindowAvoidanceWindowState(key: 3, pid: 3, bundleID: "com.app", frame: CGRect(x: 100, y: 200, width: 600, height: 400), isEligible: true)], reason: "start").count, 0)
+        try equal(engine.evaluate([stillIn], reason: "moved").count, 0, "third window parked inside the band")
+
+        // Dragging the parked window back to a compliant spot clears the exemption...
+        let draggedOut = WindowAvoidanceWindowState(key: 2, pid: 2, bundleID: "com.app", frame: CGRect(x: 100, y: 200, width: 600, height: 400), isEligible: true, isUserDragging: true)
+        try equal(engine.evaluate([draggedOut], reason: "moved").count, 0)
+        // ...so after the Dock gets thicker (band boundary 151 -> 251), that frame is now inside
+        // the band and is corrected again, while the still-parked window stays put.
+        var thickDisplay = display
+        thickDisplay.bands = [ReservedBand(edge: .bottom, boundary: 251)]
+        engine.updateDisplays([thickDisplay])
+        let corrected = engine.evaluate([draggedOut], reason: "bands_changed")
+        try equal(corrected.count, 1, "a window that had returned to a compliant spot is corrected after the band grows")
+        try equal(corrected[0].newFrame, CGRect(x: 100, y: 251, width: 600, height: 349), "the grown band pulls it back to the new boundary")
+        try equal(engine.evaluate([stillIn], reason: "timer").count, 0, "a window still parked inside the band keeps its spot")
+    }),
+
+    ("avoidance.dragSessionMatchesFreshSameAppPointerInWindow", {
+        let frame = CGRect(x: 100, y: 100, width: 600, height: 400)
+        let inside = CGPoint(x: 400, y: 120)
+        let fresh = WindowDragSession(pid: 42, pointerCG: inside, lastDragTime: 100)
+        try check(fresh.isDragging(windowKey: 1, windowPid: 42, windowFrameCG: frame, now: 100.2), "fresh session for the same app with pointer inside the window matches")
+        try check(fresh.isDragging(windowKey: 1, windowPid: 42, windowFrameCG: frame, now: 100.8), "still valid at the end of the grace period (late AX callback or scan)")
+        try check(!fresh.isDragging(windowKey: 1, windowPid: 42, windowFrameCG: frame, now: 101), "expired session no longer counts")
+        try check(!fresh.isDragging(windowKey: 1, windowPid: 7, windowFrameCG: frame, now: 100.2), "another app's window does not match")
+        try check(!WindowDragSession(pid: nil, pointerCG: inside, lastDragTime: 100).isDragging(windowKey: 1, windowPid: 42, windowFrameCG: frame, now: 100.2), "missing app pid does not match")
+        try check(!WindowDragSession(pid: 42, pointerCG: CGPoint(x: 10, y: 10), lastDragTime: 100).isDragging(windowKey: 1, windowPid: 42, windowFrameCG: frame, now: 100.2), "pointer outside the window does not match")
+        try check(WindowDragSession(pid: 42, pointerCG: CGPoint(x: 99, y: 99), lastDragTime: 100).isDragging(windowKey: 1, windowPid: 42, windowFrameCG: frame, now: 100.2), "pointer within 2pt of the window frame still matches")
+        try check(!WindowDragSession(pid: 42, pointerCG: inside, lastDragTime: 0).isDragging(windowKey: 1, windowPid: 42, windowFrameCG: frame, now: 100.2), "no drag ever seen does not match")
+        // Once the drag locks onto a window, an overlapping sibling of the same app stops matching.
+        let locked = WindowDragSession(pid: 42, pointerCG: inside, lastDragTime: 100, lockedKey: 1)
+        try check(locked.isDragging(windowKey: 1, windowPid: 42, windowFrameCG: frame, now: 100.2), "the locked drag window matches")
+        try check(!locked.isDragging(windowKey: 2, windowPid: 42, windowFrameCG: frame, now: 100.2), "an overlapping sibling window of the same app does not match once locked")
     }),
 
     ("avoidance.engineRetainAndForgetPruneClosedWindows", {

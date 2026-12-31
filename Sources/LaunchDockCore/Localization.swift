@@ -489,8 +489,8 @@ public enum L10n {
         .experimentalBadge: ("Experimental", "实验"),
         .windowAvoidance: ("Window Avoidance", "窗口避让"),
         .windowAvoidanceHelp: (
-            "Reserves the full edge band for LaunchDock; other app windows are pushed back when they enter it",
-            "为 LaunchDock 预留整条边带，其他应用窗口进入时会被推回"
+            "Reserves the full edge band for LaunchDock; other app windows are pushed back when resized into it, and stay put when dragged in",
+            "为 LaunchDock 预留整条边带，其他应用窗口缩放进入时会被推回，手动拖入则停在原地"
         ),
         .minimizeAndRestore: ("Minimize & Restore", "最小化与恢复"),
         .sectionNativeDock: ("Native Dock", "原生 Dock"),
@@ -606,8 +606,8 @@ public enum L10n {
             "原生 Dock 自动隐藏时无法得知其弹出时机，始终按估算厚度预留。"
         ),
         .aboutRowWindowAvoidanceAX: (
-            "Window avoidance pushes other windows out of the edge band via Accessibility; it is not system-level workspace reservation.",
-            "窗口避让通过辅助功能把其他窗口推出边带，不是系统级工作区预留。"
+            "Window avoidance pushes other windows back out of the edge band via Accessibility when they are resized into it; it is not system-level workspace reservation.",
+            "窗口避让通过辅助功能把缩放进入边带的其他窗口推回，不是系统级工作区预留。"
         ),
         .aboutRowNoPrivateAPI: (
             "No private APIs; system preferences are never modified except when you explicitly enable “Deep-hide System Dock”.",
